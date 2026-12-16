@@ -96,6 +96,8 @@ fn remap_indices_by_path(
 
 /// 后台曲库任务的结果（扫描 / 导入 + 扫描），在 UI 线程统一应用。
 enum BgLibraryResult {
+    /// 冷启动首扫：曲库为空，带回首次扫描结果，由 UI 线程完成续播恢复。
+    Startup { tracks: Vec<Track> },
     /// 单纯重扫：带回新曲库与当前曲目路径，由 UI 线程重映射队列。
     Rescan {
         tracks: Vec<Track>,
@@ -118,6 +120,8 @@ struct BgLibraryJob {
 
 pub struct MusicApp {
     tracks: Vec<Track>,
+    /// 冷启动首扫进行中：曲库区域显示骨架 / 「扫描中」，完成后自动落库。
+    startup_scanning: bool,
     /// 扫描 / 导入后台任务；UI 每帧轮询，期间显示进度且不重复发起。
     bg_library: Option<BgLibraryJob>,
     visible: Vec<usize>,
@@ -323,13 +327,18 @@ impl MusicApp {
         config.save();
 
         let store = Store::load();
-        let mut tracks = library::scan(&config.music_dir, &store.linked);
-        library::apply_overrides(&mut tracks, &store.overrides);
-        tracing::info!(
-            dir = %config.music_dir.display(),
-            count = tracks.len(),
-            "曲库扫描完成"
-        );
+        // 冷启动首扫放到后台：先用空曲库把骨架 UI 立起来，扫描完成再落库并恢复续播。
+        // 这样冷启动不再被逐首解析封面 / 标签的 IO 卡住，窗口第一帧就能显示。
+        let scan_dir = config.music_dir.clone();
+        let scan_linked = store.linked.clone();
+        let scan_overrides = store.overrides.clone();
+        let (startup_tx, startup_rx) = channel();
+        std::thread::spawn(move || {
+            let mut tracks = library::scan(&scan_dir, &scan_linked);
+            library::apply_overrides(&mut tracks, &scan_overrides);
+            tracing::info!(dir = %scan_dir.display(), count = tracks.len(), "冷启动曲库扫描完成");
+            let _ = startup_tx.send(BgLibraryResult::Startup { tracks });
+        });
         let volume = config.volume.clamp(0.0, 1.0);
         let mode = LoopMode::parse(&config.mode);
         let accent = AccentTheme::parse(&config.accent);
@@ -366,64 +375,28 @@ impl MusicApp {
             }
         };
 
-        // 恢复上次播放（只恢复曲目与进度，不自动播放）
-        let mut restore_index = None;
-        let mut resume_pos = None;
-        if config.resume
-            && !config.last_track.is_empty()
-            && let Some(index) = tracks
-                .iter()
-                .position(|track| track.path.to_string_lossy() == config.last_track)
-        {
-            restore_index = Some(index);
-            if config.last_position > 0.5 {
-                resume_pos = Some(Duration::from_secs_f32(config.last_position));
-            }
-        }
-
-        // 持久化的排序只作用于音乐库（All）；喜欢与自建列表默认按添加时间倒序，
-        // 只有用户真的点过表头才记住排序。
+        // 续播恢复依赖扫描出的曲目下标，首扫已后台化，改在 finish_startup 里完成。
+        // 这里只保留与曲库无关的排序 / 范围配置。
         let mut sorts: HashMap<String, Sort> = HashMap::new();
         if let Some(all_sort) = Sort::decode(&config.sort) {
             sorts.insert(Collection::All.key(), all_sort);
         }
         let sort = sorts.get(&Collection::All.key()).copied();
-        let restored_scope = Collection::parse(&config.last_scope);
-        // 重启后沿用上次的播放队列：按路径重新映射到本次扫描出的曲目下标
-        let restored_queue: Vec<usize> = config
-            .last_queue
-            .iter()
-            .filter_map(|path| {
-                tracks
-                    .iter()
-                    .position(|track| track.path.to_string_lossy() == path.as_str())
-            })
-            .collect();
-        let has_restored_queue = !restored_queue.is_empty();
-        let restored_cursor = restore_index
-            .and_then(|index| restored_queue.iter().position(|&item| item == index))
-            .unwrap_or(0);
-        let restored_source: Vec<usize> = match restored_scope {
-            Collection::All => (0..tracks.len()).collect(),
-            Collection::Recent => paths_to_indices(&tracks, &store.recent),
-            Collection::Liked => paths_to_indices(&tracks, &store.likes),
-            Collection::Playlist(index) => store
-                .playlists
-                .get(index)
-                .map(|list| paths_to_indices(&tracks, &list.tracks))
-                .unwrap_or_default(),
-        };
         let (embed_tx, embed_rx) = channel();
         let mut app = Self {
-            tracks,
-            bg_library: None,
+            tracks: Vec::new(),
+            startup_scanning: true,
+            bg_library: Some(BgLibraryJob {
+                label: "正在扫描曲库".to_string(),
+                rx: startup_rx,
+            }),
             visible: Vec::new(),
             grid: Vec::new(),
             search: String::new(),
             selected: None,
             selection: BTreeSet::new(),
             select_mode: false,
-            current: restore_index,
+            current: None,
             audio,
             volume,
             volume_before_mute: if volume > 0.0 { volume } else { 0.7 },
@@ -432,12 +405,12 @@ impl MusicApp {
             store,
             toast,
             was_empty: true,
-            seek_secs: resume_pos.map(|d| d.as_secs_f32()).unwrap_or(0.0),
+            seek_secs: 0.0,
             seek_dragging: false,
             pending_seek: None,
             config_dirty_at: None,
             load_failures: 0,
-            resume_pos,
+            resume_pos: None,
             view: View::Library,
             previous_view: View::Library,
             view_mode,
@@ -504,15 +477,11 @@ impl MusicApp {
             wheel_until: Instant::now(),
             sort,
             sorts,
-            play_queue: restored_queue,
-            play_cursor: restored_cursor,
+            play_queue: Vec::new(),
+            play_cursor: 0,
             play_seed: 0x1234_5678,
-            queue_scope: if restore_index.is_some() || has_restored_queue {
-                Some(restored_scope)
-            } else {
-                None
-            },
-            queue_source: restored_source,
+            queue_scope: None,
+            queue_source: Vec::new(),
             queue_open: false,
             queue_select: false,
             queue_rect: None,
@@ -955,6 +924,73 @@ impl MusicApp {
         });
     }
 
+    /// 冷启动首扫完成：落库并恢复上次的曲目 / 进度 / 队列。
+    ///
+    /// 这段逻辑原本在 `new()` 同步执行，首扫后台化后挪到这里，在 UI 线程一次性完成。
+    fn finish_startup(&mut self, tracks: Vec<Track>) {
+        self.tracks = tracks;
+        self.startup_scanning = false;
+
+        // 恢复上次播放（只恢复曲目与进度，不自动播放）。
+        let mut restore_index = None;
+        let mut resume_pos = None;
+        if self.config.resume
+            && !self.config.last_track.is_empty()
+            && let Some(index) = self
+                .tracks
+                .iter()
+                .position(|track| track.path.to_string_lossy() == self.config.last_track)
+        {
+            restore_index = Some(index);
+            if self.config.last_position > 0.5 {
+                resume_pos = Some(Duration::from_secs_f32(self.config.last_position));
+            }
+        }
+        self.current = restore_index;
+        self.resume_pos = resume_pos;
+        self.seek_secs = resume_pos.map(|d| d.as_secs_f32()).unwrap_or(0.0);
+
+        // 按路径恢复上次的播放队列。
+        let restored_scope = Collection::parse(&self.config.last_scope);
+        let restored_queue: Vec<usize> = self
+            .config
+            .last_queue
+            .iter()
+            .filter_map(|path| {
+                self.tracks
+                    .iter()
+                    .position(|track| track.path.to_string_lossy() == path.as_str())
+            })
+            .collect();
+        let has_restored_queue = !restored_queue.is_empty();
+        let restored_cursor = restore_index
+            .and_then(|index| restored_queue.iter().position(|&item| item == index))
+            .unwrap_or(0);
+        let restored_source: Vec<usize> = match restored_scope {
+            Collection::All => (0..self.tracks.len()).collect(),
+            Collection::Recent => paths_to_indices(&self.tracks, &self.store.recent),
+            Collection::Liked => paths_to_indices(&self.tracks, &self.store.likes),
+            Collection::Playlist(index) => self
+                .store
+                .playlists
+                .get(index)
+                .map(|list| paths_to_indices(&self.tracks, &list.tracks))
+                .unwrap_or_default(),
+        };
+        self.play_queue = restored_queue;
+        self.play_cursor = restored_cursor;
+        self.queue_source = restored_source;
+        self.queue_scope = if restore_index.is_some() || has_restored_queue {
+            Some(restored_scope)
+        } else {
+            None
+        };
+
+        self.rebuild_visible();
+        let count = self.tracks.len();
+        tracing::info!(count, "冷启动曲库已就绪");
+    }
+
     /// 在 UI 线程应用新曲库：按路径重映射队列 / 当前曲目，重建视图。
     fn apply_scanned_tracks(&mut self, tracks: Vec<Track>, current_path: Option<PathBuf>) {
         let old_paths: Vec<PathBuf> = std::mem::replace(&mut self.tracks, tracks)
@@ -1006,6 +1042,10 @@ impl MusicApp {
             .as_ref()
             .and_then(|job| job.rx.try_recv().ok());
         match done {
+            Some(BgLibraryResult::Startup { tracks }) => {
+                self.finish_startup(tracks);
+                self.bg_library = None;
+            }
             Some(BgLibraryResult::Rescan {
                 tracks,
                 current_path,
@@ -3004,6 +3044,55 @@ impl MusicApp {
 
     // ------------------------------------------------------------ 顶层布局
 
+    /// 冷启动首扫期间的骨架屏：标题占位 + 若干灰色行，配一个呼吸的「扫描中」指示。
+    /// 首扫一般很快，骨架只需传达「正在准备」而非精确进度。
+    fn draw_startup_skeleton(&mut self, ui: &mut egui::Ui) {
+        let p = self.p();
+        let accent = self.accent();
+        let width = ui.available_width().max(320.0);
+        let pulse = (self.clock * 3.0).sin() * 0.5 + 0.5;
+
+        ui.horizontal(|ui| {
+            let center = ui
+                .allocate_exact_size(Vec2::splat(22.0), Sense::hover())
+                .0
+                .center();
+            ui.painter().circle_filled(
+                center,
+                5.0 + 2.0 * pulse,
+                theme::with_alpha(accent, (120.0 + 135.0 * pulse) as u8),
+            );
+            ui.add_space(4.0);
+            ui.label(theme::heading("正在扫描曲库…", 22.0, p.text));
+        });
+        ui.add_space(10.0);
+        ui.label(theme::rich(
+            "首次扫描需要解析每首歌的标签与封面，请稍候",
+            11.5,
+            p.text_muted,
+        ));
+        ui.add_space(22.0);
+
+        let row_h = 52.0;
+        let row_count = ((ui.available_height() - 20.0) / row_h).floor().max(1.0) as usize;
+        for i in 0..row_count {
+            let alpha_scale = 1.0 - (i as f32 * 0.06).clamp(0.0, 0.5);
+            let color = theme::with_alpha(
+                p.divider,
+                ((if self.dark() { 70 } else { 40 }) as f32 * alpha_scale) as u8,
+            );
+            let (rect, _) = ui.allocate_exact_size(vec2(width, row_h - 6.0), Sense::hover());
+            ui.painter().rect_filled(rect, theme::RADIUS_CTRL, color);
+            // 左侧封面方块占位
+            let cover = Rect::from_min_size(rect.min, vec2(row_h - 12.0, row_h - 12.0));
+            ui.painter().rect_filled(
+                cover,
+                theme::RADIUS_SM as u8,
+                theme::with_alpha(p.divider, (if self.dark() { 40 } else { 22 }) as u8),
+            );
+        }
+    }
+
     fn draw_body(&mut self, ui: &mut egui::Ui, body: Rect) {
         let p = self.p();
         let nav_w = self.nav_width();
@@ -3059,6 +3148,11 @@ impl MusicApp {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_opacity(view_opacity);
+                if self.startup_scanning {
+                    // 冷启动首扫：先用骨架屏占位，扫描完成自动切回真实曲库。
+                    self.draw_startup_skeleton(ui);
+                    return;
+                }
                 match self.body_view() {
                     View::Library => self.draw_library(ui),
                     View::Settings => self.draw_settings(ui),
