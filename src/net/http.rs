@@ -143,7 +143,27 @@ mod imp {
         ) -> i32;
     }
 
-    const ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    #[repr(C)]
+    struct WinHttpProxyConfig {
+        access_type: u32,
+        proxy: *const u16,
+        proxy_bypass: *const u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpGetIEProxyConfigForCurrentUser(config: *mut WinHttpProxyConfig) -> i32;
+    }
+
+    // 0 = DEFAULT_PROXY 只读 WinHTTP 自己的配置（多数用户为空，等同直连），
+    // 3 = NAMED_PROXY 用注册表里的系统/浏览器代理，4 = AUTOMATIC_PROXY 自动发现。
+    const ACCESS_TYPE_NAMED_PROXY: u32 = 3;
+    const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const FLAG_SECURE: u32 = 0x0080_0000;
     const PORT_HTTP: u16 = 80;
     const PORT_HTTPS: u16 = 443;
@@ -236,21 +256,65 @@ mod imp {
         Some(String::from_utf16_lossy(&buffer[..end]))
     }
 
-    fn request_hop(
-        verb: &str,
-        url: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-        hops: u8,
-    ) -> Result<Vec<u8>, HttpError> {
-        let parsed = parse(url)?;
+    /// 读取系统 / 浏览器代理配置（IE 设置，VPN 与代理软件普遍写这里）。
+    /// Windows 的 `DEFAULT_PROXY` 只读 WinHTTP 独立配置，多数用户为空 → 实际直连；
+    /// 这里改读 IE 配置并显式传给 `NAMED_PROXY`，没有代理时用 `AUTOMATIC_PROXY`。
+    fn system_proxy() -> (u32, Vec<u16>, Vec<u16>) {
+        let mut config = WinHttpProxyConfig {
+            access_type: 0,
+            proxy: std::ptr::null(),
+            proxy_bypass: std::ptr::null(),
+        };
+        let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) };
+        if ok == 0 || config.proxy.is_null() || config.access_type != ACCESS_TYPE_NAMED_PROXY {
+            // 没有手动代理：交给 WinHTTP 自动发现（PAC / WPAD），仍比直连更友好。
+            return (ACCESS_TYPE_AUTOMATIC_PROXY, Vec::new(), Vec::new());
+        }
+        let copy_wide = |ptr: *const u16| -> Vec<u16> {
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            let mut end = 0;
+            while unsafe { *ptr.add(end) } != 0 {
+                end += 1;
+            }
+            unsafe { std::slice::from_raw_parts(ptr, end + 1) }.to_vec()
+        };
+        let proxy = copy_wide(config.proxy);
+        let bypass = copy_wide(config.proxy_bypass);
+        unsafe {
+            if !config.proxy.is_null() {
+                GlobalFree(config.proxy as *mut c_void);
+            }
+            if !config.proxy_bypass.is_null() {
+                GlobalFree(config.proxy_bypass as *mut c_void);
+            }
+        }
+        (ACCESS_TYPE_NAMED_PROXY, proxy, bypass)
+    }
+
+    /// 进程级复用一个 WinHTTP 会话，让 TLS 连接可以复用（不再每请求新建会话）。
+    fn shared_session() -> Result<Handle, HttpError> {
+        static SESSION: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+        if let Some(handle) = SESSION.get() {
+            return Ok(*handle);
+        }
         let agent = wide("RhythmMusicPlayer/0.9");
+        let (access, proxy, bypass) = system_proxy();
         let session = unsafe {
             WinHttpOpen(
                 agent.as_ptr(),
-                ACCESS_TYPE_DEFAULT_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
+                access,
+                if proxy.is_empty() {
+                    std::ptr::null()
+                } else {
+                    proxy.as_ptr()
+                },
+                if bypass.is_empty() {
+                    std::ptr::null()
+                } else {
+                    bypass.as_ptr()
+                },
                 0,
             )
         };
@@ -260,6 +324,19 @@ mod imp {
         unsafe {
             WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
         }
+        let _ = SESSION.set(session);
+        Ok(session)
+    }
+
+    fn request_hop(
+        verb: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        hops: u8,
+    ) -> Result<Vec<u8>, HttpError> {
+        let parsed = parse(url)?;
+        let session = shared_session()?;
 
         let result = (|| -> Result<HopOutcome, HttpError> {
             let host = wide(parsed.host);
@@ -400,7 +477,7 @@ mod imp {
             Ok(HopOutcome::Body(response))
         })();
 
-        unsafe { WinHttpCloseHandle(session) };
+        // session 是进程级共享的，不能在这里关闭。
         match result? {
             HopOutcome::Body(bytes) => Ok(bytes),
             HopOutcome::Redirect(location) => {

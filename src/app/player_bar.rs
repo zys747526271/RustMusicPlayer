@@ -550,7 +550,7 @@ impl MusicApp {
                 pos2(slider_right, bar_y + 9.0),
             );
             let duration = self.current_duration().as_secs_f32().max(1.0);
-            if let Some(value) = widgets::slider_at(
+            if let Some(feedback) = widgets::slider_at_feedback(
                 ui,
                 Id::unique("bar_seek"),
                 slider_rect,
@@ -561,8 +561,12 @@ impl MusicApp {
                 accent,
                 false,
             ) {
-                self.seek_secs = value;
-                self.pending_seek = Some(Duration::from_secs_f32(value));
+                // 拖动中只更新显示位置；松手才真正 seek，避免每帧 try_seek 让音频抽搐。
+                self.seek_secs = feedback.value;
+                self.seek_dragging = !feedback.released;
+                if feedback.released {
+                    self.pending_seek = Some(Duration::from_secs_f32(feedback.value));
+                }
             }
         }
     }

@@ -383,7 +383,8 @@ pub fn mix(base: Color32, target: Color32, t: f32) -> Color32 {
 /// 解析 `#rrggbb` / `rrggbb` 为颜色；无效时返回 None。
 pub fn parse_hex(s: &str) -> Option<Color32> {
     let s = s.trim().trim_start_matches('#').trim_start_matches("0x");
-    if s.len() != 6 {
+    // 先验证全 ASCII 再切片：6 字节但含多字节字符时 &s[0..2] 会越界 panic。
+    if s.len() != 6 || !s.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -1470,6 +1471,8 @@ mod tests {
         assert_eq!(parse_hex("8a8f9c"), Some(Color32::from_rgb(138, 143, 156)));
         assert_eq!(parse_hex("nope"), None);
         assert_eq!(parse_hex("#123"), None);
+        // 恰好 6 字节但含多字节字符：旧实现 &s[0..2] 落在汉字中间会 panic。
+        assert_eq!(parse_hex("红abc"), None);
         let c = Color32::from_rgb(12, 34, 56);
         assert_eq!(parse_hex(&to_hex(c)), Some(c));
     }

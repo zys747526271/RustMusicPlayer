@@ -195,9 +195,18 @@ pub fn slider_row(
     slider_at(ui, id, rect, value, min, max, p, accent, always_handle)
 }
 
+/// 滑块交互结果：`value` 是当前值，`released` 表示这一帧松手（点击或拖动结束）。
+///
+/// 拖动中 `released == false`，调用方只更新显示、不要执行 seek / 落盘等重操作。
+#[derive(Clone, Copy, Debug)]
+pub struct SliderFeedback {
+    pub value: f32,
+    pub released: bool,
+}
+
 /// 在指定矩形内绘制滑块（用于播放条这种绝对定位的布局）。
 #[allow(clippy::too_many_arguments)]
-pub fn slider_at(
+pub fn slider_at_feedback(
     ui: &mut egui::Ui,
     id: egui::Id,
     rect: Rect,
@@ -207,7 +216,7 @@ pub fn slider_at(
     p: Palette,
     accent: Color32,
     always_handle: bool,
-) -> Option<f32> {
+) -> Option<SliderFeedback> {
     let response = ui
         .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -248,13 +257,38 @@ pub fn slider_at(
             Stroke::new(1.0, theme::with_alpha(accent, 120)),
         );
     }
-    if (response.clicked() || response.dragged())
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        return Some(min + t * (max - min));
+    // drag_stopped 的那一帧 clicked/dragged 都为 false，必须单独纳入守卫，
+    // 否则松手位置不会被提交，拖动就永远无法真正 seek。
+    if response.clicked() || response.dragged() || response.drag_stopped() {
+        // 指针可能在拖动中移出滑块矩形，此时沿用传入的 value，松手仍能提交。
+        let value = response
+            .interact_pointer_pos()
+            .map(|pos| {
+                let t = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                min + t * (max - min)
+            })
+            .unwrap_or(value);
+        let released = response.drag_stopped() || response.clicked();
+        return Some(SliderFeedback { value, released });
     }
     None
+}
+
+/// 只关心数值的调用方（音量 / EQ / 歌词偏移）沿用旧接口。
+#[allow(clippy::too_many_arguments)]
+pub fn slider_at(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    value: f32,
+    min: f32,
+    max: f32,
+    p: Palette,
+    accent: Color32,
+    always_handle: bool,
+) -> Option<f32> {
+    slider_at_feedback(ui, id, rect, value, min, max, p, accent, always_handle)
+        .map(|feedback| feedback.value)
 }
 
 /// 圆角卡片容器。宽度固定为 `width`（内容列宽 = width - 40），

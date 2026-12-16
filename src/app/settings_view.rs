@@ -150,7 +150,7 @@ impl MusicApp {
                 {
                     offset = value;
                     self.config.lyric_offset = offset;
-                    self.config.save();
+                    self.request_config_save();
                 }
                 ui.label(theme::rich(
                     format!("{:+.2} 秒", self.config.lyric_offset),

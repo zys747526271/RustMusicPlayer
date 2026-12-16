@@ -113,7 +113,14 @@ pub struct MusicApp {
     toast: Option<Toast>,
     was_empty: bool,
     seek_secs: f32,
+    /// 正在拖动进度条：dragging 期间 tick 不用播放位置覆盖显示值，也不 seek。
+    seek_dragging: bool,
     pending_seek: Option<Duration>,
+    /// 配置待落盘时间：音量 / EQ / 歌词偏移等滑杆高频变动时只记时间，
+    /// 停手 500ms 后才真正写盘，避免拖一次滑杆写几十次。
+    config_dirty_at: Option<Instant>,
+    /// 连续解码失败次数：全坏文件时避免每帧自动跳曲 + 弹 toast 刷屏。
+    load_failures: usize,
     /// 启动时恢复的播放进度，首次播放该曲目时生效
     resume_pos: Option<Duration>,
     view: View,
@@ -397,7 +404,10 @@ impl MusicApp {
             toast,
             was_empty: true,
             seek_secs: resume_pos.map(|d| d.as_secs_f32()).unwrap_or(0.0),
+            seek_dragging: false,
             pending_seek: None,
+            config_dirty_at: None,
+            load_failures: 0,
             resume_pos,
             view: View::Library,
             previous_view: View::Library,
@@ -1121,6 +1131,7 @@ impl MusicApp {
         }
         let path = self.tracks[index].path.clone();
         tracing::info!(index, path = %path.display(), "播放曲目");
+        let mut abort_after_failures = false;
         if let Some(engine) = self.audio.as_mut() {
             match engine.play(&path) {
                 Ok(()) => {
@@ -1130,7 +1141,9 @@ impl MusicApp {
                     self.pause_pending = false;
                     self.current = Some(index);
                     self.selected = Some(index);
+                    self.load_failures = 0;
                     self.seek_secs = 0.0;
+                    self.seek_dragging = false;
                     self.pending_seek = None;
                     self.resume_pos = None;
                     self.was_empty = false;
@@ -1155,10 +1168,28 @@ impl MusicApp {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    tracing::error!(path = %path.display(), error = %reason, "播放失败");
-                    self.notify(format!("无法播放 {name}：{reason}"));
+                    self.load_failures = self.load_failures.saturating_add(1);
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %reason,
+                        failures = self.load_failures,
+                        "播放失败"
+                    );
+                    // 连续失败数达到队列长度，说明剩下的全是坏文件：停止自动跳曲，
+                    // 只提示一次，避免每帧 advance + toast 刷屏。
+                    if self.load_failures >= self.play_queue.len().max(1) {
+                        abort_after_failures = true;
+                    } else {
+                        self.notify(format!("无法播放 {name}：{reason}"));
+                    }
                 }
             }
+        }
+        if abort_after_failures {
+            let total = self.load_failures;
+            self.stop_playback();
+            self.notify(format!("连续 {total} 首无法播放，已停止自动跳曲"));
+            return;
         }
         if switched {
             self.apply_output_gain();
@@ -1282,6 +1313,8 @@ impl MusicApp {
 
     /// 记录当前曲目与进度，供下次启动从同一位置继续。
     fn persist_position(&mut self) {
+        // 进度快照本身就是一次完整落盘，顺手清掉滑杆的脏标记。
+        self.config_dirty_at = None;
         if let Some(index) = self.current {
             self.config.last_track = self.tracks[index].path.to_string_lossy().into_owned();
             self.config.last_position = self.seek_secs.max(0.0);
@@ -1307,7 +1340,9 @@ impl MusicApp {
         self.current = None;
         self.selected = None;
         self.was_empty = true;
+        self.load_failures = 0;
         self.seek_secs = 0.0;
+        self.seek_dragging = false;
         self.pending_seek = None;
         self.resume_pos = None;
         self.lyric_ready = false;
@@ -1446,6 +1481,11 @@ impl MusicApp {
         }
     }
 
+    /// 高频改动（滑杆 / 键盘）只登记脏标记，停手 500ms 后统一落盘。
+    fn request_config_save(&mut self) {
+        self.config_dirty_at = Some(Instant::now());
+    }
+
     fn set_volume(&mut self, value: f32) {
         self.volume = value.clamp(0.0, 1.0);
         if !self.is_muted() {
@@ -1453,7 +1493,7 @@ impl MusicApp {
         }
         self.apply_output_gain();
         self.config.volume = self.volume;
-        self.config.save();
+        self.request_config_save();
     }
 
     fn cycle_mode(&mut self) {
@@ -1563,7 +1603,7 @@ impl MusicApp {
         self.config.bass_boost = self.eq.bass_boost;
         self.config.reverb_mix = self.eq.reverb;
         self.config.stereo_width = self.eq.stereo_width;
-        self.config.save();
+        self.request_config_save();
         if let Some(engine) = self.audio.as_mut() {
             engine.set_eq(&self.eq);
         }
@@ -1749,8 +1789,8 @@ impl MusicApp {
             }
             self.seek_secs = position.as_secs_f32();
             self.lyric_ready = false;
-        } else if self.current.is_some() {
-            // 只有音频真正载入后才用车载时钟，避免恢复曲目时被 0 覆盖
+        } else if self.current.is_some() && !self.seek_dragging {
+            // 只有音频真正载入后才用车载时钟；拖动期间保留用户拖到的位置。
             if let Some(engine) = self.audio.as_ref()
                 && !engine.empty()
             {
@@ -1775,6 +1815,14 @@ impl MusicApp {
         self.ensure_match_cover();
         self.poll_cover_apply();
 
+        // 滑杆停手 500ms 后落盘；仍在连续拖动则不断顺延，拖一次只写一次。
+        if self
+            .config_dirty_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+        {
+            self.config.save();
+            self.config_dirty_at = None;
+        }
         // 每 5 秒记录一次播放进度，异常退出也能大致恢复
         if self.playing() && self.last_save.elapsed() > Duration::from_secs(5) {
             self.last_save = Instant::now();
@@ -2371,7 +2419,7 @@ impl MusicApp {
                                 ui, offset, -10.0, 10.0, slider_w, p, accent, true,
                             ) {
                                 self.config.lyric_offset = value;
-                                self.config.save();
+                                self.request_config_save();
                                 self.lyric_ready = false;
                             }
                             ui.add_space(6.0);
