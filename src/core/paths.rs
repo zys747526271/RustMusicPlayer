@@ -6,14 +6,55 @@
 //! 首次启动会一次性创建应用根、`data/`、`data/artwork/`、`logs/`、`music/`。
 //! 配置里保存的应用内路径写成相对路径；老版本留下的绝对路径按「写入时的应用根」
 //! 重定位到当前根目录，避免整个文件夹搬走后仍指向开发机上的旧位置。
+//!
+//! 应用根可被环境变量 `MP_APP_ROOT` 覆盖（便携部署 / 单元测试隔离）；
+//! 测试构建默认落到进程专属临时目录，绝不污染仓库里真实的 logs/ 与 data/artwork/。
 
 use std::path::{Path, PathBuf};
 
 /// 编译期项目根，仅用于识别老配置里遗留的开发路径（**只读比较，不用于任何写盘**）。
 const LEGACY_BUILD_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
+/// 应用根目录覆盖变量。设置后 logs/、data/、music/ 全部落到指定目录。
+pub const APP_ROOT_ENV: &str = "MP_APP_ROOT";
+
+/// 把「显式的根目录覆盖值」解析成路径：空白视为未设置。
+///
+/// 抽成纯函数是为了能在单测里覆盖分支，而不去改动进程级环境变量
+/// （并行测试同时 set/remove env 会互相踩，edition 2024 下还是 unsafe）。
+pub(crate) fn override_root(explicit: Option<&str>) -> Option<PathBuf> {
+    explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// 应用根目录。
+///
+/// 优先级：`MP_APP_ROOT` 环境变量 > 测试构建临时根 > 调试版项目根 / 发布版 exe 所在目录。
 pub fn app_root() -> PathBuf {
+    if let Ok(value) = std::env::var(APP_ROOT_ENV)
+        && let Some(root) = override_root(Some(&value))
+    {
+        return root;
+    }
+    default_app_root()
+}
+
+/// 没有环境变量覆盖时的默认根目录（测试 / 调试 / 发布三种构建各自隔离）。
+#[cfg(test)]
+fn default_app_root() -> PathBuf {
+    // 所有单元测试共享一个进程级临时根，互不干扰也不污染仓库。
+    static TEST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TEST_ROOT
+        .get_or_init(|| {
+            std::env::temp_dir().join(format!("rhythm_music_test_{}", std::process::id()))
+        })
+        .clone()
+}
+
+#[cfg(not(test))]
+fn default_app_root() -> PathBuf {
     #[cfg(debug_assertions)]
     {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -169,6 +210,42 @@ pub fn portable_str(value: &str, root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_root_parses_only_nonblank_values() {
+        assert_eq!(
+            override_root(Some(r"D:\tmp\rmp")),
+            Some(PathBuf::from(r"D:\tmp\rmp"))
+        );
+        assert_eq!(override_root(Some("   ")), None);
+        assert_eq!(override_root(Some("")), None);
+        assert_eq!(override_root(None), None);
+        // 首尾空白应被去掉，避免路径末尾多出空格导致找不到目录。
+        assert_eq!(
+            override_root(Some("  /tmp/rmp  ")),
+            Some(PathBuf::from("/tmp/rmp"))
+        );
+    }
+
+    #[test]
+    fn test_build_root_is_isolated_from_repo() {
+        // 外部显式设置 MP_APP_ROOT 时以它为准，跳过隔离断言。
+        if std::env::var(APP_ROOT_ENV).is_ok() {
+            return;
+        }
+        // 测试构建下 app_root 必须是临时目录，绝不落在编译期项目根。
+        let root = app_root();
+        assert!(
+            !root.starts_with(LEGACY_BUILD_ROOT),
+            "测试根不应污染仓库目录：{}",
+            root.display()
+        );
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "测试根应位于系统临时目录：{}",
+            root.display()
+        );
+    }
 
     #[test]
     fn default_music_dir_named_music() {
