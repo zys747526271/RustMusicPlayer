@@ -52,6 +52,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 曲库重扫后按「曲目路径」把下标型状态映射到新曲库。
+///
+/// 下标会因为新增 / 删除 / 排序变化而位移，直接用旧下标会跳错歌。
+/// 映射不到的曲目（被移出曲库）直接丢弃；返回的游标指向当前曲目在新队列里的位置。
+/// 纯函数，单独测试，避免依赖完整 `MusicApp`。
+fn remap_indices_by_path(
+    old_paths: &[PathBuf],
+    new_paths: &[PathBuf],
+    current_path: Option<&PathBuf>,
+    play_queue: &[usize],
+    queue_source: &[usize],
+    queue_removed: &HashSet<usize>,
+) -> (Option<usize>, Vec<usize>, Vec<usize>, HashSet<usize>, usize) {
+    let new_index: HashMap<&std::path::Path, usize> = new_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_path(), index))
+        .collect();
+    let translate = |old: usize| -> Option<usize> {
+        old_paths
+            .get(old)
+            .and_then(|path| new_index.get(path.as_path()).copied())
+    };
+    let current = current_path.and_then(|path| new_index.get(path.as_path()).copied());
+    let queue: Vec<usize> = play_queue
+        .iter()
+        .filter_map(|&old| translate(old))
+        .collect();
+    let source: Vec<usize> = queue_source
+        .iter()
+        .filter_map(|&old| translate(old))
+        .collect();
+    let removed: HashSet<usize> = queue_removed
+        .iter()
+        .filter_map(|&old| translate(old))
+        .collect();
+    let cursor = current
+        .and_then(|index| queue.iter().position(|&item| item == index))
+        .unwrap_or(0);
+    (current, queue, source, removed, cursor)
+}
+
 pub struct MusicApp {
     tracks: Vec<Track>,
     visible: Vec<usize>,
@@ -842,18 +884,42 @@ impl MusicApp {
     }
 
     fn rescan(&mut self) {
-        let current_path = self
-            .current
-            .and_then(|index| self.tracks.get(index))
-            .map(|track| track.path.clone());
+        // 曲库重扫会重排所有下标。先留住旧曲库的路径顺序，扫描完按路径把
+        // 当前曲目、播放队列、队列来源、已移除集合一起映射过去；只有真的
+        // 不在新曲库里的曲目才失效。否则「下一曲」会按旧下标跳到别的歌。
+        let old_paths: Vec<PathBuf> = self.tracks.iter().map(|track| track.path.clone()).collect();
+        let current_path = self.current.and_then(|index| old_paths.get(index)).cloned();
         crate::artifacts::set_library_root(&self.config.music_dir);
         let mut tracks = library::scan(&self.config.music_dir, &self.store.linked);
         library::apply_overrides(&mut tracks, &self.store.overrides);
+        let new_paths: Vec<PathBuf> = tracks.iter().map(|track| track.path.clone()).collect();
+        tracing::info!(count = tracks.len(), "重新扫描曲库");
+
+        let (current, queue, source, removed, cursor) = remap_indices_by_path(
+            &old_paths,
+            &new_paths,
+            current_path.as_ref(),
+            &self.play_queue,
+            &self.queue_source,
+            &self.queue_removed,
+        );
         self.tracks = tracks;
-        tracing::info!(count = self.tracks.len(), "重新扫描曲库");
-        // 刷新后按路径重新定位当前曲目，避免播放状态错位
-        self.current =
-            current_path.and_then(|path| self.tracks.iter().position(|track| track.path == path));
+        self.current = current;
+        self.play_queue = queue;
+        self.queue_source = source;
+        self.queue_removed = removed;
+        self.play_cursor = cursor;
+        // 队列全部失效但当前曲目还在：至少让它自己成队，保证上下曲可用。
+        if self.play_queue.is_empty()
+            && let Some(current) = self.current
+        {
+            self.play_queue = vec![current];
+            self.queue_source = vec![current];
+            self.play_cursor = 0;
+        }
+        if self.play_queue.is_empty() {
+            self.queue_scope = None;
+        }
         // 不把当前曲目设成「选中」：它可能在多个列表里都出现，
         // 播放高亮由 is_current_in_scope 负责，选中态只跟随用户点击。
         self.selected = None;
@@ -3086,7 +3152,9 @@ impl eframe::App for MusicApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Collection, MusicApp, View, apply_list_order, in_overlay_rects};
+    use super::{
+        Collection, MusicApp, View, apply_list_order, in_overlay_rects, remap_indices_by_path,
+    };
     use crate::library::Track;
     use crate::sort::Sort;
     use eframe::egui::{Rect, pos2, vec2};
@@ -3231,6 +3299,47 @@ mod tests {
         assert!(MusicApp::track_needs_match(false, true));
         assert!(MusicApp::track_needs_match(true, false));
         assert!(MusicApp::track_needs_match(false, false));
+    }
+
+    #[test]
+    fn rescan_remaps_queue_by_path_not_index() {
+        // 旧曲库顺序：a, b, c；新曲库在 a 前插了一首 x，并删掉了 c。
+        let old = vec![
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+            PathBuf::from("c.flac"),
+        ];
+        let new = vec![
+            PathBuf::from("x.flac"),
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+        ];
+        let current = PathBuf::from("b.flac");
+        let queue = vec![2usize, 0, 1]; // c, a, b
+        let source = vec![0usize, 1, 2];
+        // 已移除集合含 b(旧1，仍在库 → 映射到新2)与 c(旧2，已删 → 丢弃)。
+        let removed: std::collections::HashSet<usize> = [1, 2].into_iter().collect();
+
+        let (cur, new_queue, new_source, new_removed, cursor) =
+            remap_indices_by_path(&old, &new, Some(&current), &queue, &source, &removed);
+        assert_eq!(cur, Some(2), "当前曲目 b 应从旧下标 1 移到新下标 2");
+        assert_eq!(new_queue, vec![1, 2], "c 被删除应丢弃，a/b 按新下标重排");
+        assert_eq!(new_source, vec![1, 2], "队列来源同样按路径映射，c 丢弃");
+        assert!(new_removed.contains(&2), "b 仍在库，旧1 应映射到新2");
+        assert_eq!(new_removed.len(), 1, "c 已不在库，应丢弃");
+        assert_eq!(cursor, 1, "游标应指向当前曲目在新队列中的位置");
+    }
+
+    #[test]
+    fn rescan_drops_current_when_track_disappears() {
+        let old = vec![PathBuf::from("a.flac")];
+        let new = vec![PathBuf::from("b.flac")];
+        let current = PathBuf::from("a.flac");
+        let (cur, queue, _source, _removed, cursor) =
+            remap_indices_by_path(&old, &new, Some(&current), &[0], &[0], &Default::default());
+        assert_eq!(cur, None, "当前曲目已不在新曲库应失活");
+        assert!(queue.is_empty(), "映射不到的队列项应丢弃");
+        assert_eq!(cursor, 0);
     }
 
     #[test]
