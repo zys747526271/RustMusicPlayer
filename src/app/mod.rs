@@ -149,6 +149,8 @@ pub struct MusicApp {
     config_dirty_at: Option<Instant>,
     /// 连续解码失败次数：全坏文件时避免每帧自动跳曲 + 弹 toast 刷屏。
     load_failures: usize,
+    /// 上一次手动切曲时间：快速连点上一曲 / 下一曲时去抖，避免连续重载多次。
+    last_manual_skip: Option<Instant>,
     /// 启动时恢复的播放进度，首次播放该曲目时生效
     resume_pos: Option<Duration>,
     view: View,
@@ -410,6 +412,7 @@ impl MusicApp {
             pending_seek: None,
             config_dirty_at: None,
             load_failures: 0,
+            last_manual_skip: None,
             resume_pos: None,
             view: View::Library,
             previous_view: View::Library,
@@ -930,6 +933,10 @@ impl MusicApp {
     fn finish_startup(&mut self, tracks: Vec<Track>) {
         self.tracks = tracks;
         self.startup_scanning = false;
+        // 顺手清掉链接曲目里已经不存在的死链，避免每次扫描都白查一遍。
+        if self.store.prune_dead_links() > 0 {
+            self.store.save();
+        }
 
         // 恢复上次播放（只恢复曲目与进度，不自动播放）。
         let mut restore_index = None;
@@ -993,6 +1000,12 @@ impl MusicApp {
 
     /// 在 UI 线程应用新曲库：按路径重映射队列 / 当前曲目，重建视图。
     fn apply_scanned_tracks(&mut self, tracks: Vec<Track>, current_path: Option<PathBuf>) {
+        // 匹配窗口正开着的曲目：先记住路径，重扫后按路径重新定位，避免下标错位。
+        let picker_path = self
+            .match_picker
+            .as_ref()
+            .and_then(|picker| self.tracks.get(picker.index))
+            .map(|track| track.path.clone());
         let old_paths: Vec<PathBuf> = std::mem::replace(&mut self.tracks, tracks)
             .into_iter()
             .map(|track| track.path)
@@ -1030,6 +1043,22 @@ impl MusicApp {
             self.lyric_ready = false;
             if let Some(engine) = self.audio.as_mut() {
                 engine.stop();
+            }
+        }
+        // 顺手清理已不存在的链接死链。
+        if self.store.prune_dead_links() > 0 {
+            self.store.save();
+        }
+        // 匹配窗口的目标曲目：映射到新下标；曲目已被移出曲库则关窗，避免误应用到别的歌。
+        if let Some(path) = picker_path
+            && let Some(picker) = self.match_picker.as_mut()
+        {
+            match new_paths.iter().position(|candidate| candidate == &path) {
+                Some(index) => picker.index = index,
+                None => {
+                    self.match_picker = None;
+                    self.cover_apply = None;
+                }
             }
         }
         self.rebuild_visible();
@@ -1364,13 +1393,28 @@ impl MusicApp {
         }
     }
 
+    /// 用户手动切曲：250ms 内的连点只认第一次，避免快速连点反复重载 / 闪屏。
+    /// 曲目自然结束的自动切曲不走这里，不受去抖影响。
+    pub(crate) fn request_skip(&mut self, delta: isize) {
+        let now = Instant::now();
+        if self
+            .last_manual_skip
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.last_manual_skip = Some(now);
+        self.advance(delta);
+    }
+
     fn advance(&mut self, delta: isize) {
         if self.tracks.is_empty() {
             return;
         }
         // 下一曲旧极光左移、新极光右进；上一曲相反。
         self.aurora_dir_hint = if delta < 0 { -1 } else { 1 };
-        if self.mode == LoopMode::One && delta > 0 {
+        // 单曲循环下「上一曲 / 下一曲」都重播当前曲目，不沿队列走。
+        if self.mode == LoopMode::One {
             if let Some(index) = self.current {
                 self.play_index(index);
             }
@@ -2117,10 +2161,10 @@ impl MusicApp {
             self.set_volume(self.volume - 0.05);
         }
         if input.ctrl && input.n {
-            self.advance(1);
+            self.request_skip(1);
         }
         if input.ctrl && input.p {
-            self.advance(-1);
+            self.request_skip(-1);
         }
         if input.ctrl && input.q {
             self.queue_open = !self.queue_open;

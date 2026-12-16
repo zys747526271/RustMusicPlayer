@@ -225,7 +225,7 @@ pub fn read_source_hash(path: &Path) -> Option<String> {
 }
 
 /// 曲目信息（在线匹配得到的标题 / 艺术家 / 专辑 / 来源）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub title: String,
     pub artist: String,
@@ -237,24 +237,24 @@ pub struct Meta {
 }
 
 /// 写入曲目信息（永远写应用内存储，不动音频目录）。
+///
+/// 用 toml crate 序列化：标题含换行 / 引号 / 反斜杠时会被正确转义，
+/// 旧版手写 `title = "..."` 的解析坑（换行把字段截断）不再出现。
 pub fn write_meta(path: &Path, meta: &Meta) -> Result<PathBuf, String> {
     let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
     let target = dir.join("meta.toml");
-    let body = format!(
-        "title = {}\nartist = {}\nalbum = {}\nsource = {}\nat = {}\n",
-        toml_string(&meta.title),
-        toml_string(&meta.artist),
-        toml_string(&meta.album),
-        toml_string(&meta.source),
-        meta.at
-    );
+    let body = toml::to_string_pretty(meta).map_err(|reason| reason.to_string())?;
     std::fs::write(&target, body).map_err(|reason| reason.to_string())?;
     Ok(target)
 }
 
-/// 读取曲目信息。
+/// 读取曲目信息。优先用 TOML 解析；旧格式若有无法解析的残留则退回逐行读取。
 pub fn read_meta(path: &Path) -> Option<Meta> {
     let text = std::fs::read_to_string(dir(path).join("meta.toml")).ok()?;
+    if let Ok(meta) = toml::from_str::<Meta>(&text) {
+        return Some(meta);
+    }
+    // 兼容极老的手写文件：逐行取 key=value，去掉两侧引号。
     let mut meta = Meta::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -273,14 +273,26 @@ pub fn read_meta(path: &Path) -> Option<Meta> {
     Some(meta)
 }
 
-fn toml_string(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_round_trips_newlines_and_quotes() {
+        // 只验证 toml 序列化往返：不碰全局 library root，避免并行测试互相改根。
+        let meta = Meta {
+            title: "第一行\n第二行 \"引号\"".into(),
+            artist: "A\\B".into(),
+            album: "专辑".into(),
+            source: "QQ".into(),
+            at: 7,
+        };
+        let text = toml::to_string_pretty(&meta).unwrap();
+        let back: Meta = toml::from_str(&text).unwrap();
+        assert_eq!(back.title, meta.title);
+        assert_eq!(back.artist, meta.artist);
+        assert_eq!(back.at, 7);
+    }
 
     #[test]
     fn key_is_stable_and_path_specific() {

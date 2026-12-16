@@ -445,7 +445,7 @@ impl MusicApp {
                 1.1,
             );
             if response.clicked() {
-                self.advance(delta);
+                self.request_skip(delta);
             }
         }
 

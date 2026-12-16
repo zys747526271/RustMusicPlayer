@@ -282,6 +282,15 @@ impl Store {
     pub fn remove_link(&mut self, path: &str) {
         self.linked.retain(|entry| entry != path);
     }
+
+    /// 清理链接曲目里已经不存在的文件（外部删歌 / 搬走后留下的死链）。
+    /// 返回被清掉的数量。内存中的 linked 都是绝对路径，可直接判存在。
+    pub fn prune_dead_links(&mut self) -> usize {
+        let before = self.linked.len();
+        self.linked
+            .retain(|entry| !entry.is_empty() && std::path::Path::new(entry).is_file());
+        before - self.linked.len()
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +377,20 @@ mod tests {
         let removed = store.remove_from_playlist(index, &["a".to_string(), "c".to_string()]);
         assert_eq!(removed, 2);
         assert_eq!(store.playlists[index].tracks, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn prune_dead_links_keeps_existing_files() {
+        let mut store = Store::default();
+        let existing = std::env::temp_dir().join(format!("rmp_link_alive_{}", std::process::id()));
+        std::fs::write(&existing, b"x").unwrap();
+        let missing = std::env::temp_dir().join(format!("rmp_link_missing_{}", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        store.add_link(&existing.to_string_lossy());
+        store.add_link(&missing.to_string_lossy());
+        assert_eq!(store.prune_dead_links(), 1);
+        assert_eq!(store.linked, vec![existing.to_string_lossy().into_owned()]);
+        let _ = std::fs::remove_file(&existing);
     }
 
     #[test]
