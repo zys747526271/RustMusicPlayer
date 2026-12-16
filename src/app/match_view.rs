@@ -370,8 +370,10 @@ impl MusicApp {
 
                                         if tab == 1 && !item.text.is_empty() {
                                             ui.add_space(92.0);
-                                            let preview: String = item
-                                                .text
+                                            // 预览里不显示逐字时间戳标签；应用后仍使用原文解析 KTV。
+                                            let plain =
+                                                crate::lyrics::strip_inline_tags(&item.text);
+                                            let preview: String = plain
                                                 .lines()
                                                 .take(14)
                                                 .collect::<Vec<_>>()

@@ -128,7 +128,13 @@ pub fn is_media(path: &Path) -> bool {
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase())
             .as_deref(),
-        Some("lrc") | Some("jpg") | Some("jpeg") | Some("png") | Some("webp")
+        Some("lrc")
+            | Some("krc")
+            | Some("qrc")
+            | Some("jpg")
+            | Some("jpeg")
+            | Some("png")
+            | Some("webp")
     )
 }
 
@@ -151,6 +157,17 @@ pub fn collect_media(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
     walk(dir, 0, out);
+}
+
+fn read_word_sidecar(
+    path: &Path,
+    decode: fn(&str) -> Result<String, String>,
+    convert: fn(&str) -> String,
+) -> Option<String> {
+    let raw = crate::text::read_file(path)?;
+    let decoded = decode(&raw).ok()?;
+    let lrc = convert(&decoded);
+    (!lrc.trim().is_empty()).then_some(lrc)
 }
 
 fn read_track(path: &Path) -> Option<Track> {
@@ -190,10 +207,25 @@ fn read_track(path: &Path) -> Option<Track> {
         duration
     };
 
-    // 歌词优先级：应用内存储 > 内嵌标签 > 音频同名 .lrc
+    // 歌词优先级：应用内存储 > 内嵌标签 > 同名 .lrc / .krc / .qrc。
+    // KRC / QRC 先转成增强 LRC，逐字信息就能被现有解析器直接消费。
     let lyric_lines = artifacts::read_lyrics(path)
         .or_else(|| embed::read_embedded_lyrics(path))
         .or_else(|| crate::text::read_file(&path.with_extension("lrc")))
+        .or_else(|| {
+            read_word_sidecar(
+                &path.with_extension("krc"),
+                crate::word_lyrics::decode_krc_text,
+                crate::word_lyrics::krc_to_lrc,
+            )
+        })
+        .or_else(|| {
+            read_word_sidecar(
+                &path.with_extension("qrc"),
+                crate::word_lyrics::decode_qrc_text,
+                crate::word_lyrics::qrc_to_lrc,
+            )
+        })
         .map(|text| lyrics::parse_lrc(&text))
         .unwrap_or_default();
 
@@ -454,7 +486,7 @@ fn find_sidecars_in(audio: &Path, files: &[PathBuf]) -> Sidecars {
             n.contains("cover") || n.contains("art") || n.contains("album")
         });
 
-        if ext == "lrc" {
+        if matches!(ext.as_str(), "lrc" | "krc" | "qrc") {
             // 相关性是准入门槛：无关歌词绝不采纳，同目录只是加权。
             let relevance = name_relevance(&stem, &name);
             if relevance == 0 {
@@ -471,7 +503,27 @@ fn find_sidecars_in(audio: &Path, files: &[PathBuf]) -> Sidecars {
                 && let Ok(bytes) = fs::read(path)
                 && !bytes.is_empty()
             {
-                lrc_best = Some((score, bytes));
+                // KRC / QRC 统一转成增强 LRC，后面嵌入和读取都只处理一种格式。
+                let lyrics_bytes = match ext.as_str() {
+                    "krc" => {
+                        let text = crate::text::decode(&bytes);
+                        let Ok(decoded) = crate::word_lyrics::decode_krc_text(&text) else {
+                            continue;
+                        };
+                        crate::word_lyrics::krc_to_lrc(&decoded).into_bytes()
+                    }
+                    "qrc" => {
+                        let text = crate::text::decode(&bytes);
+                        let Ok(decoded) = crate::word_lyrics::decode_qrc_text(&text) else {
+                            continue;
+                        };
+                        crate::word_lyrics::qrc_to_lrc(&decoded).into_bytes()
+                    }
+                    _ => bytes,
+                };
+                if !lyrics_bytes.is_empty() {
+                    lrc_best = Some((score, lyrics_bytes));
+                }
             }
         } else if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
             let relevance = cover_relevance(&stem, &name);
@@ -677,6 +729,8 @@ mod tests {
     fn media_extensions_include_lyrics_and_cover() {
         assert!(is_media(Path::new("a.mp3")));
         assert!(is_media(Path::new("a.lrc")));
+        assert!(is_media(Path::new("a.krc")));
+        assert!(is_media(Path::new("a.qrc")));
         assert!(is_media(Path::new("cover.JPG")));
         assert!(!is_media(Path::new("a.txt")));
     }
@@ -734,6 +788,20 @@ mod tests {
         let second = allocate_target(&root, "歌-歌手", "flac", &source_b).unwrap();
         assert_eq!(second.file_name().unwrap(), "歌-歌手 (2).flac");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_sidecars_converts_krc_to_word_lrc() {
+        let root = std::env::temp_dir().join(format!("rhythm_krc_sidecar_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let song = root.join("song.mp3");
+        let krc = root.join("song.krc");
+        std::fs::write(&krc, "[0,300]<0,100>我<100,100>爱<200,100>你").unwrap();
+        let found = find_sidecars(&song, &root);
+        let text = String::from_utf8(found.lyrics.unwrap()).unwrap();
+        assert!(text.contains("<00:00.000>我"));
+        assert!(text.contains("<00:00.200>你"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

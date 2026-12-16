@@ -234,6 +234,15 @@ fn to_track_info(source: Source, item: &RankedCandidate) -> TrackInfo {
     }
 }
 
+/// 酷狗 / QQ 的旧缓存可能还是普通 LRC。为了让逐字升级立刻生效，
+/// 这两个来源只在缓存里已有行内时间轴时才复用，否则重新拉一次 KRC / QRC。
+fn cached_lyric_is_usable(source: Source, text: &str) -> bool {
+    if matches!(source, Source::Kugou | Source::QQMusic) {
+        return crate::lyrics::has_word_timeline(text);
+    }
+    true
+}
+
 fn to_lyric_choice(source: Source, item: &RankedCandidate, text: String) -> LyricChoice {
     LyricChoice {
         title: item.candidate.title.clone(),
@@ -275,6 +284,7 @@ pub(crate) fn run_match(
         for source in lyric_source_order(preferred, plan.lyric_sources, None) {
             if let Some(record) = store.lyric(original, source)
                 && !record.text.trim().is_empty()
+                && cached_lyric_is_usable(source, &record.text)
             {
                 outcome.lyric = Some(record.text);
                 outcome
@@ -572,6 +582,7 @@ mod tests {
             duration_ms,
             cover_url: "https://img.test/cover.jpg".into(),
             id: id.into(),
+            numeric_id: String::new(),
         }
     }
 
@@ -707,6 +718,45 @@ mod tests {
                 (Source::Kugou, "稻香 周杰伦".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn old_plain_kugou_cache_is_refreshed_for_word_timeline() {
+        let providers = FakeProviders::new(
+            |source, _query, _keyword| match source {
+                Source::Kugou => Ok(vec![cand(Source::Kugou, "k1", "稻香", "周杰伦", "", 0)]),
+                _ => Ok(Vec::new()),
+            },
+            |_, _, _| Ok(Some("[00:01.00]<00:01.00>稻<00:01.50>香".into())),
+        );
+        let store = Store::memory();
+        let query = Query::new("稻香", "周杰伦");
+        store.put_lyric(
+            &query,
+            Source::Kugou,
+            "稻香",
+            "周杰伦",
+            "",
+            100,
+            "[00:01.00]稻香",
+        );
+        let outcome = run_match(
+            &providers,
+            &store,
+            &query,
+            Wants::new(false, true, false),
+            &MatchPlan {
+                info_sources: &[],
+                lyric_sources: &[Source::Kugou],
+            },
+        );
+        assert!(
+            outcome
+                .lyric
+                .as_deref()
+                .is_some_and(|text| text.contains("<00:01.00>"))
+        );
+        assert_eq!(providers.lyric_calls(), vec![(Source::Kugou, "k1".into())]);
     }
 
     #[test]

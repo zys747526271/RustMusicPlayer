@@ -2276,6 +2276,7 @@ dependencies = [
  "chrono",
  "eframe",
  "encoding_rs",
+ "flate2",
  "image",
  "lofty",
  "rodio",

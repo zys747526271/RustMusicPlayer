@@ -113,6 +113,7 @@ pub(crate) fn parse_search(json: &Value, _query: &Query) -> Vec<Candidate> {
             duration_ms,
             cover_url: String::new(),
             id,
+            numeric_id: String::new(),
         });
     }
     out

@@ -1,5 +1,5 @@
 //! QQ 音乐：移动端搜索（新 `comm` + `req_1` 信封，实测最稳定）失败 / 为空时回退桌面接口；
-//! 歌词走 `fcg_query_lyric_new`。
+//! 歌词优先走 `lyric_download.fcg` 的 QRC 逐字节，失败时回退 `fcg_query_lyric_new` 的普通 LRC。
 
 use serde_json::{Map, Value, json};
 
@@ -9,6 +9,7 @@ use super::super::transport;
 use super::{UA_BROWSER, base64_decode, json_i64, strip_html_tags, unescape_html};
 
 const SEARCH_URL: &str = "https://u6.y.qq.com/cgi-bin/musicu.fcg";
+const QRC_URL: &str = "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg";
 const MOBILE_MODULE: &str = "music.search.SearchCgiService";
 const MOBILE_METHOD: &str = "DoSearchForQQMusicMobile";
 const DESKTOP_METHOD: &str = "DoSearchForQQMusicDesktop";
@@ -175,6 +176,12 @@ fn parse_song(song: &Value) -> Option<Candidate> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    // QRC 接口要的是数字 musicid，搜索结果里与 songmid 同时返回。
+    let numeric_id = song
+        .get("id")
+        .and_then(json_i64)
+        .map(|value| value.to_string())
+        .unwrap_or_default();
     let title = strip_html_tags(
         song.get("name")
             .or_else(|| song.get("title"))
@@ -237,6 +244,7 @@ fn parse_song(song: &Value) -> Option<Candidate> {
         duration_ms,
         cover_url,
         id,
+        numeric_id,
     })
 }
 
@@ -244,6 +252,35 @@ pub(super) fn lyrics(candidate: &Candidate) -> Result<Option<String>, MatchError
     if candidate.id.trim().is_empty() {
         return Ok(None);
     }
+
+    // 逐字优先：QRC 需要数字 musicid；没有 id 或解析失败才退回普通 LRC。
+    if !candidate.numeric_id.trim().is_empty() {
+        let body = format!(
+            "version=15&miniversion=82&lrctype=4&musicid={}",
+            transport::urlencode(candidate.numeric_id.trim())
+        );
+        let headers = [
+            ("User-Agent", UA_MOBILE),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Referer", "https://c.y.qq.com/"),
+        ];
+        let qrc =
+            transport::request_bytes(Source::QQMusic, "POST", QRC_URL, &headers, body.as_bytes())
+                .and_then(|bytes| parse_qrc_response(&bytes));
+        match qrc {
+            Ok(Some(content)) => {
+                if let Ok(qrc_text) = crate::word_lyrics::decode_qrc_text(&content) {
+                    let lrc = crate::word_lyrics::qrc_to_lrc(&qrc_text);
+                    if !lrc.trim().is_empty() {
+                        return Ok(Some(lrc));
+                    }
+                }
+            }
+            Err(error @ MatchError::RateLimited(_)) => return Err(error),
+            Ok(None) | Err(_) => {}
+        }
+    }
+
     let url = format!(
         "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1&platform=yqq",
         transport::urlencode(&candidate.id)
@@ -254,6 +291,51 @@ pub(super) fn lyrics(candidate: &Candidate) -> Result<Option<String>, MatchError
     ];
     let bytes = transport::request_bytes(Source::QQMusic, "GET", &url, &headers, &[])?;
     parse_lyric(&bytes)
+}
+
+/// 从 `lyric_download.fcg` 的 XML / JSON 响应里取 QRC 密文正文。
+/// 只认 `content` 节点（原文）；译文 / 罗马音节点不参与播放歌词。
+pub(crate) fn parse_qrc_response(bytes: &[u8]) -> Result<Option<String>, MatchError> {
+    let text = crate::text::decode(bytes)
+        .replace("<!--", "")
+        .replace("-->", "");
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('<') {
+        return Ok(extract_xml_content(trimmed, "content"));
+    }
+    if trimmed.starts_with('{') {
+        let json = transport::parse_json(bytes)?;
+        for key in ["code", "retcode", "err_code"] {
+            if let Some(code) = json.get(key).and_then(json_i64)
+                && code != 0
+            {
+                return Err(code_error(code));
+            }
+        }
+        return Ok(json
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string));
+    }
+    Ok(None)
+}
+
+fn extract_xml_content(text: &str, tag: &str) -> Option<String> {
+    let open_tag = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let start = text.find(&open_tag)?;
+    let open_end = start + text[start..].find('>')? + 1;
+    let close_start = open_end + text[open_end..].find(&close_tag)?;
+    let mut content = text[open_end..close_start].trim();
+    if let Some(rest) = content.strip_prefix("<![CDATA[")
+        && let Some(inner) = rest.strip_suffix("]]>")
+    {
+        content = inner;
+    }
+    let content = content.trim();
+    (!content.is_empty()).then(|| content.to_string())
 }
 
 pub(crate) fn parse_lyric(bytes: &[u8]) -> Result<Option<String>, MatchError> {
@@ -338,7 +420,7 @@ mod tests {
           "music.search.SearchCgiService.DoSearchForQQMusicMobile":{
             "code":0,
             "data":{"code":0,"body":{"item_song":[{
-              "name":"稻香","mid":"003aAYrm3GE0Ac","interval":223,
+              "name":"稻香","mid":"003aAYrm3GE0Ac","id":1032937,"interval":223,
               "singer":[{"name":"周杰伦"}],
               "album":{"name":"魔杰座","mid":"002Neh8l0uciQZ"}
             }]}}
@@ -348,6 +430,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "稻香");
         assert_eq!(list[0].id, "003aAYrm3GE0Ac");
+        assert_eq!(list[0].numeric_id, "1032937");
         assert_eq!(list[0].duration_ms, 223_000);
         assert!(list[0].cover_url.contains("002Neh8l0uciQZ"));
     }
@@ -364,6 +447,45 @@ mod tests {
 
         let empty = r#"{"code":0,"req_1":{"code":0,"data":{"code":0,"body":{}}}}"#;
         assert!(parse_search(empty.as_bytes()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn qrc_response_extracts_original_lyric() {
+        let xml = br#"<?xml version="1.0"?><root><!--
+          <content><![CDATA[ABCD1234]]></content>
+          <contentts><![CDATA[SHOULD_NOT_USE]]></contentts>
+        --></root>"#;
+        let content = parse_qrc_response(xml).unwrap().unwrap();
+        assert_eq!(content, "ABCD1234");
+
+        let limited = br#"{"code":2001}"#;
+        assert!(parse_qrc_response(limited).unwrap_err().is_rate_limited());
+        let empty = br#"{"code":0}"#;
+        assert_eq!(parse_qrc_response(empty).unwrap(), None);
+    }
+
+    /// 手工回归：抓一份真实的 `lyric_download.fcg` 响应后运行
+    /// `QQ_QRC_SAMPLE=<路径> cargo test qrc_real_sample -- --ignored`。
+    /// 不纳入常规测试，避免网络抓包文件进入仓库。
+    #[test]
+    #[ignore]
+    fn qrc_real_sample_decrypts() {
+        let Ok(path) = std::env::var("QQ_QRC_SAMPLE") else {
+            return;
+        };
+        let xml = std::fs::read_to_string(path).expect("读取 QQ 样例失败");
+        let content = parse_qrc_response(xml.as_bytes())
+            .unwrap()
+            .expect("样例没有 content");
+        let qrc = crate::word_lyrics::decrypt_qrc(&content).expect("QRC 解密失败");
+        assert!(
+            qrc.contains("["),
+            "解密结果不像歌词：{}",
+            &qrc[..qrc.len().min(120)]
+        );
+        let lrc = crate::word_lyrics::qrc_to_lrc(&qrc);
+        assert!(!lrc.trim().is_empty(), "QRC 转 LRC 为空");
+        eprintln!("{}", lrc.lines().take(3).collect::<Vec<_>>().join("\n"));
     }
 
     #[test]

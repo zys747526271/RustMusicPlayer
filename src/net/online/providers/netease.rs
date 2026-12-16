@@ -138,6 +138,7 @@ fn build_candidate(
         duration_ms,
         cover_url,
         id,
+        numeric_id: String::new(),
     }
 }
 

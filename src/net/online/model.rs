@@ -202,8 +202,10 @@ pub struct Candidate {
     pub album: String,
     pub duration_ms: u32,
     pub cover_url: String,
-    /// 平台内标识：QQ 的 songmid / 网易云的 id / 酷狗的 hash / lrclib 的 id。
+    /// 平台内主标识：QQ 的 songmid / 网易云的 id / 酷狗的 hash / lrclib 的 id。
     pub id: String,
+    /// 平台内备用数字标识：QQ 逐字歌词接口需要的 musicid，其它来源为空。
+    pub numeric_id: String,
 }
 
 impl Candidate {

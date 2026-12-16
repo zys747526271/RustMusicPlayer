@@ -2,6 +2,27 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v1.9.0 — 2026-12-16
+
+- 变更（测试目录隔离）：`core::paths::app_root()` 新增 `MP_APP_ROOT` 环境变量覆盖；测试构建默认落到
+  进程专属临时目录，不再写仓库内 `logs/` 与 `data/artwork/`；顺手清理历史测试残留，保留真实运行日志与封面缓存。
+- 变更（embed 后台化）：匹配确认、歌词应用、封面补齐三条路径统一改为后台 `spawn_embed()` +
+  `EmbedApplyDone` 事件回 UI；`media::embed` 加串行锁，避免多个任务并发重写同一音频标签时损坏文件。
+- 变更（启动首扫后台化）：`MusicApp::new()` 不再同步扫全库，先显示骨架 UI，曲库区提示「扫描中」；
+  扫描完成事件回来后再恢复曲库、续播与队列，冷启动首屏不再被磁盘 I/O 卡住。
+- 修复（P3 批量清理）：`meta.toml` 改用 serde/TOML 读写，标题含换行或引号不再被手写解析器截断；
+  `store::prune_dead_links()` 清理死链；手动切曲增加 250ms 去抖，避免连点跳两首。
+- 新增（SMTC 系统媒体控制）：Windows 下接入 `windows` crate 的 `SystemMediaTransportControls`，
+  向系统上报曲目 / 歌手 / 专辑 / 封面，并接收播放、暂停、上一首、下一首媒体键；COM 以 MTA 初始化，
+  无 UI 消息泵也能分发按键事件。
+- 新增（KRC / QRC 逐字歌词）：纯 Rust 实现酷狗 KRC（base64 → XOR → zlib）与 QQ QRC
+  （hex → QQ 变体 3DES-ECB → zlib → `QrcInfos` 提取）解密，统一转成行内时间戳增强 LRC，
+  复用现有 `char_times` 与 KTV 渲染；酷狗 / QQ 优先拉逐字源、失败回退普通 LRC，
+  旧普通 LRC 缓存会被识别并重新拉取；本地 `.krc` / `.qrc` sidecar 也可导入；匹配预览隐藏逐字标签。
+- 验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 通过；
+  `cargo test` 202/202 通过、2 项实网 / 抓包样例测试按设计 ignored；
+  真实 QQ QRC 样例通过手工 ignored 回归；`cargo build --release` 成功。
+
 ## v1.8.0 — 2026-12-16
 
 系统性问题优化（按 P1 → P2 → P1-4 顺序，每步小步提交，已 git init 建基线）：

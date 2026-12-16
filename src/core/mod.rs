@@ -11,3 +11,4 @@ pub(crate) mod shuffle;
 pub(crate) mod sort;
 pub(crate) mod store;
 pub(crate) mod text;
+pub(crate) mod word_lyrics;

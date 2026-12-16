@@ -91,6 +91,7 @@ pub(crate) fn parse_search(json: &Value) -> Result<Vec<Candidate>, MatchError> {
                 .max(0) as u32,
             cover_url,
             id,
+            numeric_id: String::new(),
         });
     }
     Ok(out)

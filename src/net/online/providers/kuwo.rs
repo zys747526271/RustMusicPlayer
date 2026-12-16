@@ -90,6 +90,7 @@ pub(crate) fn parse_search(text: &str) -> Result<Vec<Candidate>, MatchError> {
             duration_ms,
             cover_url,
             id,
+            numeric_id: String::new(),
         });
     }
     Ok(out)

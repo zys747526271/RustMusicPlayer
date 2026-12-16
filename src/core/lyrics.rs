@@ -140,6 +140,30 @@ pub fn word_progress(line: &LyricLine, pos: Duration) -> Option<f32> {
     Some((sung as f32 / count as f32).clamp(0.0, 1.0))
 }
 
+/// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
+pub fn has_word_timeline(text: &str) -> bool {
+    parse_lrc(text)
+        .iter()
+        .any(|line| !line.char_times.is_empty())
+}
+
+/// 去掉增强 LRC 的行内 `<mm:ss.mmm>` 标签，只用于匹配窗口的纯文本预览。
+/// 播放器仍使用原始文本解析 KTV，不能把返回值写回曲库。
+pub fn strip_inline_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let Some(close_offset) = rest[open..].find('>') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        rest = &rest[open + close_offset + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 歌词视图模型：把「当前行显著大、上下行渐小渐虚」的规则做成纯函数，
 /// 播放页与设置预览共用，避免两处各写一套魔法数字。
 pub mod view {
@@ -250,6 +274,14 @@ mod tests {
         }
         assert!((pos - 4.0).abs() < 0.01, "弹簧应收敛到目标行，实际 {pos}");
         assert!(pos < 4.2, "不应大幅越过目标行，实际 {pos}");
+    }
+
+    #[test]
+    fn word_timeline_detection_and_preview_stripping() {
+        let word = "[00:01.00]<00:01.00>我<00:01.50>爱";
+        assert!(has_word_timeline(word));
+        assert!(!has_word_timeline("[00:01.00]普通歌词"));
+        assert_eq!(strip_inline_tags(word), "[00:01.00]我爱");
     }
 
     #[test]

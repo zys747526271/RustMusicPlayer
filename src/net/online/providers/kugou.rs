@@ -1,4 +1,5 @@
-//! 酷狗音乐：`song_search_v2` 搜索；歌词先查候选（status=200），再按 id/accesskey 下载 base64 LRC。
+//! 酷狗音乐：`song_search_v2` 搜索；歌词先查候选（status=200），再按 id/accesskey 下载 KRC。
+//! KRC 解密失败时回退 LRC，保证老接口 / 无逐字版本仍可用。
 
 use serde_json::Value;
 
@@ -100,6 +101,7 @@ pub(crate) fn parse_search(json: &Value) -> Result<Vec<Candidate>, MatchError> {
             duration_ms,
             cover_url,
             id,
+            numeric_id: String::new(),
         });
     }
     Ok(out)
@@ -122,12 +124,24 @@ pub(super) fn lyrics(query: &Query, candidate: &Candidate) -> Result<Option<Stri
     let Some((id, accesskey)) = parse_lyric_candidate(&json)? else {
         return Ok(None);
     };
-    let download_url = format!(
-        "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
-        transport::urlencode(&id),
-        transport::urlencode(&accesskey)
-    );
-    let json = transport::get_json(Source::Kugou, &download_url, &headers())?;
+    let download = |format: &str| {
+        let url = format!(
+            "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt={}&charset=utf8",
+            transport::urlencode(&id),
+            transport::urlencode(&accesskey),
+            format
+        );
+        transport::get_json(Source::Kugou, &url, &headers())
+    };
+
+    // 优先逐字：KRC 是加密 base64，解出来后转成增强 LRC。
+    if let Ok(json) = download("krc")
+        && let Some(text) = parse_krc_download(&json)?
+    {
+        return Ok(Some(text));
+    }
+    // 老歌词 / 无逐字版本回退普通 LRC。
+    let json = download("lrc")?;
     parse_lyric_download(&json)
 }
 
@@ -159,15 +173,30 @@ pub(crate) fn parse_lyric_candidate(json: &Value) -> Result<Option<(String, Stri
     }
 }
 
-pub(crate) fn parse_lyric_download(json: &Value) -> Result<Option<String>, MatchError> {
+fn lyric_content(json: &Value) -> Option<String> {
+    let text = json.get("content").and_then(Value::as_str)?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// 解析 KRC 下载响应。解密失败当作「没有逐字歌词」，交给调用方回退 LRC。
+pub(crate) fn parse_krc_download(json: &Value) -> Result<Option<String>, MatchError> {
     check_status(json)?;
-    let Some(content) = json.get("content").and_then(Value::as_str) else {
+    let Some(content) = lyric_content(json) else {
         return Ok(None);
     };
-    if content.trim().is_empty() {
+    let Ok(krc) = crate::word_lyrics::decode_krc_text(&content) else {
         return Ok(None);
-    }
-    let Some(bytes) = base64_decode(content) else {
+    };
+    let lrc = crate::word_lyrics::krc_to_lrc(&krc);
+    Ok((!lrc.trim().is_empty()).then_some(lrc))
+}
+
+pub(crate) fn parse_lyric_download(json: &Value) -> Result<Option<String>, MatchError> {
+    check_status(json)?;
+    let Some(content) = lyric_content(json) else {
+        return Ok(None);
+    };
+    let Some(bytes) = base64_decode(&content) else {
         return Err(MatchError::InvalidResponse("歌词解码失败".to_string()));
     };
     // 酷狗下载的歌词常是 GBK 编码的 base64，统一走编码嗅探。
@@ -221,6 +250,19 @@ mod tests {
         );
         let empty: Value = serde_json::from_str(r#"{"status":200,"candidates":[]}"#).unwrap();
         assert_eq!(parse_lyric_candidate(&empty).unwrap(), None);
+    }
+
+    #[test]
+    fn krc_download_converts_to_word_lrc() {
+        let krc = "[0,300]<0,100>我<100,100>爱<200,100>你";
+        let json = serde_json::json!({"status": 200, "error_code": 0, "content": krc});
+        let lrc = parse_krc_download(&json).unwrap().unwrap();
+        let lines = crate::lyrics::parse_lrc(&lrc);
+        assert_eq!(lines[0].text, "我爱你");
+        assert_eq!(lines[0].char_times.len(), 3);
+
+        let bad: Value = serde_json::from_str(r#"{"status":200,"content":"not-krc"}"#).unwrap();
+        assert_eq!(parse_krc_download(&bad).unwrap(), None);
     }
 
     #[test]
