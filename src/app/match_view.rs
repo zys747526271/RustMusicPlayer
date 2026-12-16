@@ -344,14 +344,18 @@ impl MusicApp {
                                             14.0,
                                             p.text,
                                         );
-                                        for (row, label) in [
+                                        let mut info_rows = vec![
                                             format!("歌手：{}", item.artist),
                                             format!("专辑：{}", item.album),
                                             format!("来源：{}", item.source.label()),
-                                        ]
-                                        .iter()
-                                        .enumerate()
-                                        {
+                                        ];
+                                        if tab == 1 {
+                                            info_rows.push(format!(
+                                                "歌词类型：{}",
+                                                item.lyric_kind_label()
+                                            ));
+                                        }
+                                        for (row, label) in info_rows.iter().enumerate() {
                                             theme::text_in(
                                                 ui.painter(),
                                                 ui,

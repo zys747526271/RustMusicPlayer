@@ -209,6 +209,12 @@ pub struct MusicApp {
     /// 歌词滚动速度：弹簧动画用，切歌时必须清零
     lyric_velocity: f32,
     lyric_ready: bool,
+    /// 歌词拖拽预览：按住拖动查看前后歌词，停手片刻自动回到播放行。
+    lyric_drag_active: bool,
+    lyric_drag_moved: bool,
+    lyric_drag_last_y: f32,
+    lyric_drag_idle_at: Option<Instant>,
+    lyric_previewing: bool,
     /// 上一帧时间与步长
     last_frame: Instant,
     dt: f32,
@@ -241,7 +247,7 @@ pub struct MusicApp {
     smtc_button_rx: Receiver<smtc::SmtcButton>,
     smtc: Option<smtc::SmtcHandle>,
     /// 上次推送给 SMTC 的状态键，避免每帧重复更新元数据。
-    smtc_state_key: Option<(PathBuf, bool, u64)>,
+    smtc_state_key: Option<(PathBuf, bool, u64, u64)>,
     /// 歌词样式设置窗口是否打开
     lyric_settings_open: bool,
     /// 歌词设置窗口实际矩形（点击外部关闭用）
@@ -374,6 +380,9 @@ impl MusicApp {
             Ok(mut engine) => {
                 engine.set_volume(volume);
                 engine.set_eq(&eq);
+                engine.set_glow_driver(crate::media::analysis::GlowDriver::parse(
+                    &config.glow_driver,
+                ));
                 Some(engine)
             }
             Err(reason) => {
@@ -462,6 +471,11 @@ impl MusicApp {
             lyric_pos: 0.0,
             lyric_velocity: 0.0,
             lyric_ready: false,
+            lyric_drag_active: false,
+            lyric_drag_moved: false,
+            lyric_drag_last_y: 0.0,
+            lyric_drag_idle_at: None,
+            lyric_previewing: false,
             last_frame: Instant::now(),
             dt: 0.0,
             bar_scroll: 0.0,
@@ -561,6 +575,24 @@ impl MusicApp {
         } else {
             self.aurora
         }
+    }
+
+    /// 当前呼吸光圈的驱动强度：关闭时返回 None，绘制层回退到时间正弦。
+    fn glow_pulse(&self) -> Option<f32> {
+        use crate::media::analysis::GlowDriver;
+        if GlowDriver::parse(&self.config.glow_driver) == GlowDriver::Off {
+            return None;
+        }
+        self.audio.as_ref().map(|engine| engine.analysis().pulse())
+    }
+
+    /// 切换呼吸光圈驱动并立即生效、落盘。
+    fn set_glow_driver(&mut self, driver: crate::media::analysis::GlowDriver) {
+        self.config.glow_driver = driver.key().to_string();
+        if let Some(engine) = self.audio.as_mut() {
+            engine.set_glow_driver(driver);
+        }
+        self.request_config_save();
     }
 
     fn dark(&self) -> bool {
@@ -1315,6 +1347,10 @@ impl MusicApp {
                     self.was_empty = false;
                     self.lyric_ready = false;
                     self.lyric_velocity = 0.0;
+                    self.lyric_drag_active = false;
+                    self.lyric_drag_moved = false;
+                    self.lyric_drag_idle_at = None;
+                    self.lyric_previewing = false;
                     self.bar_scroll = 0.0;
                     let key = path.to_string_lossy().into_owned();
                     self.store.record_play(&key);
@@ -1427,13 +1463,8 @@ impl MusicApp {
         }
         // 下一曲旧极光左移、新极光右进；上一曲相反。
         self.aurora_dir_hint = if delta < 0 { -1 } else { 1 };
-        // 单曲循环下「上一曲 / 下一曲」都重播当前曲目，不沿队列走。
-        if self.mode == LoopMode::One {
-            if let Some(index) = self.current {
-                self.play_index(index);
-            }
-            return;
-        }
+        // 单曲循环只约束「播完自动续播」；手动上一曲 / 下一曲仍按队列切换，
+        // 因此这里不再拦截 LoopMode::One。
         if self.play_queue.is_empty() {
             let shuffle = self.mode == LoopMode::Shuffle;
             self.build_queue(None, shuffle);
@@ -1528,6 +1559,10 @@ impl MusicApp {
         self.resume_pos = None;
         self.lyric_ready = false;
         self.lyric_velocity = 0.0;
+        self.lyric_drag_active = false;
+        self.lyric_drag_moved = false;
+        self.lyric_drag_idle_at = None;
+        self.lyric_previewing = false;
         self.bar_scroll = 0.0;
         self.pause_pending = false;
         self.fade_gain = 1.0;
@@ -1916,6 +1951,11 @@ impl MusicApp {
                 smtc::SmtcButton::Next => self.request_skip(1),
                 smtc::SmtcButton::Previous => self.request_skip(-1),
                 smtc::SmtcButton::Stop => self.stop_playback(),
+                smtc::SmtcButton::Seek(position) => {
+                    self.pending_seek = Some(position);
+                    self.seek_secs = position.as_secs_f32();
+                    self.lyric_ready = false;
+                }
             }
         }
     }
@@ -1933,6 +1973,8 @@ impl MusicApp {
                     artist: String::new(),
                     album: String::new(),
                     playing: false,
+                    position: Duration::ZERO,
+                    duration: Duration::ZERO,
                     cover: Some(Vec::new()),
                 });
             }
@@ -1942,9 +1984,11 @@ impl MusicApp {
             return;
         };
         let playing = self.playing();
-        // 封面字节长度参与键，换封面（匹配后写入）时自动刷新系统缩略图。
+        let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
+        // 封面字节长度参与键，换封面（匹配后写入）时自动刷新系统缩略图；
+        // 进度按整秒参与键，既不每帧刷系统 UI，也能让系统卡片进度条前进。
         let cover_len = track.cover_bytes.as_ref().map(Vec::len).unwrap_or(0) as u64;
-        let key = (track.path.clone(), playing, cover_len);
+        let key = (track.path.clone(), playing, cover_len, position.as_secs());
         if self.smtc_state_key.as_ref() == Some(&key) {
             return;
         }
@@ -1958,13 +2002,14 @@ impl MusicApp {
             artist: track.artist.clone(),
             album: track.album.clone(),
             playing,
+            position,
+            duration: track.duration,
             cover,
         });
     }
 
     fn tick(&mut self, dt: f32) {
         self.poll_smtc_buttons();
-        self.sync_smtc();
         self.dt = dt;
         // 曲库后台任务完成后在 UI 线程统一应用，避免工作线程碰 egui / 播放状态。
         self.poll_bg_library();
@@ -2052,12 +2097,21 @@ impl MusicApp {
             .map(|engine| engine.empty())
             .unwrap_or(true);
         if empty && !self.was_empty && self.current.is_some() {
-            tracing::info!("曲目播放结束，按播放模式切换下一曲");
-            self.advance(1);
+            if self.mode == LoopMode::One {
+                if let Some(index) = self.current {
+                    tracing::info!(index, "单曲循环：曲目结束重播当前曲");
+                    self.play_index(index);
+                }
+            } else {
+                tracing::info!("曲目播放结束，按播放模式切换下一曲");
+                self.advance(1);
+            }
         }
         self.was_empty = empty;
 
         self.advance_lyrics(dt);
+        // 进度在前面刚更新，SMTC 放在这里才能把最新位置推给系统卡片。
+        self.sync_smtc();
         self.poll_online();
         self.poll_match_fetch();
         self.ensure_match_cover();
@@ -2088,9 +2142,22 @@ impl MusicApp {
         if lines.is_empty() {
             self.lyric_pos = 0.0;
             self.lyric_velocity = 0.0;
+            self.lyric_previewing = false;
             return;
         }
-        let offset = self.config.lyric_offset;
+        // 拖拽预览期间冻结自动跟随；停手 900ms 后再平滑回到正在播放的行。
+        if self.lyric_previewing {
+            let cooling = self
+                .lyric_drag_idle_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+            if self.lyric_drag_active || cooling {
+                return;
+            }
+            self.lyric_previewing = false;
+            self.lyric_drag_idle_at = None;
+            self.lyric_velocity = 0.0;
+        }
+        let offset = self.active_lyric_offset();
         let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
         let adjusted = if offset >= 0.0 {
             position + Duration::from_secs_f32(offset)
@@ -2136,10 +2203,11 @@ impl MusicApp {
             return None;
         }
         let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
-        let adjusted = if self.config.lyric_offset >= 0.0 {
-            position + Duration::from_secs_f32(self.config.lyric_offset)
+        let offset = self.active_lyric_offset();
+        let adjusted = if offset >= 0.0 {
+            position + Duration::from_secs_f32(offset)
         } else {
-            position.saturating_sub(Duration::from_secs_f32(-self.config.lyric_offset))
+            position.saturating_sub(Duration::from_secs_f32(-offset))
         };
         let active = lyrics::active_index(lines, adjusted)?;
         let line = &lines[active];
@@ -2150,6 +2218,37 @@ impl MusicApp {
         let span = end.saturating_sub(line.time).as_secs_f32().max(0.4);
         let progress = ((adjusted.saturating_sub(line.time).as_secs_f32()) / span).clamp(0.0, 1.0);
         Some((line.text.clone(), progress))
+    }
+
+    /// 当前曲目实际使用的歌词偏移：单曲设置优先，未设置时沿用全局默认值。
+    fn lyric_offset_for(&self, index: usize) -> f32 {
+        self.tracks
+            .get(index)
+            .map(|track| {
+                self.store
+                    .lyric_offset(&track.path, self.config.lyric_offset)
+            })
+            .unwrap_or(self.config.lyric_offset)
+    }
+
+    fn active_lyric_offset(&self) -> f32 {
+        self.current
+            .map(|index| self.lyric_offset_for(index))
+            .unwrap_or(self.config.lyric_offset)
+    }
+
+    /// 设置当前曲目的歌词偏移；没有选中曲目时改全局默认值。
+    fn set_active_lyric_offset(&mut self, value: f32) {
+        if let Some(index) = self.current
+            && let Some(track) = self.tracks.get(index)
+        {
+            self.store.set_lyric_offset(&track.path, value);
+            self.store.save();
+        } else {
+            self.config.lyric_offset = value;
+            self.request_config_save();
+        }
+        self.lyric_ready = false;
     }
 
     /// 键盘快捷键（UI-012）。输入框聚焦时不拦截文本输入。
@@ -2702,33 +2801,30 @@ impl MusicApp {
                         });
                         ui.add_space(2.0);
                         ui.label(theme::rich(
-                            "偏移为正值时歌词提前显示，用于校准音画不同步的曲目",
+                            "这里的偏移只作用于当前曲目，改完立即保存，不影响其它歌曲",
                             10.8,
                             p.text_dim,
                         ));
                         ui.add_space(10.0);
-                        let offset = self.config.lyric_offset;
+                        let mut offset = self.active_lyric_offset();
                         let slider_w = (ui.available_width() - 118.0).clamp(120.0, 220.0);
                         ui.horizontal(|ui| {
                             if let Some(value) = widgets::slider_row(
                                 ui, offset, -10.0, 10.0, slider_w, p, accent, true,
                             ) {
-                                self.config.lyric_offset = value;
-                                self.request_config_save();
-                                self.lyric_ready = false;
+                                offset = value;
+                                self.set_active_lyric_offset(value);
                             }
                             ui.add_space(6.0);
                             ui.label(theme::rich(
-                                format!("{:+.1} 秒", self.config.lyric_offset),
+                                format!("{:+.1} 秒", offset),
                                 11.2,
                                 p.text_muted,
                             ));
                             ui.add_space(6.0);
                             if widgets::button(ui, "归零", widgets::ButtonKind::Ghost, p, accent)
                             {
-                                self.config.lyric_offset = 0.0;
-                                self.config.save();
-                                self.lyric_ready = false;
+                                self.set_active_lyric_offset(0.0);
                             }
                         });
                     });

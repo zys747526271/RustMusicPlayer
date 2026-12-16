@@ -32,6 +32,7 @@ impl Wants {
         info: true,
     };
 
+    #[cfg(test)]
     pub const fn new(cover: bool, lyric: bool, info: bool) -> Self {
         Self { cover, lyric, info }
     }

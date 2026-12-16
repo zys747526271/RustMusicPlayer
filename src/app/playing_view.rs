@@ -23,6 +23,21 @@ fn info_header_top(cover_top: f32, stage_top: f32) -> f32 {
 
 /// 当前播放行的垂直锚点：宽屏对齐专辑封面中心线，窄屏（封面在上、歌词在下）保持歌词区中心。
 /// 结果钳制在歌词区内并上下各留一点余量，避免封面中心落在区外时当前行被裁剪。
+/// 歌词视口：宽屏时严格夹在专辑封面的上下边内，让歌词不越出封面范围。
+fn lyrics_body_rect(cover_rect: Rect, info_rect: Rect, wide: bool) -> Rect {
+    if wide {
+        Rect::from_min_max(
+            pos2(info_rect.left(), cover_rect.top() + 2.0),
+            pos2(info_rect.right(), cover_rect.bottom() - 2.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(info_rect.left(), info_rect.top() + 62.0),
+            info_rect.max,
+        )
+    }
+}
+
 fn lyric_active_center_y(body: Rect, cover_center_y: Option<f32>) -> f32 {
     let target = cover_center_y.unwrap_or_else(|| body.center().y);
     let margin = (body.height() * 0.25).clamp(0.0, 24.0);
@@ -229,6 +244,7 @@ impl MusicApp {
                 self.clock,
                 (0.55 + 0.45 * self.aurora).min(1.0),
                 self.dark(),
+                self.glow_pulse(),
             );
         } else {
             theme::radial_glow(
@@ -367,11 +383,9 @@ impl MusicApp {
             self.queue_detail(DetailKind::Artist, artist_text);
         }
 
-        // 歌词区：整块占满剩余高度
-        let body = Rect::from_min_max(
-            pos2(info_rect.left(), info_rect.top() + 62.0),
-            info_rect.max,
-        );
+        // 歌词区：宽屏严格限制在专辑封面的上下边之间，当前播放行落在封面正中；
+        // 窄屏封面在上、歌词在下，仍占满歌词区剩余高度。
+        let body = lyrics_body_rect(cover_rect, info_rect, wide);
         if body.height() > 60.0 {
             // 宽屏：当前播放行对齐专辑封面中心线；窄屏：封面在上、歌词在下，保持歌词区中心。
             let cover_center = if wide {
@@ -387,7 +401,6 @@ impl MusicApp {
     /// 播放页歌词：当前行居中放大并逐字染色，上下渐隐。
     /// `active_y`：当前播放行的垂直锚点（宽屏为专辑封面中心线）。
     fn draw_lyrics_page(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize, active_y: f32) {
-        let p = self.p();
         // 歌词颜色 / 字号 / 字重可在右键设置窗口调整，配置为空时用默认值。
         // 扫色走统一解析，与播放条完全一致（见 MusicApp::sing_color）。
         self.ensure_bar_colors();
@@ -456,9 +469,48 @@ impl MusicApp {
         let last = ((pos + half_rows).ceil() as usize + 1).min(lines.len());
         let mut seek: Option<Duration> = None;
 
+        // 歌词拖拽预览：按下即冻结自动跟随，拖动按行距换算滚动位置；
+        // 松手后由 advance_lyrics 在短暂停顿后恢复跟随当前播放行。
+        let (press_origin, pointer_pos, primary_down, primary_released) = ui.input(|i| {
+            (
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+            )
+        });
+        if let Some(origin) =
+            press_origin.filter(|pos| rect.contains(*pos) && !self.pointer_in_overlay(*pos))
+            && primary_down
+            && !self.lyric_ctx_menu.is_some()
+            && !self.lyric_drag_active
+        {
+            self.lyric_drag_active = true;
+            self.lyric_drag_moved = false;
+            self.lyric_drag_last_y = origin.y;
+            self.lyric_drag_idle_at = None;
+            self.lyric_previewing = true;
+        }
+        if self.lyric_drag_active {
+            if let Some(pos) = pointer_pos {
+                let dy = pos.y - self.lyric_drag_last_y;
+                if dy.abs() > 0.5 {
+                    // 向下拖看到更早歌词，向上拖看到之后歌词。
+                    self.lyric_pos =
+                        (self.lyric_pos - dy / line_h).clamp(0.0, (lines.len() - 1) as f32);
+                    self.lyric_drag_moved = true;
+                }
+                self.lyric_drag_last_y = pos.y;
+            }
+            if !primary_down || primary_released {
+                self.lyric_drag_active = false;
+                self.lyric_drag_idle_at = Some(std::time::Instant::now());
+            }
+        }
+
         // 当前播放时刻（含歌词偏移），用于逐字时间轴命中判断
         let lyric_pos_secs = {
-            let offset = self.config.lyric_offset;
+            let offset = self.active_lyric_offset();
             self.seek_secs.max(0.0) + offset
         };
         let now = Duration::from_secs_f32(lyric_pos_secs.max(0.0));
@@ -521,10 +573,10 @@ impl MusicApp {
                 let response = ui
                     .interact(hit, ui.scope_id().with(("lyric", i)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if response.hovered() && !is_active {
-                    painter.rect_filled(hit, theme::RADIUS_SM, p.hover_wash());
-                }
-                if response.clicked() {
+                // 非当前行不再画悬停底板；只有当前播放行保留强调框，
+                // 避免鼠标扫过时每一行都闪出一个上色框。
+                // 拖拽结束这一帧的 clicked 不算点歌；再次点击某一行才从该行播放。
+                if response.clicked() && !self.lyric_drag_moved {
                     seek = Some(lines[i].time);
                 }
             }
@@ -626,7 +678,10 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y};
+    use super::{
+        INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y,
+        lyrics_body_rect,
+    };
     use crate::egui::{Rect, pos2};
 
     #[test]
@@ -689,5 +744,19 @@ mod tests {
         let y = lyric_active_center_y(body, Some(-500.0));
         assert!(y >= body.top(), "当前行不得越出歌词区顶部，实际 {y}");
         assert!(y <= body.bottom(), "当前行不得越出歌词区底部，实际 {y}");
+    }
+
+    #[test]
+    fn lyrics_viewport_stays_inside_cover_in_wide_layout() {
+        let cover = Rect::from_min_max(pos2(100.0, 120.0), pos2(500.0, 520.0));
+        let info = Rect::from_min_max(pos2(560.0, 200.0), pos2(900.0, 620.0));
+        let body = lyrics_body_rect(cover, info, true);
+        assert!(body.top() >= cover.top(), "歌词上边不得越过封面上边");
+        assert!(body.bottom() <= cover.bottom(), "歌词下边不得越过封面下边");
+        let active = lyric_active_center_y(body, Some(cover.center().y));
+        assert!(
+            (active - cover.center().y).abs() < 0.001,
+            "当前播放行应落在封面正中，实际 {active}"
+        );
     }
 }

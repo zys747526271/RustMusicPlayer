@@ -335,32 +335,16 @@ pub(crate) struct MetaEdit {
     pub(crate) album: String,
 }
 
-/// 单曲在线匹配任务（右键菜单的固定组合），映射到内核的 `Wants`。
+/// 在线匹配任务类型。单曲自动匹配入口已取消，整库匹配统一为完整匹配。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MatchTask {
-    Cover,
-    Lyrics,
-    Info,
     All,
 }
 
 impl MatchTask {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Cover => "专辑封面",
-            Self::Lyrics => "歌词",
-            Self::Info => "专辑信息（含封面）",
             Self::All => "封面 / 歌词 / 信息",
-        }
-    }
-
-    pub(crate) fn wants(self) -> online::Wants {
-        match self {
-            Self::Cover => online::Wants::new(true, false, false),
-            Self::Lyrics => online::Wants::new(false, true, false),
-            // 匹配曲目信息时连同专辑封面一起更新（用户预期「匹配信息」自带专辑图片）。
-            Self::Info => online::Wants::new(true, false, true),
-            Self::All => online::Wants::ALL,
         }
     }
 }
@@ -416,6 +400,8 @@ pub(crate) struct MatchItem {
     pub(crate) cover_url: String,
     /// 歌词正文（歌词候选时非空）
     pub(crate) text: String,
+    /// 歌词是否带逐字时间轴（KRC / QRC 转换结果为 true）。
+    pub(crate) word_lyric: bool,
     /// 预览用封面字节（异步下载后填入）
     pub(crate) cover: Option<Vec<u8>>,
     /// 匹配百分比（内核多维评分）
@@ -431,12 +417,14 @@ impl MatchItem {
             source: info.source,
             cover_url: info.cover_url,
             text: String::new(),
+            word_lyric: false,
             cover: None,
             score: info.score,
         }
     }
 
     pub(crate) fn from_lyric(choice: online::LyricChoice) -> Self {
+        let word_lyric = crate::lyrics::has_word_timeline(&choice.text);
         Self {
             title: choice.title,
             artist: choice.artist,
@@ -444,23 +432,34 @@ impl MatchItem {
             source: choice.source,
             cover_url: String::new(),
             text: choice.text,
+            word_lyric,
             cover: None,
             score: choice.score,
         }
     }
 
-    /// 候选列表副标题：`艺人 · 来源 · 匹配度`
-    pub(crate) fn subtitle(&self) -> String {
-        if self.score > 0 {
-            format!(
-                "{} · {} · {}%",
-                self.artist,
-                self.source.label(),
-                self.score
-            )
+    /// 歌词类型标签：用于候选列表与预览，明确区分普通 / 逐字歌词。
+    pub(crate) fn lyric_kind_label(&self) -> &'static str {
+        if self.text.trim().is_empty() {
+            "无歌词"
+        } else if self.word_lyric {
+            "逐字 LRC"
         } else {
-            format!("{} · {}", self.artist, self.source.label())
+            "普通 LRC"
         }
+    }
+
+    /// 候选列表副标题：`艺人 · 来源 · 匹配度 · 歌词类型`
+    pub(crate) fn subtitle(&self) -> String {
+        let mut out = format!("{} · {}", self.artist, self.source.label());
+        if !self.text.is_empty() {
+            out.push_str(" · ");
+            out.push_str(self.lyric_kind_label());
+        }
+        if self.score > 0 {
+            out.push_str(&format!(" · {}%", self.score));
+        }
+        out
     }
 }
 

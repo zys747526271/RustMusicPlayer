@@ -9,7 +9,7 @@ description = "韵律Music 轻量本地音乐播放器（egui + rodio）"
 # Windows 平台后端由 winit 默认编译（不依赖这些 feature），clipboard/links 是实际用到的功能。
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "links"] }
 # 默认已含 mp3/flac/vorbis/wav/aac/isomp4；补 ALAC 让 M4A 无损可播。
-# 注意：symphonia 没有 Opus 解码器，OGG-Opus 无法靠加 feature 支持。
+# symphonia 没有 Opus 解码器，OGG-Opus 由纯 Rust 的 opus-pure 单独接入。
 rodio = { version = "0.23", features = ["symphonia-alac"] }
 lofty = "0.26"
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +24,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 encoding_rs = "0.8"
 # KRC / QRC 逐字歌词解密后的 zlib 解压；flate2 已是依赖树成员，不引入新系统库。
 flate2 = "1"
+# 纯 Rust OGG-Opus 解码（symphonia 无 Opus 解码器），不引入 C 依赖。
+opus-pure = "0.2.6"
+# 封面呼吸光圈的 FFT 频段分析；纯 Rust，可按设置选择是否启用。
+rustfft = "6.4"
 # Windows 系统媒体控制（SMTC）：系统媒体浮层 + 键盘媒体键。
 # 只启用所需 WinRT 命名空间，避免编译整个 windows crate。
 [target.'cfg(windows)'.dependencies]

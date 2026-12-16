@@ -666,62 +666,6 @@ pub fn slide_offsets(progress: f32, direction: i8, width: f32) -> (f32, f32) {
 /// 四面汇聚的四个入口：上 / 右 / 下 / 左。
 const AURORA_ENTRY: [(f32, f32); 4] = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
 
-/// 帘幕中心横坐标（0~width），独立成纯函数以便验证漂移幅度与边界。
-fn curtain_center_x(width: f32, t: f32, index: usize) -> f32 {
-    let phase = index as f32 * 2.4;
-    width * (0.2 + 0.6 * ((t * 0.052 + phase).sin() * 0.5 + 0.5))
-}
-
-/// 极光帘幕：从顶部垂到下方的一条柔软光带，左右与上下都完全透明。
-///
-/// 圆形光团负责色块，帘幕负责「流动的方向感」：它像真实极光一样缓慢横向摇摆，
-/// 不抢前景文字，但让整面背景不再只是几团静止的圆形色斑。
-#[allow(clippy::too_many_arguments)]
-fn aurora_curtain(
-    clip: &egui::Painter,
-    rect: Rect,
-    color: Color32,
-    t: f32,
-    index: usize,
-    intensity: f32,
-    dark: bool,
-    alpha_scale: f32,
-    offset: egui::Vec2,
-) {
-    let boost = (if dark { 26.0 } else { 18.0 }) * intensity * alpha_scale;
-    if boost < 1.0 || rect.width() < 40.0 {
-        return;
-    }
-    // 极慢的横向漂移：一圈约两分钟，肉眼看是「在流」而不是「在跑」。
-    let center_x = rect.left() + curtain_center_x(rect.width(), t, index) + offset.x;
-    let half_w = rect.width() * (0.14 + 0.05 * (t * 0.031 + index as f32 * 2.4).cos());
-    let top = rect.top() + offset.y;
-    let bottom = rect.bottom() + offset.y;
-    let heights = [top, rect.center().y + offset.y, bottom];
-    let alphas = [0.0, boost, 0.0];
-    let mut mesh = egui::epaint::Mesh::default();
-    for &y in &heights {
-        for (col, alpha) in alphas.iter().enumerate() {
-            let x = center_x + (col as f32 - 1.0) * half_w;
-            mesh.colored_vertex(
-                pos2(x, y),
-                with_alpha(color, (*alpha).clamp(0.0, 255.0) as u8),
-            );
-        }
-    }
-    for row in 0..2 {
-        for col in 0..2 {
-            let a = (row * 3 + col) as u32;
-            let b = a + 1;
-            let c = a + 3;
-            let d = a + 4;
-            mesh.add_triangle(a, b, c);
-            mesh.add_triangle(c, b, d);
-        }
-    }
-    clip.add(egui::Shape::mesh(mesh));
-}
-
 /// 极光光团本体：`offset` / `scale` 让整层光团平移或缩放，`alpha_scale` 控制淡入淡出。
 // 绘制基元：painter/rect 定位，其余为独立视觉参数；打包成结构体会让两层过渡调用更绕。
 #[allow(clippy::too_many_arguments)]
@@ -769,19 +713,6 @@ fn aurora_blobs_shifted(
             radius * 0.95,
             with_alpha(mix(*color, next, 0.5), (boost * 0.55) as u8),
         );
-        if i < 2 {
-            aurora_curtain(
-                clip,
-                rect,
-                mix(*color, next, 0.25),
-                t,
-                i,
-                intensity,
-                dark,
-                alpha_scale,
-                offset,
-            );
-        }
     }
 }
 
@@ -970,12 +901,17 @@ pub fn edge_glow(
     t: f32,
     intensity: f32,
     dark: bool,
+    audio_pulse: Option<f32>,
 ) {
     if !cover.is_positive() {
         return;
     }
     let intensity = intensity.clamp(0.0, 1.0);
-    let breathe = 0.5 + 0.5 * (t * 0.45).sin();
+    // 有音频脉冲时按响度/频段呼吸；否则回退到原来的时间正弦。
+    let breathe = match audio_pulse {
+        Some(pulse) => pulse.clamp(0.0, 1.0),
+        None => 0.5 + 0.5 * (t * 0.45).sin(),
+    };
     let reach = cover.width() * (0.66 + 0.24 * breathe) * (0.70 + 0.30 * intensity);
     let alpha =
         ((if dark { 168.0 } else { 186.0 }) * intensity * (0.82 + 0.18 * breathe)).min(255.0) as u8;
@@ -1425,32 +1361,14 @@ pub fn karaoke_words(
     if chars.is_empty() {
         return;
     }
-    let font = crate::fonts::font(size, bold);
-    let mut job = egui::text::LayoutJob::default();
-    let count = chars.len() as f32;
-    let filled = progress.clamp(0.0, 1.0) * count;
-    for (i, ch) in chars.iter().enumerate() {
-        let done = (i as f32 + 1.0) <= filled;
-        let partial = !done && (i as f32) < filled;
-        let color = if done {
-            active
-        } else if partial {
-            let ratio = filled - i as f32;
-            with_alpha(mix(base, active, ratio), 255)
-        } else {
-            base
-        };
-        job.append(
-            &ch.to_string(),
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color,
-                ..Default::default()
-            },
-        );
-    }
-    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    // 统一用 PLACEHOLDER 生成字形，绘制时分别传 base / active 作为回退色，
+    // 这样同一份字形可以画两遍：底色全行 + 强调色裁剪头部。
+    let galley = single_line(
+        ui,
+        text,
+        crate::fonts::font(size, bold),
+        Color32::PLACEHOLDER,
+    );
     let x = if left_align {
         rect.left()
     } else {
@@ -1458,7 +1376,40 @@ pub fn karaoke_words(
     };
     let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
     let clip = painter.with_clip_rect(rect);
-    clip.galley(pos2(x, y), galley, Color32::WHITE);
+    clip.galley(pos2(x, y), galley.clone(), base);
+
+    // 按真实字形宽度求每个字的右边界；不做均匀切分，避免中英混排时刷色错位。
+    let glyphs = galley
+        .rows
+        .first()
+        .map(|row| row.glyphs.as_slice())
+        .unwrap_or_default();
+    let mut ends: Vec<f32> = glyphs
+        .iter()
+        .map(|glyph| glyph.pos.x + glyph.advance_width)
+        .collect();
+    if ends.len() != chars.len() {
+        let width = galley.size().x / chars.len() as f32;
+        ends = (1..=chars.len()).map(|i| width * i as f32).collect();
+    }
+    let filled = progress.clamp(0.0, 1.0) * chars.len() as f32;
+    let full = (filled.floor() as usize).min(chars.len());
+    let partial = filled - full as f32;
+    let fill_x = if full >= chars.len() {
+        galley.size().x
+    } else {
+        let left = if full == 0 { 0.0 } else { ends[full - 1] };
+        left + (ends[full] - left) * partial.clamp(0.0, 1.0)
+    };
+    let head = (x + fill_x).min(rect.right());
+    if head <= rect.left() {
+        return;
+    }
+    let active_clip = clip.with_clip_rect(Rect::from_min_max(
+        pos2(rect.left(), rect.top()),
+        pos2(head, rect.bottom()),
+    ));
+    active_clip.galley(pos2(x, y), galley, active);
 }
 
 #[cfg(test)]
@@ -1655,22 +1606,6 @@ mod tests {
             assert!(ease(0.25) < ease(0.5));
             assert!(ease(0.5) < ease(0.75));
         }
-    }
-
-    #[test]
-    fn aurora_curtain_drifts_slowly_inside_stage() {
-        let xs: Vec<f32> = (0..120)
-            .map(|second| super::curtain_center_x(1000.0, second as f32, 0))
-            .collect();
-        assert!(xs.iter().all(|x| (200.0..=800.0).contains(x)));
-        let max_step = xs
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_step < 20.0,
-            "每秒位移应很小（慢速流动），实际 {max_step:.2}px/s"
-        );
     }
 
     #[test]

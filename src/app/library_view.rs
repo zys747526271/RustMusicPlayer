@@ -798,7 +798,6 @@ impl MusicApp {
             .collect();
         let mut add_to: Option<usize> = None;
         let mut flip_like = false;
-        let mut online_task: Option<MatchTask> = None;
         let mut open_match_picker = false;
         let mut clear_lyrics_here = false;
         let mut remove_here = false;
@@ -863,26 +862,10 @@ impl MusicApp {
                     });
             });
 
-            ui.menu_button("在线匹配", |ui| {
-                ui.set_min_width(170.0);
-                if ui.button("选择匹配结果…").clicked() {
-                    open_match_picker = true;
-                    ui.close();
-                }
-                ui.separator();
-                ui.label(theme::rich("批量自动匹配：", 10.0, p.text_dim));
-                for task in [
-                    MatchTask::All,
-                    MatchTask::Cover,
-                    MatchTask::Lyrics,
-                    MatchTask::Info,
-                ] {
-                    if ui.button(task.label()).clicked() {
-                        online_task = Some(task);
-                        ui.close();
-                    }
-                }
-            });
+            if ui.button("在线匹配…").clicked() {
+                open_match_picker = true;
+                ui.close();
+            }
             if ui.button("清除此歌歌词").clicked() {
                 clear_lyrics_here = true;
                 ui.close();
@@ -963,9 +946,6 @@ impl MusicApp {
         }
         if new_playlist {
             self.create_playlist_from_track(index);
-        }
-        if let Some(task) = online_task {
-            self.start_online(task, index);
         }
         if open_match_picker {
             self.open_match_picker(index);

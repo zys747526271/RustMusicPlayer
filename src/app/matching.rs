@@ -529,40 +529,6 @@ impl MusicApp {
 
     // ------------------------------------------------------------ 在线匹配（自动）
 
-    pub(crate) fn start_online(&mut self, task: MatchTask, index: usize) {
-        if self.online.is_some() {
-            self.notify("上一个匹配任务还在进行中");
-            return;
-        }
-        if !self.config.online {
-            self.notify("已在设置中关闭联网功能");
-            return;
-        }
-        let Some(track) = self.tracks.get(index) else {
-            self.notify("先选一首歌曲再匹配");
-            return;
-        };
-        let query = self.match_query(index);
-        let path = track.path.clone();
-        let wants = task.wants();
-        tracing::info!(
-            task = task.label(),
-            query = %format!("{} - {}", query.title, query.artist),
-            "开始在线匹配"
-        );
-        let (tx, rx) = channel();
-        self.online_status = Some(format!("正在匹配{}…", task.label()));
-        std::thread::spawn(move || {
-            let outcome = online::match_track(&query, wants);
-            let _ = tx.send(OnlineEvent::Done(MatchDone {
-                path,
-                task,
-                outcome,
-            }));
-        });
-        self.online = Some(OnlineState { rx, batch: None });
-    }
-
     /// 整库匹配时跳过已经配过的曲目：已有歌词且有封面（磁盘资产或内嵌）即视为已匹配。
     /// 两者只要缺一项仍需补；纯函数部分便于单测。
     pub(crate) fn track_needs_match(has_lyrics: bool, has_cover: bool) -> bool {

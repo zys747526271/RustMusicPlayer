@@ -46,6 +46,9 @@ pub struct Store {
     /// 每首歌的播放次数，随机播放的热度权重来源
     #[serde(default)]
     pub plays: BTreeMap<String, u32>,
+    /// 每首歌独立的歌词时间偏移（秒）；没有条目的曲目沿用全局默认值。
+    #[serde(default)]
+    pub lyric_offsets: BTreeMap<String, f32>,
     /// 链接模式导入的曲目（不复制文件，只引用原路径）
     #[serde(default)]
     pub linked: Vec<String>,
@@ -125,6 +128,7 @@ impl Store {
                 relocate_vec(&mut playlist.tracks, old, root);
             }
             self.plays = relocate_keys(std::mem::take(&mut self.plays), old, root);
+            self.lyric_offsets = relocate_keys(std::mem::take(&mut self.lyric_offsets), old, root);
             self.overrides = relocate_keys(std::mem::take(&mut self.overrides), old, root);
             tracing::info!(from = %old.display(), to = %root.display(), "曲库资料路径已随应用目录迁移");
         }
@@ -136,6 +140,7 @@ impl Store {
             relocate_vec(&mut playlist.tracks, root, root);
         }
         self.plays = relocate_keys(std::mem::take(&mut self.plays), root, root);
+        self.lyric_offsets = relocate_keys(std::mem::take(&mut self.lyric_offsets), root, root);
         self.overrides = relocate_keys(std::mem::take(&mut self.overrides), root, root);
         self.saved_root = Some(root.to_path_buf());
     }
@@ -174,6 +179,7 @@ impl Store {
             portable_vec(&mut playlist.tracks, &root);
         }
         out.plays = portable_keys(std::mem::take(&mut out.plays), &root);
+        out.lyric_offsets = portable_keys(std::mem::take(&mut out.lyric_offsets), &root);
         out.overrides = portable_keys(std::mem::take(&mut out.overrides), &root);
         out.saved_root = Some(root);
         match toml::to_string_pretty(&out) {
@@ -201,6 +207,24 @@ impl Store {
         let counter = self.plays.entry(path.to_string()).or_insert(0);
         // 上限防止长期使用后数值溢出（10 万次已远超任何真实听力）
         *counter = counter.saturating_add(1).min(100_000);
+    }
+
+    /// 读取单曲歌词偏移；没有单独设置时回落到全局默认值。
+    pub fn lyric_offset(&self, path: &Path, default: f32) -> f32 {
+        self.lyric_offsets
+            .get(&path.to_string_lossy().to_string())
+            .copied()
+            .unwrap_or(default)
+    }
+
+    /// 写入单曲歌词偏移；归零相当于清除该曲目的单独设置。
+    pub fn set_lyric_offset(&mut self, path: &Path, value: f32) {
+        let key = path.to_string_lossy().to_string();
+        if value.abs() < 0.005 {
+            self.lyric_offsets.remove(&key);
+        } else {
+            self.lyric_offsets.insert(key, value);
+        }
     }
 
     /// 切换喜欢状态，返回切换后的状态。

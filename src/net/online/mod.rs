@@ -19,16 +19,6 @@ mod transport;
 pub use engine::{LyricChoice, Outcome, TrackInfo, Wants};
 pub use model::{Query, Source};
 
-/// 自动匹配：使用全部默认来源（曲目信息 / 封面按优先级逐源尝试，歌词复用搜索候选）。
-pub fn match_track(query: &Query, wants: Wants) -> Outcome {
-    let providers = providers::RealProviders;
-    let plan = engine::MatchPlan {
-        info_sources: &Source::ALL,
-        lyric_sources: &Source::LYRIC_ALL,
-    };
-    engine::run_match(&providers, cache::global(), query, wants, &plan)
-}
-
 /// 指定来源自动匹配（整库匹配 / 单曲指定源）：
 /// - 来源提供曲目信息时，信息与封面只查该来源；
 /// - 来源提供歌词时，歌词只查该来源，否则按默认歌词来源链补齐；

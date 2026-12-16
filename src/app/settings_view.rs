@@ -143,24 +143,19 @@ impl MusicApp {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.label(theme::rich("时间偏移", 10.6, p.text_dim));
-                let mut offset = self.config.lyric_offset;
+                ui.label(theme::rich("本曲时间偏移", 10.6, p.text_dim));
+                let mut offset = self.active_lyric_offset();
                 if let Some(value) =
                     widgets::slider_row(ui, offset, -5.0, 5.0, 220.0, p, accent, true)
                 {
                     offset = value;
-                    self.config.lyric_offset = offset;
-                    self.request_config_save();
+                    self.set_active_lyric_offset(offset);
                 }
-                ui.label(theme::rich(
-                    format!("{:+.2} 秒", self.config.lyric_offset),
-                    10.2,
-                    p.text_dim,
-                ));
+                ui.label(theme::rich(format!("{:+.2} 秒", offset), 10.2, p.text_dim));
             });
             ui.add_space(10.0);
             ui.label(theme::rich(
-                "正值让歌词提前出现，负值让歌词延后出现。逐字扫色需要增强 LRC（行内时间标签）。",
+                "偏移只作用于当前曲目；没有选中曲目时作为新曲目的默认值。正值让歌词提前出现，负值让歌词延后出现。逐字扫色需要增强 LRC。",
                 10.2,
                 p.text_dim,
             ));
@@ -176,10 +171,9 @@ impl MusicApp {
                 self.lyric_settings_guard = true;
             }
             ui.add_space(8.0);
-            if widgets::button(ui, "重置歌词偏移", widgets::ButtonKind::Ghost, p, accent) {
-                self.config.lyric_offset = 0.0;
-                self.config.save();
-                self.notify("歌词偏移已归零");
+            if widgets::button(ui, "重置本曲偏移", widgets::ButtonKind::Ghost, p, accent) {
+                self.set_active_lyric_offset(0.0);
+                self.notify("本曲歌词偏移已归零");
             }
         });
     }
@@ -467,7 +461,69 @@ impl MusicApp {
                 self.config.reduce_aurora = !reduce;
                 self.config.save();
             }
-            ui.add_space(14.0);
+            ui.add_space(12.0);
+            // 封面呼吸光圈的音频驱动：三种模式就地展示效果与性能说明，点选即生效。
+            use crate::media::analysis::GlowDriver;
+            let current = GlowDriver::parse(&self.config.glow_driver);
+            ui.label(theme::rich("封面呼吸光圈", 11.6, p.text));
+            ui.add_space(4.0);
+            ui.label(theme::rich(
+                "选择光晕随音乐律动的方式；关闭可省电并降低 CPU 占用",
+                10.6,
+                p.text_dim,
+            ));
+            ui.add_space(6.0);
+            for driver in GlowDriver::ALL {
+                let selected = current == driver;
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(width - 48.0, if selected { 52.0 } else { 42.0 }),
+                    Sense::click(),
+                );
+                let bg = if selected {
+                    theme::with_opacity(accent, 0.12)
+                } else if response.hovered() {
+                    p.card_hover
+                } else {
+                    p.card
+                };
+                ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
+                if selected {
+                    ui.painter().rect_stroke(
+                        rect,
+                        theme::RADIUS_CTRL,
+                        egui::Stroke::new(1.2, accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let dot_color = if selected { accent } else { p.text_muted };
+                ui.painter().circle_filled(
+                    pos2(rect.left() + 18.0, rect.top() + 16.0),
+                    4.0,
+                    dot_color,
+                );
+                ui.painter().text(
+                    pos2(rect.left() + 30.0, rect.top() + 10.0),
+                    egui::Align2::LEFT_TOP,
+                    driver.label(),
+                    crate::fonts::font(11.4, true),
+                    if selected { p.text } else { p.text_muted },
+                );
+                if selected {
+                    ui.painter().text(
+                        pos2(rect.left() + 30.0, rect.top() + 28.0),
+                        egui::Align2::LEFT_TOP,
+                        driver.description(),
+                        crate::fonts::font(10.0, false),
+                        p.text_dim,
+                    );
+                }
+                response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                if response.clicked() && !selected {
+                    self.set_glow_driver(driver);
+                }
+                ui.add_space(4.0);
+            }
+            ui.add_space(10.0);
             ui.label(theme::rich("强调色", 11.6, p.text_muted));
             ui.add_space(6.0);
             let swatch = ((width - 40.0 - 24.0) / 4.0).max(80.0);

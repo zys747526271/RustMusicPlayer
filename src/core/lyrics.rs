@@ -132,12 +132,26 @@ pub fn word_progress(line: &LyricLine, pos: Duration) -> Option<f32> {
         return None;
     }
     let mut sung = 0usize;
-    for (i, start) in line.char_times.iter().enumerate() {
-        if *start <= pos {
-            sung = i + 1;
-        }
+    while sung < count && line.char_times[sung] <= pos {
+        sung += 1;
     }
-    Some((sung as f32 / count as f32).clamp(0.0, 1.0))
+    if sung == 0 {
+        return Some(0.0);
+    }
+    if sung >= count {
+        return Some(1.0);
+    }
+    // 当前字的起止区间内做线性插值： Karaoke 是横向刷过当前字，
+    // 而不是等到下一个字的时间点才整字跳色。
+    let start = line.char_times[sung - 1];
+    let end = line.char_times[sung];
+    let span = end.saturating_sub(start).as_secs_f32();
+    let within = if span > 0.0 {
+        pos.saturating_sub(start).as_secs_f32() / span
+    } else {
+        1.0
+    };
+    Some(((sung - 1) as f32 + within.clamp(0.0, 1.0)) / count as f32)
 }
 
 /// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
@@ -231,8 +245,13 @@ mod tests {
         assert_eq!(line.char_times[0], Duration::from_millis(10_000));
         assert_eq!(line.char_times[1], Duration::from_millis(10_500));
         assert_eq!(line.char_times[2], Duration::from_millis(11_000));
+        // 10.25 处于「我」(10.00) 与「爱」(10.50) 的中点，应刷到半个字，
+        // 而不是等 10.50 才整字跳色。
+        assert!(
+            (word_progress(line, Duration::from_millis(10_250)).unwrap() - 1.0 / 6.0).abs() < 0.001
+        );
         assert_eq!(
-            word_progress(line, Duration::from_millis(10_250)),
+            word_progress(line, Duration::from_millis(10_500)),
             Some(1.0 / 3.0)
         );
         assert_eq!(
