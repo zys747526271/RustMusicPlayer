@@ -49,7 +49,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 曲库重扫后按「曲目路径」把下标型状态映射到新曲库。
@@ -94,8 +94,32 @@ fn remap_indices_by_path(
     (current, queue, source, removed, cursor)
 }
 
+/// 后台曲库任务的结果（扫描 / 导入 + 扫描），在 UI 线程统一应用。
+enum BgLibraryResult {
+    /// 单纯重扫：带回新曲库与当前曲目路径，由 UI 线程重映射队列。
+    Rescan {
+        tracks: Vec<Track>,
+        current_path: Option<PathBuf>,
+    },
+    /// 导入 + 随后重扫：带回导入统计、要补登记的链接路径与新曲库。
+    Import {
+        report: library::ImportReport,
+        mode: library::ImportMode,
+        tracks: Vec<Track>,
+        current_path: Option<PathBuf>,
+    },
+}
+
+/// 曲库后台任务的状态。
+struct BgLibraryJob {
+    label: String,
+    rx: Receiver<BgLibraryResult>,
+}
+
 pub struct MusicApp {
     tracks: Vec<Track>,
+    /// 扫描 / 导入后台任务；UI 每帧轮询，期间显示进度且不重复发起。
+    bg_library: Option<BgLibraryJob>,
     visible: Vec<usize>,
     grid: Vec<AlbumGroup>,
     search: String,
@@ -388,6 +412,7 @@ impl MusicApp {
         };
         let mut app = Self {
             tracks,
+            bg_library: None,
             visible: Vec::new(),
             grid: Vec::new(),
             search: String::new(),
@@ -893,18 +918,44 @@ impl MusicApp {
         self.rebuild_visible();
     }
 
+    /// 启动后台重扫：扫描 / lofty 解析 / 封面解码都在工作线程做，UI 不冻结。
+    /// 已有后台任务在跑时忽略本次请求，避免相互覆盖。
     fn rescan(&mut self) {
-        // 曲库重扫会重排所有下标。先留住旧曲库的路径顺序，扫描完按路径把
-        // 当前曲目、播放队列、队列来源、已移除集合一起映射过去；只有真的
-        // 不在新曲库里的曲目才失效。否则「下一曲」会按旧下标跳到别的歌。
-        let old_paths: Vec<PathBuf> = self.tracks.iter().map(|track| track.path.clone()).collect();
-        let current_path = self.current.and_then(|index| old_paths.get(index)).cloned();
-        crate::artifacts::set_library_root(&self.config.music_dir);
-        let mut tracks = library::scan(&self.config.music_dir, &self.store.linked);
-        library::apply_overrides(&mut tracks, &self.store.overrides);
-        let new_paths: Vec<PathBuf> = tracks.iter().map(|track| track.path.clone()).collect();
-        tracing::info!(count = tracks.len(), "重新扫描曲库");
+        if self.bg_library.is_some() {
+            tracing::debug!("已有曲库后台任务，忽略本次重扫");
+            return;
+        }
+        let current_path = self
+            .current
+            .and_then(|index| self.tracks.get(index))
+            .map(|track| track.path.clone());
+        let dir = self.config.music_dir.clone();
+        let linked = self.store.linked.clone();
+        let overrides = self.store.overrides.clone();
+        let (tx, rx) = channel();
+        self.bg_library = Some(BgLibraryJob {
+            label: "正在刷新曲库".to_string(),
+            rx,
+        });
+        std::thread::spawn(move || {
+            crate::artifacts::set_library_root(&dir);
+            let mut tracks = library::scan(&dir, &linked);
+            library::apply_overrides(&mut tracks, &overrides);
+            tracing::info!(count = tracks.len(), "后台重扫曲库完成");
+            let _ = tx.send(BgLibraryResult::Rescan {
+                tracks,
+                current_path,
+            });
+        });
+    }
 
+    /// 在 UI 线程应用新曲库：按路径重映射队列 / 当前曲目，重建视图。
+    fn apply_scanned_tracks(&mut self, tracks: Vec<Track>, current_path: Option<PathBuf>) {
+        let old_paths: Vec<PathBuf> = std::mem::replace(&mut self.tracks, tracks)
+            .into_iter()
+            .map(|track| track.path)
+            .collect();
+        let new_paths: Vec<PathBuf> = self.tracks.iter().map(|track| track.path.clone()).collect();
         let (current, queue, source, removed, cursor) = remap_indices_by_path(
             &old_paths,
             &new_paths,
@@ -913,13 +964,11 @@ impl MusicApp {
             &self.queue_source,
             &self.queue_removed,
         );
-        self.tracks = tracks;
         self.current = current;
         self.play_queue = queue;
         self.queue_source = source;
         self.queue_removed = removed;
         self.play_cursor = cursor;
-        // 队列全部失效但当前曲目还在：至少让它自己成队，保证上下曲可用。
         if self.play_queue.is_empty()
             && let Some(current) = self.current
         {
@@ -942,7 +991,35 @@ impl MusicApp {
             }
         }
         self.rebuild_visible();
-        self.notify(format!("已刷新曲库，共 {} 首", self.tracks.len()));
+    }
+
+    /// 每帧轮询后台曲库任务，完成后在 UI 线程统一应用，期间显示进度。
+    fn poll_bg_library(&mut self) {
+        let done = self
+            .bg_library
+            .as_ref()
+            .and_then(|job| job.rx.try_recv().ok());
+        match done {
+            Some(BgLibraryResult::Rescan {
+                tracks,
+                current_path,
+            }) => {
+                self.apply_scanned_tracks(tracks, current_path);
+                let count = self.tracks.len();
+                self.bg_library = None;
+                self.notify(format!("已刷新曲库，共 {count} 首"));
+            }
+            Some(BgLibraryResult::Import {
+                report,
+                mode,
+                tracks,
+                current_path,
+            }) => {
+                self.finish_import(report, mode, tracks, current_path);
+                self.bg_library = None;
+            }
+            None => {}
+        }
     }
 
     // ------------------------------------------------------------ 播放队列
@@ -1720,6 +1797,8 @@ impl MusicApp {
 
     fn tick(&mut self, dt: f32) {
         self.dt = dt;
+        // 曲库后台任务完成后在 UI 线程统一应用，避免工作线程碰 egui / 播放状态。
+        self.poll_bg_library();
         let motion = if self.config.reduce_aurora { 0.45 } else { 1.0 };
         self.clock += dt * motion * if self.playing() { 1.0 } else { 0.35 };
         self.update_fade(dt);
@@ -2005,17 +2084,63 @@ impl MusicApp {
     // ------------------------------------------------------------ 导入 / 删除
 
     /// 导入文件或目录：复制进曲库（按专辑分文件夹）或登记为链接。
+    /// 启动后台导入：复制 / MD5 / 嵌入 / 重扫全部在工作线程做，UI 只显示进度。
     fn import_paths(&mut self, paths: &[PathBuf]) {
+        if self.bg_library.is_some() {
+            self.notify("正在处理上一批曲库任务，请稍候");
+            return;
+        }
         let dest = self.config.music_dir.clone();
         let mode = self.import_mode();
-        let report = library::import(paths, &dest, mode);
-        tracing::info!(
-            copied = report.copied,
-            linked = report.linked,
-            skipped = report.skipped,
-            mode = mode.key(),
-            "导入音乐"
-        );
+        let mut linked = self.store.linked.clone();
+        let overrides = self.store.overrides.clone();
+        let current_path = self
+            .current
+            .and_then(|index| self.tracks.get(index))
+            .map(|track| track.path.clone());
+        let paths = paths.to_vec();
+        let (tx, rx) = channel();
+        self.bg_library = Some(BgLibraryJob {
+            label: "正在导入音乐".to_string(),
+            rx,
+        });
+        std::thread::spawn(move || {
+            let report = library::import(&paths, &dest, mode);
+            tracing::info!(
+                copied = report.copied,
+                linked = report.linked,
+                skipped = report.skipped,
+                mode = mode.key(),
+                "后台导入音乐"
+            );
+            // 链接模式：新链接先登记，扫描时才会把它们纳入曲库。
+            if mode == ImportMode::Link {
+                for path in &report.linked_paths {
+                    if !linked.contains(path) {
+                        linked.push(path.clone());
+                    }
+                }
+            }
+            crate::artifacts::set_library_root(&dest);
+            let mut tracks = library::scan(&dest, &linked);
+            library::apply_overrides(&mut tracks, &overrides);
+            let _ = tx.send(BgLibraryResult::Import {
+                report,
+                mode,
+                tracks,
+                current_path,
+            });
+        });
+    }
+
+    /// 在 UI 线程落地导入结果（写 store、重映射曲库、提示用户）。
+    fn finish_import(
+        &mut self,
+        report: library::ImportReport,
+        mode: library::ImportMode,
+        tracks: Vec<Track>,
+        current_path: Option<PathBuf>,
+    ) {
         if mode == ImportMode::Link {
             for path in &report.linked_paths {
                 self.store.add_link(path);
@@ -2023,7 +2148,9 @@ impl MusicApp {
             if !report.linked_paths.is_empty() {
                 self.store.save();
             }
-            self.rescan();
+        }
+        self.apply_scanned_tracks(tracks, current_path);
+        if mode == ImportMode::Link {
             if report.linked > 0 {
                 let suffix = if report.skipped > 0 {
                     format!("，跳过 {} 个", report.skipped)
@@ -2039,9 +2166,7 @@ impl MusicApp {
             }
             return;
         }
-
         if report.copied > 0 {
-            self.rescan();
             let suffix = if report.skipped > 0 {
                 format!("，跳过 {} 个", report.skipped)
             } else {
@@ -2683,6 +2808,41 @@ impl MusicApp {
         ctx.request_repaint_after(Duration::from_millis(150));
     }
 
+    /// 扫描 / 导入后台任务的进度提示（无精确百分比，显示旋转指示 + 文案）。
+    fn draw_library_job_progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.bg_library.as_ref() else {
+            return;
+        };
+        let label = job.label.clone();
+        let p = self.p();
+        let accent = self.accent();
+        let pulse = (self.clock * 3.0).sin() * 0.5 + 0.5;
+        egui::Area::new(Id::unique("library_job_progress"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-26.0, -(PLAYER_H + 92.0)))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width(300.0);
+                egui::Frame::new()
+                    .fill(p.card_active)
+                    .corner_radius(theme::RADIUS_CTRL)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let center = ui
+                                .allocate_exact_size(Vec2::splat(16.0), Sense::hover())
+                                .0
+                                .center();
+                            let color = theme::with_alpha(accent, (120.0 + 135.0 * pulse) as u8);
+                            ui.painter().circle_filled(center, 5.0 + 2.0 * pulse, color);
+                            ui.add_space(4.0);
+                            ui.label(theme::heading(&label, 12.2, p.text));
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(90));
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let Some(toast) = &self.toast else {
             return;
@@ -2970,6 +3130,7 @@ impl eframe::App for MusicApp {
         }
         let scrolling = ctx.input(|i| i.is_scrolling()) || Instant::now() < self.wheel_until;
         let repaint = if self.playing()
+            || self.bg_library.is_some()
             || self.zoom != self.zoom_target
             || self.aurora_progress < 1.0
             || self.pause_pending
@@ -3194,6 +3355,7 @@ impl eframe::App for MusicApp {
         self.draw_confirm(&ctx);
         self.draw_window_edges(&ctx, full);
         self.draw_batch_progress(&ctx);
+        self.draw_library_job_progress(&ctx);
         self.draw_toast(&ctx);
     }
 }
