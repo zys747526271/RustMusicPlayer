@@ -2,6 +2,29 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v1.8.0 — 2026-12-16
+
+系统性问题优化（按 P1 → P2 → P1-4 顺序，每步小步提交，已 git init 建基线）：
+
+- 修复（P1-2 配置损坏即清空）：新增 `core/persist.rs`，config / library / 匹配缓存统一
+  「写 .tmp → 原子 rename + 保留 .bak」；解析失败先把损坏文件隔离为 `.bad-<时间戳>` 再降级，
+  不再静默覆盖收藏与自建列表。
+- 修复（P1-1 中文编码）：引入纯 Rust `encoding_rs`；LRC 读取按 BOM 嗅探 → UTF-8 → GBK 回退，
+  导入不再用 `from_utf8_lossy` 把 GBK 歌词变成乱码嵌入；ID3v2.3 误标 Latin-1 的中文标签做
+  「Latin-1 → GBK」启发式重解码（有防误伤判断）；在线歌词 base64 载荷同样走编码嗅探。
+- 修复（P1-3 重扫队列错位）：`rescan` 按曲目路径重映射 current / 播放队列 / 队列来源 /
+  已移除集合与游标，映射不到的才失效，不再因下标位移跳错歌。
+- 修复（P2 快赢）：`parse_hex` 加 ASCII 校验消除多字节切片 panic；进度条拖动期间只更新显示、
+  松手才 seek；音量 / EQ / 歌词偏移滑杆改 500ms 防抖落盘；连续解码失败达到队列长度即停止
+  自动跳曲并只提示一次；rodio 补 ALAC 解码；WinHTTP 改读系统 / 浏览器代理并复用会话。
+- 变更（P1-4 工程与性能）：导入 / 重扫移到后台线程 + 进度指示，UI 不再冻结；sidecar 搜索
+  每批只遍历一次目录树（原 O(n²)）；日志自检改用线程局部 subscriber + 临时目录，不再污染
+  仓库 logs/；关闭 eframe 默认 feature（不再编入 wgpu/naga/ash），dev opt-level=1、
+  release thin LTO + panic=abort；新增 panic hook 写日志、单实例互斥体、程序化窗口图标；
+  修正 README 的失效脚本引用。exe 体积由约 46 MB 降至 27 MB。
+- 说明：symphonia 无 Opus 解码器，OGG-Opus 无法通过加 feature 支持；SMTC / KRC 逐字 /
+  译文等新功能本轮未做，保持现有能力。
+
 ## v1.7.14 — 2026-12-16
 
 - 修复（点击歌手 / 专辑闪退、播放页缺少入口）：
