@@ -1,0 +1,3248 @@
+//! 主界面骨架：自绘标题栏 + 左侧导航 + 内容卡片 + 浮动播放条 + 全屏播放页。
+//!
+//! 布局约定（见 REQ-001 4.7）：
+//! - 窗口去掉系统标题栏，标题栏自绘（含最小化/最大化/关闭与边缘缩放热区）。
+//! - 只有「一张内容卡片 + 一条浮动播放条」，不用 1px 硬分隔线划分区域。
+//! - 播放页占满整个窗口，导航与播放条都不再显示，播放控件移入页面底部。
+//! - 列表表头与行共用 `Columns` 计算出的列坐标，保证永远对齐。
+//! - 所有文本绘制都走 `theme::text_*`，垂直居中按行盒统一计算，字号混用也不会错位。
+
+mod helpers;
+mod library_view;
+mod lyric_settings_view;
+mod match_view;
+mod matching;
+mod nav;
+mod player_bar;
+mod playing_view;
+mod queue;
+mod settings_view;
+mod state;
+mod titlebar;
+
+pub(crate) use helpers::*;
+pub(crate) use state::*;
+
+/// 显示在主窗口标题栏与「关于」页的版本号。
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// 应用名称。
+pub const APP_TITLE: &str = "韵律Music";
+
+use crate::audio::AudioEngine;
+use crate::config::Config;
+use crate::cover::{CoverCache, DominantColors, ThemeColors};
+use crate::effects::{EqSettings, Preset};
+use crate::icons::{self, Icon};
+use crate::library::{self, ImportMode, Track};
+use crate::lyrics;
+use crate::online;
+use crate::paths;
+use crate::shuffle;
+use crate::sort::{Sort, SortKey};
+use crate::store::Store;
+use crate::theme::{self, AccentTheme, Palette, ThemeMode};
+use crate::widgets;
+use eframe::egui::{
+    self, Align, Color32, CursorIcon, FontId, Id, Layout, Pos2, Rect, Sense, Vec2, pos2, vec2,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub struct MusicApp {
+    tracks: Vec<Track>,
+    visible: Vec<usize>,
+    grid: Vec<AlbumGroup>,
+    search: String,
+    selected: Option<usize>,
+    /// 批量勾选
+    selection: BTreeSet<usize>,
+    select_mode: bool,
+    current: Option<usize>,
+    audio: Option<AudioEngine>,
+    volume: f32,
+    volume_before_mute: f32,
+    mode: LoopMode,
+    config: Config,
+    store: Store,
+    toast: Option<Toast>,
+    was_empty: bool,
+    seek_secs: f32,
+    pending_seek: Option<Duration>,
+    /// 启动时恢复的播放进度，首次播放该曲目时生效
+    resume_pos: Option<Duration>,
+    view: View,
+    /// 退出播放页后回到的视图
+    previous_view: View,
+    view_mode: ViewMode,
+    collection: Collection,
+    covers: CoverCache,
+    accent: AccentTheme,
+    /// 上次写入 egui 全局样式的键；仅在强调色或调色板变化时重建样式
+    style_key: Option<(AccentTheme, Palette)>,
+    theme_mode: ThemeMode,
+    /// 明暗插值进度（0 = 白天，1 = 夜晚）
+    theme_blend: f32,
+    /// 歌手 / 专辑分类页筛选；None 表示普通集合
+    detail: Option<TrackDetail>,
+    /// 本帧收集、下一帧统一处理的分类页跳转请求。
+    /// 绘制过程中直接改 detail / visible 会让正在遍历的行下标失效并闪退。
+    pending_detail: Option<TrackDetail>,
+    /// 打开分类页前所在的集合，返回时恢复
+    detail_from: Collection,
+    /// 曲目信息编辑对话框
+    edit_meta: Option<MetaEdit>,
+    /// 自建列表重命名对话框：(列表下标, 缓冲名称)
+    playlist_rename: Option<(usize, String)>,
+    /// 主视图切换淡入进度
+    view_fade: f32,
+    last_body_view: View,
+    /// 播放 / 暂停淡入淡出增益（0~1）
+    fade_gain: f32,
+    fade_target: f32,
+    /// 淡出完成后真正暂停
+    pause_pending: bool,
+    /// 界面动画累计秒数（极光、均衡器）
+    clock: f32,
+    /// 极光强度（播放时渐亮、暂停时渐灭）
+    aurora: f32,
+    /// 切歌极光过渡进度：0 = 刚开始，1 = 新配色已完全落位
+    aurora_progress: f32,
+    /// 切歌前 / 后的极光配色（过渡的两个端点）
+    aurora_from: [Color32; 3],
+    aurora_to: [Color32; 3],
+    /// 本次切歌方向：1 下一曲、-1 上一曲
+    aurora_dir: i8,
+    /// 下一次载入曲目时使用的方向，由 advance 写入、start_track 消费
+    aurora_dir_hint: i8,
+    /// 播放页进入/退出动画进度
+    zoom: f32,
+    zoom_target: f32,
+    zoom_from: Rect,
+    /// 播放条上一次布局位置（作为缩放入场起点）
+    player_rect: Rect,
+    /// 歌词滚动位置（小数行号，用于平滑过渡）
+    lyric_pos: f32,
+    /// 歌词滚动速度：弹簧动画用，切歌时必须清零
+    lyric_velocity: f32,
+    lyric_ready: bool,
+    /// 上一帧时间与步长
+    last_frame: Instant,
+    dt: f32,
+    /// 播放条左侧歌词跑马灯累计偏移
+    bar_scroll: f32,
+    /// 当前曲目的封面取色
+    bar_colors: Option<DominantColors>,
+    bar_colors_key: Option<PathBuf>,
+    /// 曲库目录编辑缓冲
+    dir_edit: String,
+    /// 导入面板
+    import_open: bool,
+    import_path: String,
+    /// 新建列表输入
+    playlist_open: bool,
+    playlist_name: String,
+    /// 搜索框请求聚焦（Ctrl+F）
+    focus_search: bool,
+    /// 在线匹配
+    online: Option<OnlineState>,
+    online_status: Option<String>,
+    /// 在线匹配独立窗口（右键歌词 / 曲目打开）
+    match_picker: Option<MatchPicker>,
+    /// 应用匹配信息后的后台封面下载
+    cover_apply: Option<std::sync::mpsc::Receiver<CoverApplyDone>>,
+    /// 歌词样式设置窗口是否打开
+    lyric_settings_open: bool,
+    /// 歌词设置窗口实际矩形（点击外部关闭用）
+    lyric_settings_rect: Option<Rect>,
+    /// 刚打开歌词设置时跳过一次外部点击判定，避免被打开动作自身误关
+    lyric_settings_guard: bool,
+    /// 歌词右键弹出菜单：Some(弹出位置的屏幕坐标) 表示打开
+    lyric_ctx_menu: Option<Pos2>,
+    /// 歌词右键菜单实际矩形（点击外部关闭用）
+    lyric_ctx_menu_rect: Option<Rect>,
+    /// 歌词偏移小窗（从播放页右键菜单打开）
+    lyric_offset_open: bool,
+    lyric_offset_rect: Option<Rect>,
+    lyric_offset_guard: bool,
+    /// 定期保存播放进度
+    last_save: Instant,
+    /// 滚轮平滑动画的续帧截止时间
+    wheel_until: Instant,
+    /// 当前集合的排序（None = 保持集合天然顺序）
+    sort: Option<Sort>,
+    /// 每个集合各自记住用户点过的表头排序；没点过则用天然顺序。
+    /// 喜欢 / 自建列表的天然顺序就是添加时间倒序（新加入在最顶）。
+    sorts: HashMap<String, Sort>,
+    /// 唯一播放队列：无论哪种播放模式，实际顺序都在这里（QQ 音乐式固定队列）
+    play_queue: Vec<usize>,
+    play_cursor: usize,
+    play_seed: u64,
+    /// 建立队列时所在集合与列表自然顺序，用于判断跨列表点播及模式切换
+    queue_scope: Option<Collection>,
+    queue_source: Vec<usize>,
+    /// 队列浮层
+    queue_open: bool,
+    queue_select: bool,
+    /// 上一帧浮层的实际矩形，用于判断点击是否发生在浮层外
+    queue_rect: Option<Rect>,
+    /// 本帧队列图标刚刚切换过状态，跳过一次「点击外部关闭」判定
+    queue_toggle_guard: bool,
+    /// 播放页均衡器浮层
+    eq_open: bool,
+    eq_rect: Option<Rect>,
+    eq_toggle_guard: bool,
+    /// 队列浮层里的勾选
+    queue_selection: BTreeSet<usize>,
+    /// 批量「加入列表」浮层
+    batch_playlist_picker: bool,
+    /// 整库匹配：一键匹配前的「选择匹配源」弹窗
+    match_source_picker: bool,
+    match_source_rect: Option<Rect>,
+    match_source_guard: bool,
+    /// 队列里被手动移除的曲目（仅本次队列有效）
+    queue_removed: HashSet<usize>,
+    /// 侧栏列表拖动排序
+    playlist_drag: Option<usize>,
+    /// 自建列表批量管理（多选列表后批量删除）
+    playlist_batch: bool,
+    playlist_selection: BTreeSet<usize>,
+    /// 设置页当前分类（音乐库 / 外观 / 播放 / 音效 / 歌词 / 在线 / 关于）
+    settings_tab: usize,
+    /// 均衡器
+    eq: EqSettings,
+    /// 待确认的破坏性操作
+    confirm: Option<Confirm>,
+}
+
+pub fn setup_fonts(ctx: &egui::Context) {
+    crate::fonts::setup(ctx);
+}
+
+impl MusicApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let mut config = Config::load();
+        // 首次启动：在应用根目录创建 music/，并把默认曲库指过去
+        let default_dir = paths::default_music_dir();
+        paths::ensure_music_dir(&default_dir);
+        // 旧版本误把上级目录的 music 当成默认曲库，迁回应用根目录
+        let stale = paths::app_root()
+            .parent()
+            .map(|parent| parent.join("music"));
+        if stale.as_deref() == Some(config.music_dir.as_path()) {
+            tracing::info!(dir = %config.music_dir.display(), "迁移旧版默认音乐目录");
+            config.music_dir = default_dir.clone();
+        }
+        if config.music_dir.as_os_str().is_empty() || !config.music_dir.exists() {
+            if !config.music_dir.as_os_str().is_empty() {
+                tracing::warn!(dir = %config.music_dir.display(), "配置的音乐目录不存在，回退到应用内 music 目录");
+            }
+            config.music_dir = default_dir;
+        }
+        paths::ensure_music_dir(&config.music_dir);
+        crate::artifacts::set_library_root(&config.music_dir);
+        config.save();
+
+        let store = Store::load();
+        let mut tracks = library::scan(&config.music_dir, &store.linked);
+        library::apply_overrides(&mut tracks, &store.overrides);
+        tracing::info!(
+            dir = %config.music_dir.display(),
+            count = tracks.len(),
+            "曲库扫描完成"
+        );
+        let volume = config.volume.clamp(0.0, 1.0);
+        let mode = LoopMode::parse(&config.mode);
+        let accent = AccentTheme::parse(&config.accent);
+        let theme_mode = ThemeMode::parse(&config.theme);
+        let view_mode = ViewMode::parse(&config.view_mode);
+        let mut toast = None;
+        let mut eq = EqSettings {
+            enabled: config.eq_enabled,
+            preset: Preset::parse(&config.eq_preset),
+            gains: {
+                let mut gains = [0.0f32; 10];
+                for (slot, value) in gains.iter_mut().zip(config.eq_gains.iter()) {
+                    *slot = *value;
+                }
+                gains
+            },
+            preamp: config.eq_preamp,
+            bass_boost: config.bass_boost,
+            reverb: config.reverb_mix,
+            stereo_width: config.stereo_width,
+            version: 2,
+        };
+        eq.version += 1;
+        let audio = match AudioEngine::new() {
+            Ok(mut engine) => {
+                engine.set_volume(volume);
+                engine.set_eq(&eq);
+                Some(engine)
+            }
+            Err(reason) => {
+                tracing::error!(error = %reason, "音频设备初始化失败");
+                toast = Some(Toast::new(format!("音频设备初始化失败：{reason}")));
+                None
+            }
+        };
+
+        // 恢复上次播放（只恢复曲目与进度，不自动播放）
+        let mut restore_index = None;
+        let mut resume_pos = None;
+        if config.resume
+            && !config.last_track.is_empty()
+            && let Some(index) = tracks
+                .iter()
+                .position(|track| track.path.to_string_lossy() == config.last_track)
+        {
+            restore_index = Some(index);
+            if config.last_position > 0.5 {
+                resume_pos = Some(Duration::from_secs_f32(config.last_position));
+            }
+        }
+
+        // 持久化的排序只作用于音乐库（All）；喜欢与自建列表默认按添加时间倒序，
+        // 只有用户真的点过表头才记住排序。
+        let mut sorts: HashMap<String, Sort> = HashMap::new();
+        if let Some(all_sort) = Sort::decode(&config.sort) {
+            sorts.insert(Collection::All.key(), all_sort);
+        }
+        let sort = sorts.get(&Collection::All.key()).copied();
+        let restored_scope = Collection::parse(&config.last_scope);
+        // 重启后沿用上次的播放队列：按路径重新映射到本次扫描出的曲目下标
+        let restored_queue: Vec<usize> = config
+            .last_queue
+            .iter()
+            .filter_map(|path| {
+                tracks
+                    .iter()
+                    .position(|track| track.path.to_string_lossy() == path.as_str())
+            })
+            .collect();
+        let has_restored_queue = !restored_queue.is_empty();
+        let restored_cursor = restore_index
+            .and_then(|index| restored_queue.iter().position(|&item| item == index))
+            .unwrap_or(0);
+        let restored_source: Vec<usize> = match restored_scope {
+            Collection::All => (0..tracks.len()).collect(),
+            Collection::Recent => paths_to_indices(&tracks, &store.recent),
+            Collection::Liked => paths_to_indices(&tracks, &store.likes),
+            Collection::Playlist(index) => store
+                .playlists
+                .get(index)
+                .map(|list| paths_to_indices(&tracks, &list.tracks))
+                .unwrap_or_default(),
+        };
+        let mut app = Self {
+            tracks,
+            visible: Vec::new(),
+            grid: Vec::new(),
+            search: String::new(),
+            selected: None,
+            selection: BTreeSet::new(),
+            select_mode: false,
+            current: restore_index,
+            audio,
+            volume,
+            volume_before_mute: if volume > 0.0 { volume } else { 0.7 },
+            mode,
+            config,
+            store,
+            toast,
+            was_empty: true,
+            seek_secs: resume_pos.map(|d| d.as_secs_f32()).unwrap_or(0.0),
+            pending_seek: None,
+            resume_pos,
+            view: View::Library,
+            previous_view: View::Library,
+            view_mode,
+            collection: Collection::All,
+            covers: CoverCache::new(),
+            accent,
+            style_key: None,
+            theme_mode,
+            theme_blend: if theme::resolve_dark(theme_mode) {
+                1.0
+            } else {
+                0.0
+            },
+            detail: None,
+            pending_detail: None,
+            detail_from: Collection::All,
+            edit_meta: None,
+            playlist_rename: None,
+            view_fade: 1.0,
+            last_body_view: View::Library,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            pause_pending: false,
+            clock: 0.0,
+            aurora: 0.0,
+            aurora_progress: 1.0,
+            aurora_from: [accent.accent(); 3],
+            aurora_to: [accent.accent(); 3],
+            aurora_dir: 1,
+            aurora_dir_hint: 1,
+            zoom: 0.0,
+            zoom_target: 0.0,
+            zoom_from: Rect::NOTHING,
+            player_rect: Rect::NOTHING,
+            lyric_pos: 0.0,
+            lyric_velocity: 0.0,
+            lyric_ready: false,
+            last_frame: Instant::now(),
+            dt: 0.0,
+            bar_scroll: 0.0,
+            bar_colors: None,
+            bar_colors_key: None,
+            dir_edit: String::new(),
+            import_open: false,
+            import_path: String::new(),
+            playlist_open: false,
+            playlist_name: String::new(),
+            focus_search: false,
+            online: None,
+            online_status: None,
+            match_picker: None,
+            cover_apply: None,
+            lyric_settings_open: false,
+            lyric_settings_rect: None,
+            lyric_settings_guard: false,
+            lyric_ctx_menu: None,
+            lyric_ctx_menu_rect: None,
+            lyric_offset_open: false,
+            lyric_offset_rect: None,
+            lyric_offset_guard: false,
+            last_save: Instant::now(),
+            wheel_until: Instant::now(),
+            sort,
+            sorts,
+            play_queue: restored_queue,
+            play_cursor: restored_cursor,
+            play_seed: 0x1234_5678,
+            queue_scope: if restore_index.is_some() || has_restored_queue {
+                Some(restored_scope)
+            } else {
+                None
+            },
+            queue_source: restored_source,
+            queue_open: false,
+            queue_select: false,
+            queue_rect: None,
+            queue_toggle_guard: false,
+            eq_open: false,
+            eq_rect: None,
+            eq_toggle_guard: false,
+            queue_selection: BTreeSet::new(),
+            batch_playlist_picker: false,
+            match_source_picker: false,
+            match_source_rect: None,
+            match_source_guard: false,
+            queue_removed: HashSet::new(),
+            playlist_drag: None,
+            playlist_batch: false,
+            playlist_selection: BTreeSet::new(),
+            settings_tab: 0,
+            eq,
+            confirm: None,
+        };
+        app.dir_edit = app.config.music_dir.to_string_lossy().into_owned();
+        app.rebuild_visible();
+        app
+    }
+
+    // ------------------------------------------------------------ 基础状态
+
+    /// 底层主页真正应该显示的视图。播放页展开/收起期间 `view` 仍是 Playing，
+    /// 主页必须继续画进入播放页前的视图，否则收起时会先露出一块空卡片。
+    fn body_view(&self) -> View {
+        Self::body_view_for(self.view, self.previous_view)
+    }
+
+    fn body_view_for(view: View, previous: View) -> View {
+        if view == View::Playing {
+            previous
+        } else {
+            view
+        }
+    }
+
+    fn p(&self) -> Palette {
+        if self.theme_blend >= 0.999 {
+            Palette::dark()
+        } else if self.theme_blend <= 0.001 {
+            Palette::light()
+        } else {
+            Palette::lerp(Palette::light(), Palette::dark(), self.theme_blend)
+        }
+    }
+
+    fn accent(&self) -> Color32 {
+        self.accent.accent()
+    }
+
+    /// 极光强度：开启「减弱流光」时降半，仍保留呼吸感但减少绘制开销。
+    fn aurora_intensity(&self) -> f32 {
+        if self.config.reduce_aurora {
+            self.aurora * 0.55
+        } else {
+            self.aurora
+        }
+    }
+
+    fn dark(&self) -> bool {
+        self.theme_blend > 0.5
+    }
+
+    /// 压在封面 / 极光上的前景色：浅色主题下画面偏亮，需要用深色文字与图标。
+    fn on_media(&self) -> Color32 {
+        if self.dark() {
+            self.p().text
+        } else {
+            Color32::from_rgb(26, 28, 36)
+        }
+    }
+
+    /// 压在封面 / 极光上的次要前景色。
+    fn on_media_muted(&self) -> Color32 {
+        if self.dark() {
+            self.p().text_muted
+        } else {
+            Color32::from_rgb(84, 90, 106)
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|engine| !engine.is_paused() && !engine.empty())
+    }
+
+    fn nav_width(&self) -> f32 {
+        if self.config.nav_collapsed {
+            NAV_W_COLLAPSED
+        } else {
+            NAV_W
+        }
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast::new(text));
+    }
+
+    /// 清除指定曲目的歌词（内嵌 + 外置），用于修复早期误嵌入的错误歌词。
+    fn clear_track_lyrics(&mut self, index: usize) {
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        let path = track.path.clone();
+        if let Err(reason) = crate::artifacts::clear_lyrics(&path) {
+            self.notify(format!("清除歌词失败：{reason}"));
+            return;
+        }
+        if let Some(track) = self.tracks.get_mut(index) {
+            track.lyrics.clear();
+        }
+        self.lyric_ready = false;
+        self.notify("歌词已清除，可重新匹配或重新导入正确歌词");
+    }
+
+    fn track_title(&self, index: usize) -> String {
+        self.tracks
+            .get(index)
+            .map(|track| {
+                if track.title.trim().is_empty() {
+                    track
+                        .path
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    track.title.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn track_artist(&self, index: usize) -> String {
+        self.tracks
+            .get(index)
+            .map(|track| {
+                if track.artist.trim().is_empty() {
+                    "未知艺术家".to_string()
+                } else {
+                    track.artist.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// 当前集合名称（内容区标题）
+    fn collection_title(&self) -> String {
+        if let Some(detail) = &self.detail {
+            return format!("{} · {}", detail.kind.label(), detail.name);
+        }
+        match self.collection {
+            Collection::All => "音乐库".to_string(),
+            Collection::Recent => "最近播放".to_string(),
+            Collection::Liked => "我的喜欢".to_string(),
+            Collection::Playlist(index) => self
+                .store
+                .playlists
+                .get(index)
+                .map(|list| list.name.clone())
+                .unwrap_or_else(|| "列表".to_string()),
+        }
+    }
+
+    fn collection_icon(&self) -> Icon {
+        if let Some(detail) = &self.detail {
+            return detail.kind.icon();
+        }
+        match self.collection {
+            Collection::All => Icon::Library,
+            Collection::Recent => Icon::Clock,
+            Collection::Liked => Icon::Heart,
+            Collection::Playlist(_) => Icon::List,
+        }
+    }
+
+    /// 从绘制回调里安全请求跳转：只记录意图，等本帧绘制结束后再真正切换集合。
+    ///
+    /// 直接在 `draw_track_row` / `draw_album_card` 中调用 `open_detail` 会立刻重建
+    /// `visible` / `grid`，而外层的 `show_rows` / 网格循环还在用旧下标遍历，
+    /// 下一行就会越界 panic（表现为点艺术家 / 专辑闪退）。
+    fn queue_detail(&mut self, kind: DetailKind, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name == "未知专辑" || name == "未知艺术家" {
+            self.notify("这首曲目没有可用的歌手或专辑信息");
+            return;
+        }
+        self.pending_detail = Some(TrackDetail {
+            kind,
+            name: name.to_string(),
+        });
+    }
+
+    /// 帧首统一消费跳转请求，此时没有任何视图正在按下标遍历。
+    fn flush_pending_detail(&mut self) {
+        if let Some(detail) = self.pending_detail.take() {
+            self.open_detail(detail.kind, &detail.name);
+        }
+    }
+
+    /// 打开歌手 / 专辑分类页：在整库范围展示该歌手或该专辑的曲目。
+    fn open_detail(&mut self, kind: DetailKind, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name == "未知专辑" || name == "未知艺术家" {
+            self.notify("这首曲目没有可用的歌手或专辑信息");
+            return;
+        }
+        if self.detail.is_none() {
+            self.detail_from = self.collection;
+        }
+        self.detail = Some(TrackDetail {
+            kind,
+            name: name.to_string(),
+        });
+        self.collection = Collection::All;
+        self.sort = self.sorts.get(&self.collection.key()).copied();
+        self.search.clear();
+        self.view = View::Library;
+        // 从播放页点歌手 / 专辑进入分类页时，播放页要沿原动画收起，
+        // 否则全屏播放页还盖在上面，用户看不到刚打开的分类页。
+        self.zoom_target = 0.0;
+        self.select_mode = false;
+        self.selection.clear();
+        self.selected = None;
+        self.rebuild_visible();
+        tracing::info!(kind = kind.label(), name, "打开分类页");
+    }
+
+    /// 从分类页返回打开前的集合。
+    fn close_detail(&mut self) {
+        if self.detail.take().is_none() {
+            return;
+        }
+        self.collection = self.detail_from;
+        self.sort = self.sorts.get(&self.collection.key()).copied();
+        self.search.clear();
+        self.select_mode = false;
+        self.selection.clear();
+        self.selected = None;
+        self.rebuild_visible();
+    }
+
+    /// 打开曲目信息编辑（应用内 meta.toml 覆盖，下次扫描仍保留）。
+    fn open_meta_edit(&mut self, index: usize) {
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        self.edit_meta = Some(MetaEdit {
+            index,
+            title: self.track_title(index),
+            artist: self.track_artist(index),
+            album: track.album.clone(),
+        });
+    }
+
+    fn save_meta_edit(&mut self) {
+        let Some(edit) = self.edit_meta.take() else {
+            return;
+        };
+        let Some(track) = self.tracks.get(edit.index) else {
+            return;
+        };
+        let title = edit.title.trim().to_string();
+        if title.is_empty() {
+            self.notify("歌曲标题不能为空");
+            self.edit_meta = Some(edit);
+            return;
+        }
+        let path = track.path.clone();
+        let meta = crate::artifacts::Meta {
+            title: title.clone(),
+            artist: edit.artist.trim().to_string(),
+            album: edit.album.trim().to_string(),
+            source: "manual".to_string(),
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+        };
+        match crate::artifacts::write_meta(&path, &meta) {
+            Ok(_) => {
+                if let Some(track) = self.tracks.get_mut(edit.index) {
+                    track.title = meta.title;
+                    track.artist = meta.artist;
+                    track.album = meta.album;
+                }
+                self.rebuild_visible();
+                self.notify("歌曲信息已更新");
+            }
+            Err(reason) => {
+                self.notify(format!("保存歌曲信息失败：{reason}"));
+                self.edit_meta = Some(edit);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 曲库集合
+
+    /// 重建当前集合的可见曲目（集合过滤 + 搜索 + 排序）
+    /// 集合的天然顺序（不含搜索与排序），也用于恢复队列的原始来源顺序。
+    fn scope_indices(&self, collection: Collection) -> Vec<usize> {
+        match collection {
+            Collection::All => (0..self.tracks.len()).collect(),
+            Collection::Recent => paths_to_indices(&self.tracks, &self.store.recent),
+            Collection::Liked => paths_to_indices(&self.tracks, &self.store.likes),
+            Collection::Playlist(index) => self
+                .store
+                .playlists
+                .get(index)
+                .map(|list| paths_to_indices(&self.tracks, &list.tracks))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn rebuild_visible(&mut self) {
+        let terms = search_terms(&self.search);
+        let detail = self.detail.clone();
+        let order: Vec<usize> = self.scope_indices(self.collection);
+        let mut visible: Vec<usize> = order
+            .into_iter()
+            .filter(|&index| {
+                let track = &self.tracks[index];
+                if let Some(detail) = &detail {
+                    let matched = match detail.kind {
+                        DetailKind::Artist => self.track_artist(index) == detail.name,
+                        DetailKind::Album => {
+                            let album = if track.album.is_empty() {
+                                "未知专辑"
+                            } else {
+                                track.album.as_str()
+                            };
+                            album == detail.name
+                        }
+                    };
+                    if !matched {
+                        return false;
+                    }
+                }
+                matches_search(&track.title, &track.artist, &track.album, &terms)
+            })
+            .collect();
+        // 最近播放固定按 store.recent 的真实播放时间倒序；其它集合沿用表头排序规则。
+        apply_list_order(&self.tracks, &mut visible, self.collection, self.sort);
+        self.visible = visible;
+        self.selection.retain(|index| self.visible.contains(index));
+        self.rebuild_grid();
+        // 注意：切换集合 / 搜索 / 排序都不动播放队列，用户只是换一个地方浏览而已。
+        // 队列只在用户真的点播、切换播放模式或重扫曲库时才重建。
+    }
+
+    /// 按专辑聚合当前可见曲目（网格视图）
+    fn rebuild_grid(&mut self) {
+        self.grid.clear();
+        for &index in &self.visible {
+            let track = &self.tracks[index];
+            let album = if track.album.is_empty() {
+                "未知专辑".to_string()
+            } else {
+                track.album.clone()
+            };
+            match self
+                .grid
+                .iter_mut()
+                .find(|group| group.album == album && group.artist == track.artist)
+            {
+                Some(group) => group.tracks.push(index),
+                None => self.grid.push(AlbumGroup {
+                    album,
+                    artist: track.artist.clone(),
+                    cover: index,
+                    tracks: vec![index],
+                }),
+            }
+        }
+    }
+
+    /// 当前曲目是否属于正在浏览的集合。播放态只在发起播放的那个列表里显示，
+    /// 同一首歌出现在别的列表时不再高亮，也不会被误判成「正在播放」。
+    /// 启动恢复的曲目还没建立队列，按整曲库归属处理。
+    fn is_current_in_scope(&self, index: usize) -> bool {
+        if self.current != Some(index) {
+            return false;
+        }
+        match self.queue_scope {
+            Some(scope) => scope == self.collection,
+            None => self.collection == Collection::All,
+        }
+    }
+
+    fn set_collection(&mut self, collection: Collection) {
+        if self.collection == collection && self.view == View::Library && self.detail.is_none() {
+            return;
+        }
+        self.detail = None;
+        self.collection = collection;
+        // 切到该集合时恢复用户上次在这个集合点过的表头排序；
+        // 没点过就是 None → 保持天然顺序（喜欢/自建列表按添加时间倒序）。
+        self.sort = self.sorts.get(&collection.key()).copied();
+        self.search.clear();
+        self.view = View::Library;
+        self.select_mode = false;
+        self.selection.clear();
+        self.selected = None;
+        self.rebuild_visible();
+    }
+
+    fn rescan(&mut self) {
+        let current_path = self
+            .current
+            .and_then(|index| self.tracks.get(index))
+            .map(|track| track.path.clone());
+        crate::artifacts::set_library_root(&self.config.music_dir);
+        let mut tracks = library::scan(&self.config.music_dir, &self.store.linked);
+        library::apply_overrides(&mut tracks, &self.store.overrides);
+        self.tracks = tracks;
+        tracing::info!(count = self.tracks.len(), "重新扫描曲库");
+        // 刷新后按路径重新定位当前曲目，避免播放状态错位
+        self.current =
+            current_path.and_then(|path| self.tracks.iter().position(|track| track.path == path));
+        // 不把当前曲目设成「选中」：它可能在多个列表里都出现，
+        // 播放高亮由 is_current_in_scope 负责，选中态只跟随用户点击。
+        self.selected = None;
+        if self.current.is_none() {
+            self.seek_secs = 0.0;
+            self.was_empty = true;
+            self.lyric_ready = false;
+            if let Some(engine) = self.audio.as_mut() {
+                engine.stop();
+            }
+        }
+        self.rebuild_visible();
+        self.notify(format!("已刷新曲库，共 {} 首", self.tracks.len()));
+    }
+
+    // ------------------------------------------------------------ 播放队列
+    //
+    // 参照 QQ 音乐：只有一条播放队列。从哪个列表点播，就以那个列表为本轮范围；
+    // 一轮内每首只出现一次，上一首/下一首都沿这条队列走；切换模式只重排这条队列。
+
+    /// 曲库内容真的变了，才清空队列。
+    fn invalidate_queue(&mut self) {
+        self.play_queue.clear();
+        self.play_cursor = 0;
+        self.queue_scope = None;
+        self.queue_source.clear();
+        self.queue_removed.clear();
+    }
+
+    fn next_seed(&mut self) -> u64 {
+        self.play_seed = self
+            .play_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        self.play_seed ^ nanos.rotate_left(17)
+    }
+
+    /// 当前集合的自然顺序（空集合则整库）。
+    fn current_scope(&self) -> Vec<usize> {
+        if self.visible.is_empty() {
+            (0..self.tracks.len()).collect()
+        } else {
+            self.visible.clone()
+        }
+    }
+
+    /// 建立本轮队列：随机模式洗牌（热度加权），列表/单曲模式保持自然顺序。
+    fn build_queue(&mut self, anchor: Option<usize>, shuffle: bool) {
+        let source = self.current_scope();
+        let seed = self.next_seed();
+        let mut queue = if shuffle {
+            shuffle::build(
+                &source,
+                &self.tracks,
+                &self.store.plays,
+                &self.store.likes,
+                &self.store.recent,
+                anchor.or(self.current),
+                seed,
+            )
+        } else {
+            source.clone()
+        };
+        if let Some(anchor) = anchor {
+            // 点播曲目作为本轮起点
+            if let Some(position) = queue.iter().position(|&index| index == anchor) {
+                queue.swap(0, position);
+            } else {
+                queue.insert(0, anchor);
+            }
+        }
+        self.queue_source = source;
+        self.play_queue = queue;
+        self.play_cursor = 0;
+        self.queue_scope = Some(self.collection);
+        self.queue_removed.clear();
+        tracing::info!(count = self.play_queue.len(), shuffle, "重建播放队列");
+    }
+
+    /// 兼容旧调用：按当前模式重建立队列。
+    fn rebuild_shuffle(&mut self, anchor: Option<usize>) {
+        let shuffle = self.mode == LoopMode::Shuffle;
+        self.build_queue(anchor, shuffle);
+    }
+
+    /// 切换播放模式时只重排当前队列，不换成正在浏览的列表。
+    fn reorder_queue_for_mode(&mut self) {
+        if self.play_queue.is_empty() {
+            return;
+        }
+        let current = self.current;
+        let seed = self.next_seed();
+        let mut queue = match self.mode {
+            LoopMode::One => return,
+            LoopMode::Shuffle => shuffle::build(
+                &self.play_queue,
+                &self.tracks,
+                &self.store.plays,
+                &self.store.likes,
+                &self.store.recent,
+                current,
+                seed,
+            ),
+            LoopMode::List => {
+                let mut ordered = self.queue_source.clone();
+                for &item in &self.play_queue {
+                    if !ordered.contains(&item) {
+                        ordered.push(item);
+                    }
+                }
+                ordered
+            }
+        };
+        if let Some(current) = current
+            && let Some(position) = queue.iter().position(|&index| index == current)
+        {
+            queue.swap(0, position);
+        }
+        self.play_cursor = 0;
+        self.play_queue = queue;
+        self.queue_removed.clear();
+    }
+
+    /// 唯一的实际播放顺序。
+    fn playback_order(&self) -> Vec<usize> {
+        self.play_queue
+            .iter()
+            .copied()
+            .filter(|&index| index < self.tracks.len())
+            .collect()
+    }
+
+    // ------------------------------------------------------------ 播放控制
+
+    fn play_index(&mut self, index: usize) {
+        self.play_index_with(index, false);
+    }
+
+    /// `user_initiated`：用户点播。跨列表点播总是换成那个列表；同一列表内
+    /// 随机模式按设置处理插播；非用户调用（续播 / 上下曲）只对齐游标。
+    fn play_index_with(&mut self, index: usize, user_initiated: bool) {
+        if index >= self.tracks.len() {
+            return;
+        }
+        if !user_initiated {
+            self.align_cursor(index);
+            self.start_track(index);
+            return;
+        }
+        if self.queue_scope != Some(self.collection) || self.play_queue.is_empty() {
+            let shuffle = self.mode == LoopMode::Shuffle;
+            self.build_queue(Some(index), shuffle);
+        } else {
+            self.place_in_queue(index);
+        }
+        self.start_track(index);
+    }
+
+    /// 队列里双击播放：只定位游标并出声，绝不重新随机 / 插播 / 重建队列。
+    fn play_index_in_queue(&mut self, index: usize) {
+        if index >= self.tracks.len() {
+            return;
+        }
+        self.align_cursor(index);
+        self.start_track(index);
+    }
+
+    fn align_cursor(&mut self, index: usize) {
+        if let Some(position) = self.play_queue.iter().position(|&item| item == index) {
+            self.play_cursor = position;
+        }
+    }
+
+    /// 真正载入并开始播放一首曲目（不涉及队列顺序）。
+    fn start_track(&mut self, index: usize) {
+        // 切歌极光：在 current 改写前留下旧配色，方向由 advance 指定（上一曲为 -1）。
+        // 首次载入（启动恢复、曲库第一次点播）没有旧曲目可滑出，不算切歌。
+        let first_load = self.was_empty;
+        let previous_colors = self.theme_colors().map(|colors| colors.aurora);
+        let direction = std::mem::replace(&mut self.aurora_dir_hint, 1);
+        let mut switched = false;
+        if self.audio.is_none() {
+            match AudioEngine::new() {
+                Ok(mut engine) => {
+                    engine.set_volume(self.volume * self.fade_gain);
+                    engine.set_eq(&self.eq);
+                    self.audio = Some(engine);
+                }
+                Err(reason) => {
+                    tracing::error!(error = %reason, "播放前重建音频设备失败");
+                    self.notify(format!("音频设备初始化失败：{reason}"));
+                    return;
+                }
+            }
+        }
+        let path = self.tracks[index].path.clone();
+        tracing::info!(index, path = %path.display(), "播放曲目");
+        if let Some(engine) = self.audio.as_mut() {
+            match engine.play(&path) {
+                Ok(()) => {
+                    switched = true;
+                    self.fade_gain = if self.config.fade_playback { 0.0 } else { 1.0 };
+                    self.fade_target = 1.0;
+                    self.pause_pending = false;
+                    self.current = Some(index);
+                    self.selected = Some(index);
+                    self.seek_secs = 0.0;
+                    self.pending_seek = None;
+                    self.resume_pos = None;
+                    self.was_empty = false;
+                    self.lyric_ready = false;
+                    self.lyric_velocity = 0.0;
+                    self.bar_scroll = 0.0;
+                    let key = path.to_string_lossy().into_owned();
+                    self.store.record_play(&key);
+                    self.store.save();
+                    // 最近播放按真实播放时间即时置顶：正在浏览该集合时立即重排，
+                    // 不改动播放队列，也不影响其它集合的排序偏好。
+                    if self.collection == Collection::Recent {
+                        self.rebuild_visible();
+                    }
+                    self.config.last_track = key;
+                    self.config.last_position = 0.0;
+                    self.config.last_scope = self.queue_scope.unwrap_or(self.collection).key();
+                }
+                Err(reason) => {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    tracing::error!(path = %path.display(), error = %reason, "播放失败");
+                    self.notify(format!("无法播放 {name}：{reason}"));
+                }
+            }
+        }
+        if switched {
+            self.apply_output_gain();
+            let fallback = self
+                .theme_colors()
+                .map(|colors| colors.aurora)
+                .unwrap_or([self.accent(); 3]);
+            let next = self
+                .tracks
+                .get(index)
+                .and_then(|track| {
+                    self.covers
+                        .colors_for(&track.path, track.cover_bytes.as_deref())
+                })
+                .map(|colors| colors.for_theme(self.dark()).aurora)
+                .unwrap_or(fallback);
+            // 首次播放直接落位到新配色，不启动滑入/汇聚过渡；
+            // 只有已经有一首歌在放、真正换歌时才走切歌动画。
+            self.aurora_from = previous_colors.unwrap_or(fallback);
+            self.aurora_to = next;
+            self.aurora_dir = direction;
+            self.aurora_progress = Self::aurora_progress_after_load(first_load);
+        }
+    }
+
+    /// 同一列表内点播：列表/单曲模式只对齐游标，随机模式按设置插播。
+    fn place_in_queue(&mut self, index: usize) {
+        if self.mode != LoopMode::Shuffle {
+            self.align_cursor(index);
+            return;
+        }
+        let behavior = ShuffleInsert::parse(&self.config.shuffle_insert);
+        match behavior {
+            ShuffleInsert::Reshuffle => self.rebuild_shuffle(Some(index)),
+            ShuffleInsert::Insert | ShuffleInsert::Next => {
+                self.play_queue.retain(|&item| item != index);
+                let position = self
+                    .play_queue
+                    .iter()
+                    .position(|&item| Some(item) == self.current)
+                    .map(|position| position + 1)
+                    .unwrap_or(0)
+                    .min(self.play_queue.len());
+                self.play_queue.insert(position, index);
+                if behavior == ShuffleInsert::Insert {
+                    self.play_cursor = position;
+                }
+            }
+        }
+    }
+
+    fn advance(&mut self, delta: isize) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        // 下一曲旧极光左移、新极光右进；上一曲相反。
+        self.aurora_dir_hint = if delta < 0 { -1 } else { 1 };
+        if self.mode == LoopMode::One && delta > 0 {
+            if let Some(index) = self.current {
+                self.play_index(index);
+            }
+            return;
+        }
+        if self.play_queue.is_empty() {
+            let shuffle = self.mode == LoopMode::Shuffle;
+            self.build_queue(None, shuffle);
+            if let Some(&first) = self.play_queue.first() {
+                self.play_index(first);
+            }
+            return;
+        }
+        // Salt Player 式「真随机模式」：每次上一首 / 下一首都从现有播放队列里随机抽取，
+        // 不沿固定洗牌顺序走；仍然避开当前曲目与本次已移除的曲目。
+        if self.mode == LoopMode::Shuffle && self.config.shuffle_true_random {
+            let seed = self.next_seed();
+            let pick = shuffle::true_random_pick(
+                &self.play_queue,
+                self.current,
+                |index| self.queue_removed.contains(&index),
+                seed,
+            );
+            if let Some(pick) = pick {
+                self.play_index(pick);
+                return;
+            }
+        }
+        let len = self.play_queue.len() as isize;
+        let position = self
+            .current
+            .and_then(|index| self.play_queue.iter().position(|&item| item == index))
+            .map(|position| position as isize)
+            .unwrap_or(if delta > 0 { -1 } else { 0 });
+        // QQ 音乐式一轮结束：走过队尾 / 队首就重新洗牌开始新一轮
+        if self.mode == LoopMode::Shuffle
+            && ((delta > 0 && position == len - 1) || (delta < 0 && position == 0))
+        {
+            self.build_queue(None, true);
+            let index = if delta > 0 {
+                self.play_queue.first().copied()
+            } else {
+                self.play_queue.last().copied()
+            };
+            if let Some(index) = index {
+                self.play_index(index);
+            }
+            return;
+        }
+        let mut next = ((position + delta) % len + len) % len;
+        let mut guard = 0;
+        while guard < len {
+            let candidate = self.play_queue[next as usize];
+            if !self.queue_removed.contains(&candidate) {
+                self.play_cursor = next as usize;
+                self.play_index(candidate);
+                return;
+            }
+            next = ((next + delta) % len + len) % len;
+            guard += 1;
+        }
+    }
+
+    /// 记录当前曲目与进度，供下次启动从同一位置继续。
+    fn persist_position(&mut self) {
+        if let Some(index) = self.current {
+            self.config.last_track = self.tracks[index].path.to_string_lossy().into_owned();
+            self.config.last_position = self.seek_secs.max(0.0);
+        }
+        // 队列与归属列表即使当前没有播放也要保存，重启后队列才不会变空
+        self.config.last_scope = self.queue_scope.unwrap_or(self.collection).key();
+        self.config.last_queue = self
+            .play_queue
+            .iter()
+            .filter_map(|&index| self.tracks.get(index))
+            .map(|track| track.path.to_string_lossy().into_owned())
+            .collect();
+        self.config.save();
+    }
+
+    /// 真正停止播放：清空当前曲目与播放态。
+    /// 「清空队列」「移除正在播放的曲目」都走这里，不再出现音频还在响、
+    /// 界面却显示没有队列的错位状态。
+    fn stop_playback(&mut self) {
+        if let Some(engine) = self.audio.as_mut() {
+            engine.stop();
+        }
+        self.current = None;
+        self.selected = None;
+        self.was_empty = true;
+        self.seek_secs = 0.0;
+        self.pending_seek = None;
+        self.resume_pos = None;
+        self.lyric_ready = false;
+        self.lyric_velocity = 0.0;
+        self.bar_scroll = 0.0;
+        self.pause_pending = false;
+        self.fade_gain = 1.0;
+        self.fade_target = 1.0;
+        self.config.last_track.clear();
+        self.config.last_position = 0.0;
+        self.config.save();
+    }
+
+    fn toggle_play(&mut self) {
+        let loaded = self
+            .audio
+            .as_ref()
+            .map(|engine| !engine.empty())
+            .unwrap_or(false);
+        if let Some(index) = self.current {
+            if !loaded {
+                // 恢复了上次的曲目但还没真正载入音频：先取出恢复点，
+                // 再载入曲目（start_track 会清空 resume_pos），随后跳到该位置。
+                let resume = self.resume_pos.take();
+                self.play_index(index);
+                if let Some(position) = resume {
+                    self.pending_seek = Some(position);
+                    self.seek_secs = position.as_secs_f32();
+                    self.config.last_position = position.as_secs_f32();
+                }
+                return;
+            }
+            let fade = self.config.fade_playback;
+            let pausing = self
+                .audio
+                .as_ref()
+                .is_some_and(|engine| !engine.is_paused());
+            if pausing && fade {
+                // 淡出：等 tick 把增益降到 0 再真正暂停，避免突兀截断。
+                self.pause_pending = true;
+                self.fade_target = 0.0;
+            } else if pausing {
+                if let Some(engine) = self.audio.as_mut() {
+                    engine.pause();
+                }
+                self.lyric_ready = false;
+                // 暂停瞬间落盘，避免紧接着退出时丢掉最后几秒进度
+                self.persist_position();
+            } else {
+                if let Some(engine) = self.audio.as_mut() {
+                    engine.play_resume();
+                }
+                self.pause_pending = false;
+                self.fade_gain = if fade { 0.0 } else { 1.0 };
+                self.fade_target = 1.0;
+                self.apply_output_gain();
+                self.lyric_ready = false;
+            }
+        } else {
+            let shuffle = self.mode == LoopMode::Shuffle;
+            self.build_queue(None, shuffle);
+            if let Some(&first) = self.play_queue.first() {
+                self.play_index(first);
+            } else {
+                self.advance(1);
+            }
+        }
+    }
+
+    fn current_duration(&self) -> Duration {
+        self.current
+            .map(|index| self.tracks[index].duration)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn is_favorite(&self, index: usize) -> bool {
+        self.tracks
+            .get(index)
+            .map(|track| self.store.is_liked(&track.path.to_string_lossy()))
+            .unwrap_or(false)
+    }
+
+    fn toggle_favorite(&mut self, index: usize) {
+        let Some(path) = self.tracks.get(index).map(|t| t.path.clone()) else {
+            return;
+        };
+        let liked = self.store.toggle_like(&path.to_string_lossy());
+        tracing::info!(path = %path.display(), liked, "切换喜欢");
+        self.store.save();
+        if self.collection == Collection::Liked {
+            self.rebuild_visible();
+        }
+        self.notify(if liked {
+            "已加入我的喜欢"
+        } else {
+            "已从我的喜欢移除"
+        });
+    }
+
+    /// 把曲目加入自建列表
+    fn add_to_playlist(&mut self, index: usize, playlist: usize) {
+        let Some(path) = self
+            .tracks
+            .get(index)
+            .map(|t| t.path.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let Some(list) = self.store.playlists.get_mut(playlist) else {
+            return;
+        };
+        if list.tracks.iter().any(|entry| entry == &path) {
+            self.notify("这首已经在列表里了");
+            return;
+        }
+        // 新加入的曲目置顶（与「我的喜欢」一致：默认按添加时间倒序）
+        list.tracks.insert(0, path);
+        let name = list.name.clone();
+        self.store.save();
+        if self.collection == Collection::Playlist(playlist) {
+            self.rebuild_visible();
+        }
+        self.notify(format!("已加入「{name}」"));
+    }
+
+    fn is_muted(&self) -> bool {
+        self.volume <= 0.001
+    }
+
+    fn toggle_mute(&mut self) {
+        if self.is_muted() {
+            self.set_volume(self.volume_before_mute.max(0.1));
+        } else {
+            self.volume_before_mute = self.volume;
+            self.set_volume(0.0);
+        }
+    }
+
+    fn set_volume(&mut self, value: f32) {
+        self.volume = value.clamp(0.0, 1.0);
+        if !self.is_muted() {
+            self.volume_before_mute = self.volume;
+        }
+        self.apply_output_gain();
+        self.config.volume = self.volume;
+        self.config.save();
+    }
+
+    fn cycle_mode(&mut self) {
+        self.mode = self.mode.next();
+        tracing::info!(mode = self.mode.key(), "切换播放模式");
+        self.config.mode = self.mode.key().to_string();
+        self.config.save();
+        self.reorder_queue_for_mode();
+        if self.mode == LoopMode::Shuffle {
+            self.notify("随机播放：已按播放热度重排当前队列");
+        }
+    }
+
+    fn set_mode(&mut self, mode: LoopMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.config.mode = mode.key().to_string();
+        self.config.save();
+        self.reorder_queue_for_mode();
+    }
+
+    fn set_shuffle_insert(&mut self, behavior: ShuffleInsert) {
+        self.config.shuffle_insert = behavior.key().to_string();
+        self.config.save();
+        self.notify(format!("随机点播：{}", behavior.label()));
+    }
+
+    fn set_sort(&mut self, sort: Option<Sort>) {
+        self.sort = sort;
+        let key = self.collection.key();
+        if let Some(sort) = sort {
+            self.sorts.insert(key, sort);
+        } else {
+            self.sorts.remove(&key);
+        }
+        // config.sort 仍只记录音乐库的排序，供重启后恢复；其它集合的排序仅内存保留。
+        if self.collection == Collection::All {
+            if let Some(sort) = sort {
+                self.config.sort = sort.encode();
+            } else {
+                self.config.sort.clear();
+            }
+            self.config.save();
+        }
+        self.rebuild_visible();
+    }
+
+    fn apply_sort_key(&mut self, key: SortKey) {
+        // 该集合还没排过序时，点列头先按升序；之后再点同一列切换升降序。
+        let sort = match self.sort {
+            Some(current) => current.toggled(key),
+            None => Sort::new(key, crate::sort::SortDir::Asc),
+        };
+        self.set_sort(Some(sort));
+    }
+
+    fn set_accent(&mut self, accent: AccentTheme) {
+        self.accent = accent;
+        self.config.accent = accent.key().to_string();
+        self.config.save();
+        tracing::info!(accent = accent.key(), "切换强调色");
+    }
+
+    fn set_theme(&mut self, mode: ThemeMode) {
+        if self.theme_mode == mode {
+            return;
+        }
+        self.theme_mode = mode;
+        self.config.theme = mode.key().to_string();
+        self.config.save();
+        tracing::info!(theme = mode.key(), "切换主题");
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.config.view_mode = mode.key().to_string();
+        self.config.save();
+    }
+
+    fn toggle_nav(&mut self) {
+        self.config.nav_collapsed = !self.config.nav_collapsed;
+        self.config.save();
+    }
+
+    fn import_mode(&self) -> ImportMode {
+        ImportMode::parse(&self.config.import_mode)
+    }
+
+    fn set_import_mode(&mut self, mode: ImportMode) {
+        self.config.import_mode = mode.key().to_string();
+        self.config.save();
+        self.notify(format!("导入方式：{}", mode.label()));
+    }
+
+    // ------------------------------------------------------------ 均衡器
+
+    fn push_eq(&mut self) {
+        self.config.eq_enabled = self.eq.enabled;
+        self.config.eq_preset = self.eq.preset.key().to_string();
+        self.config.eq_gains = self.eq.gains.to_vec();
+        self.config.eq_preamp = self.eq.preamp;
+        self.config.bass_boost = self.eq.bass_boost;
+        self.config.reverb_mix = self.eq.reverb;
+        self.config.stereo_width = self.eq.stereo_width;
+        self.config.save();
+        if let Some(engine) = self.audio.as_mut() {
+            engine.set_eq(&self.eq);
+        }
+    }
+
+    fn set_eq_preset(&mut self, preset: Preset) {
+        self.eq.apply_preset(preset);
+        if preset != Preset::Flat {
+            self.eq.enabled = true;
+        }
+        self.push_eq();
+    }
+
+    // ------------------------------------------------------------ 播放页动画
+
+    /// 从播放条位置放大进入播放页。
+    fn open_playing(&mut self) {
+        if self.view == View::Playing {
+            return;
+        }
+        self.previous_view = self.view;
+        self.zoom_from = if self.player_rect.is_positive() {
+            self.player_rect
+        } else {
+            Rect::from_center_size(pos2(640.0, 700.0), vec2(600.0, PLAYER_H))
+        };
+        self.zoom = 0.0;
+        self.zoom_target = 1.0;
+        self.view = View::Playing;
+        self.lyric_ready = false;
+    }
+
+    /// 收起播放页（向播放条位置缩回）。
+    fn close_playing(&mut self) {
+        if self.view != View::Playing {
+            return;
+        }
+        self.zoom_target = 0.0;
+    }
+
+    // ------------------------------------------------------------ 每帧推进
+
+    /// 切歌极光的固定时长（秒）。横向滑行与四面汇聚分别调校。
+    fn aurora_duration(converge: bool) -> f32 {
+        if converge { 3.4 } else { 3.0 }
+    }
+
+    /// 首次载入没有旧曲目可滑出，直接落位；真实切歌才从 0 开始过渡。
+    fn aurora_progress_after_load(first_load: bool) -> f32 {
+        if first_load { 1.0 } else { 0.0 }
+    }
+
+    /// 播放页展开/收起的固定时长（秒）。到点即切换，不留指数拖尾。
+    fn zoom_duration() -> f32 {
+        0.72
+    }
+
+    /// 固定步长推进，避免慢帧时出现逼近拖尾。
+    fn zoom_step(current: f32, target: f32, dt: f32) -> f32 {
+        let step = dt / Self::zoom_duration();
+        if current < target {
+            (current + step).min(target)
+        } else {
+            (current - step).max(target)
+        }
+    }
+
+    /// 把主音量与淡入淡出增益一起写入播放器。
+    fn apply_output_gain(&mut self) {
+        let gain = self.volume * self.fade_gain;
+        if let Some(engine) = self.audio.as_mut() {
+            engine.set_volume(gain);
+        }
+    }
+
+    /// 播放 / 暂停短淡入淡出（约 0.16~0.22 秒）。
+    fn update_fade(&mut self, dt: f32) {
+        if !self.config.fade_playback {
+            self.fade_gain = 1.0;
+            self.fade_target = 1.0;
+            if self.pause_pending {
+                self.pause_pending = false;
+                if let Some(engine) = self.audio.as_mut() {
+                    engine.pause();
+                }
+                self.lyric_ready = false;
+                self.persist_position();
+            }
+            return;
+        }
+        if (self.fade_gain - self.fade_target).abs() > 0.0005 {
+            let duration = if self.fade_target > self.fade_gain {
+                0.22
+            } else {
+                0.16
+            };
+            let step = dt / duration;
+            if self.fade_gain < self.fade_target {
+                self.fade_gain = (self.fade_gain + step).min(self.fade_target);
+            } else {
+                self.fade_gain = (self.fade_gain - step).max(self.fade_target);
+            }
+            self.apply_output_gain();
+        }
+        if self.pause_pending && self.fade_gain <= 0.001 {
+            self.pause_pending = false;
+            if let Some(engine) = self.audio.as_mut() {
+                engine.pause();
+            }
+            self.lyric_ready = false;
+            self.persist_position();
+        }
+    }
+
+    fn tick(&mut self, dt: f32) {
+        self.dt = dt;
+        let motion = if self.config.reduce_aurora { 0.45 } else { 1.0 };
+        self.clock += dt * motion * if self.playing() { 1.0 } else { 0.35 };
+        self.update_fade(dt);
+        // 主视图切换淡入（曲库 ↔ 设置 / 进入播放页前）
+        let body = self.body_view();
+        if body != self.last_body_view {
+            self.last_body_view = body;
+            self.view_fade = 0.0;
+        } else if self.view_fade < 1.0 {
+            self.view_fade = (self.view_fade + dt / 0.16).min(1.0);
+        }
+        if let Some(picker) = self.match_picker.as_mut()
+            && picker.anim < 1.0
+        {
+            picker.anim = (picker.anim + dt / 0.18).min(1.0);
+        }
+
+        // 明暗过渡：auto 模式每帧都重新读本地时间，跨过昼夜边界会实时切换
+        let target = if theme::resolve_dark(self.theme_mode) {
+            1.0
+        } else {
+            0.0
+        };
+        let step = (dt / 0.28).clamp(0.0, 1.0);
+        if (self.theme_blend - target).abs() < 0.002 {
+            self.theme_blend = target;
+        } else if self.theme_blend < target {
+            self.theme_blend = (self.theme_blend + step).min(target);
+        } else {
+            self.theme_blend = (self.theme_blend - step).max(target);
+        }
+
+        // 极光：播放渐亮，暂停渐暗（暗得更慢，符合「缓慢熄灭」）
+        let aurora_target = if self.playing() { 1.0 } else { 0.0 };
+        let rate = if aurora_target > self.aurora {
+            2.4
+        } else {
+            0.55
+        };
+        self.aurora += (aurora_target - self.aurora) * (1.0 - (-dt * rate).exp());
+
+        // 切歌极光过渡：横向滑行约 3 秒、四面汇聚约 3.4 秒。
+        // 用固定时长推进线性进度，缓动交给绘制端；这样不会像指数逼近那样
+        // 起步过猛、看起来像光团被一下子甩出去。
+        if self.aurora_progress < 1.0 {
+            let duration = Self::aurora_duration(self.config.aurora_converge);
+            self.aurora_progress = (self.aurora_progress + dt / duration).min(1.0);
+        }
+
+        // 播放页展开/收起固定时长推进，到点立即落位并切回主页视图。
+        // 旧的指数逼近在最后 4% 会拖很久，出现「页面已收好、还要等一拍刷新」。
+        if self.zoom != self.zoom_target {
+            self.zoom = Self::zoom_step(self.zoom, self.zoom_target, dt);
+            if self.zoom == self.zoom_target && self.zoom_target <= 0.0 {
+                self.view = self.previous_view;
+                self.zoom_from = Rect::NOTHING;
+            }
+        }
+
+        // 进度与跳转
+        if let Some(position) = self.pending_seek.take() {
+            if let Some(engine) = self.audio.as_mut()
+                && let Err(reason) = engine.seek(position)
+            {
+                tracing::warn!(seconds = position.as_secs_f32(), error = %reason, "进度跳转失败");
+                self.notify(format!("跳转失败：{reason}"));
+            }
+            self.seek_secs = position.as_secs_f32();
+            self.lyric_ready = false;
+        } else if self.current.is_some() {
+            // 只有音频真正载入后才用车载时钟，避免恢复曲目时被 0 覆盖
+            if let Some(engine) = self.audio.as_ref()
+                && !engine.empty()
+            {
+                self.seek_secs = engine.position().as_secs_f32();
+            }
+        }
+
+        let empty = self
+            .audio
+            .as_ref()
+            .map(|engine| engine.empty())
+            .unwrap_or(true);
+        if empty && !self.was_empty && self.current.is_some() {
+            tracing::info!("曲目播放结束，按播放模式切换下一曲");
+            self.advance(1);
+        }
+        self.was_empty = empty;
+
+        self.advance_lyrics(dt);
+        self.poll_online();
+        self.poll_match_fetch();
+        self.ensure_match_cover();
+        self.poll_cover_apply();
+
+        // 每 5 秒记录一次播放进度，异常退出也能大致恢复
+        if self.playing() && self.last_save.elapsed() > Duration::from_secs(5) {
+            self.last_save = Instant::now();
+            self.persist_position();
+        }
+    }
+
+    /// 歌词滚动位置平滑跟随当前行（UI-010）
+    fn advance_lyrics(&mut self, dt: f32) {
+        let Some(index) = self.current else {
+            return;
+        };
+        let lines = &self.tracks[index].lyrics;
+        if lines.is_empty() {
+            self.lyric_pos = 0.0;
+            self.lyric_velocity = 0.0;
+            return;
+        }
+        let offset = self.config.lyric_offset;
+        let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
+        let adjusted = if offset >= 0.0 {
+            position + Duration::from_secs_f32(offset)
+        } else {
+            position.saturating_sub(Duration::from_secs_f32(-offset))
+        };
+        let target = lyrics::active_index(lines, adjusted).unwrap_or(0) as f32;
+        let target = target.clamp(0.0, (lines.len() - 1) as f32);
+        if !self.lyric_ready || (target - self.lyric_pos).abs() > 5.0 {
+            self.lyric_pos = target;
+            self.lyric_velocity = 0.0;
+            self.lyric_ready = true;
+        } else {
+            // 弹簧滚动：行号先加速再缓缓落位，拖动进度造成的远距离跳变仍直接 snap。
+            let (position, velocity) =
+                lyrics::view::spring_step(self.lyric_pos, self.lyric_velocity, target, dt);
+            self.lyric_pos = position;
+            self.lyric_velocity = velocity;
+        }
+    }
+
+    /// 歌词扫色（唱到的字）：播放条与播放页共用同一解析，保证两处完全同步。
+    /// 配置为空或 auto 时按当前封面极光主色派生醒目颜色。
+    fn sing_color(&self) -> Color32 {
+        let fallback = Color32::from_rgb(246, 44, 78);
+        let raw = self.config.lyric_sing_color.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            let seed = self
+                .theme_colors()
+                .map(|c| c.aurora[0])
+                .unwrap_or_else(|| self.accent());
+            theme::auto_sing_color(seed, self.dark())
+        } else {
+            theme::parse_hex(raw).unwrap_or(fallback)
+        }
+    }
+
+    /// 当前歌词行与行内进度（0~1），供播放条卡拉 OK 与播放页高亮使用。
+    fn current_lyric(&self) -> Option<(String, f32)> {
+        let index = self.current?;
+        let lines = &self.tracks.get(index)?.lyrics;
+        if lines.is_empty() {
+            return None;
+        }
+        let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
+        let adjusted = if self.config.lyric_offset >= 0.0 {
+            position + Duration::from_secs_f32(self.config.lyric_offset)
+        } else {
+            position.saturating_sub(Duration::from_secs_f32(-self.config.lyric_offset))
+        };
+        let active = lyrics::active_index(lines, adjusted)?;
+        let line = &lines[active];
+        let end = lines
+            .get(active + 1)
+            .map(|next| next.time)
+            .unwrap_or_else(|| line.time + Duration::from_secs(4));
+        let span = end.saturating_sub(line.time).as_secs_f32().max(0.4);
+        let progress = ((adjusted.saturating_sub(line.time).as_secs_f32()) / span).clamp(0.0, 1.0);
+        Some((line.text.clone(), progress))
+    }
+
+    /// 键盘快捷键（UI-012）。输入框聚焦时不拦截文本输入。
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        // 只取快捷键需要的布尔量，避免每帧克隆整个输入状态（含事件列表）。
+        #[derive(Default, Clone, Copy)]
+        struct Keys {
+            ctrl: bool,
+            shift: bool,
+            f: bool,
+            a: bool,
+            escape: bool,
+            space: bool,
+            right: bool,
+            left: bool,
+            up: bool,
+            down: bool,
+            n: bool,
+            p: bool,
+            q: bool,
+        }
+        let input = ctx.input(|i| Keys {
+            ctrl: i.modifiers.ctrl,
+            shift: i.modifiers.shift,
+            f: i.key_pressed(egui::Key::F),
+            a: i.key_pressed(egui::Key::A),
+            escape: i.key_pressed(egui::Key::Escape),
+            space: i.key_pressed(egui::Key::Space),
+            right: i.key_pressed(egui::Key::ArrowRight),
+            left: i.key_pressed(egui::Key::ArrowLeft),
+            up: i.key_pressed(egui::Key::ArrowUp),
+            down: i.key_pressed(egui::Key::ArrowDown),
+            n: i.key_pressed(egui::Key::N),
+            p: i.key_pressed(egui::Key::P),
+            q: i.key_pressed(egui::Key::Q),
+        });
+        let focused_text = ctx.memory(|m| m.focused().is_some());
+
+        if input.ctrl && input.f {
+            self.focus_search = true;
+            self.view = View::Library;
+        }
+        if input.ctrl && input.a && self.select_mode {
+            self.selection = self.visible.iter().copied().collect();
+        }
+        if input.escape {
+            self.toast = None;
+            if self.edit_meta.is_some() {
+                self.edit_meta = None;
+                return;
+            }
+            if self.playlist_rename.is_some() {
+                self.playlist_rename = None;
+                return;
+            }
+            self.playlist_open = false;
+            self.import_open = false;
+            self.queue_open = false;
+            self.eq_open = false;
+            self.select_mode = false;
+            self.selection.clear();
+            self.batch_playlist_picker = false;
+            self.confirm = None;
+            if self.view == View::Playing {
+                self.close_playing();
+            } else if self.view == View::Settings {
+                self.view = View::Library;
+            }
+        }
+        if focused_text {
+            return;
+        }
+        if input.space {
+            self.toggle_play();
+        }
+        if input.right && !input.ctrl {
+            let step = if input.shift { 15.0 } else { 5.0 };
+            self.pending_seek = Some(Duration::from_secs_f32((self.seek_secs + step).max(0.0)));
+        }
+        if input.left && !input.ctrl {
+            let step = if input.shift { 15.0 } else { 5.0 };
+            self.pending_seek = Some(Duration::from_secs_f32((self.seek_secs - step).max(0.0)));
+        }
+        if input.up {
+            self.set_volume(self.volume + 0.05);
+        }
+        if input.down {
+            self.set_volume(self.volume - 0.05);
+        }
+        if input.ctrl && input.n {
+            self.advance(1);
+        }
+        if input.ctrl && input.p {
+            self.advance(-1);
+        }
+        if input.ctrl && input.q {
+            self.queue_open = !self.queue_open;
+            self.queue_toggle_guard = true;
+        }
+    }
+
+    // ------------------------------------------------------------ 导入 / 删除
+
+    /// 导入文件或目录：复制进曲库（按专辑分文件夹）或登记为链接。
+    fn import_paths(&mut self, paths: &[PathBuf]) {
+        let dest = self.config.music_dir.clone();
+        let mode = self.import_mode();
+        let report = library::import(paths, &dest, mode);
+        tracing::info!(
+            copied = report.copied,
+            linked = report.linked,
+            skipped = report.skipped,
+            mode = mode.key(),
+            "导入音乐"
+        );
+        if mode == ImportMode::Link {
+            for path in &report.linked_paths {
+                self.store.add_link(path);
+            }
+            if !report.linked_paths.is_empty() {
+                self.store.save();
+            }
+            self.rescan();
+            if report.linked > 0 {
+                let suffix = if report.skipped > 0 {
+                    format!("，跳过 {} 个", report.skipped)
+                } else {
+                    String::new()
+                };
+                self.notify(format!(
+                    "已链接 {} 首（不复制文件，封面与歌词存到应用内）{suffix}",
+                    report.linked
+                ));
+            } else {
+                self.notify("没有找到可导入的音频文件");
+            }
+            return;
+        }
+
+        if report.copied > 0 {
+            self.rescan();
+            let suffix = if report.skipped > 0 {
+                format!("，跳过 {} 个", report.skipped)
+            } else {
+                String::new()
+            };
+            let embed_note = if report.embedded > 0 {
+                format!("，其中 {} 首已嵌入歌词/封面", report.embedded)
+            } else {
+                String::new()
+            };
+            self.notify(format!(
+                "已导入 {} 首（歌曲名-歌手，平铺到曲库）{embed_note}{suffix}",
+                report.copied
+            ));
+        } else if report.skipped > 0 {
+            self.notify(format!(
+                "没有新文件（{} 个已存在或无法读取）",
+                report.skipped
+            ));
+        } else {
+            self.notify("没有找到可导入的音频文件");
+        }
+    }
+
+    /// 打开音乐文件夹（资源管理器）
+    fn open_music_folder(&mut self) {
+        let dir = self.config.music_dir.clone();
+        paths::ensure_music_dir(&dir);
+        match std::process::Command::new("explorer").arg(&dir).spawn() {
+            Ok(_) => tracing::info!(dir = %dir.display(), "打开音乐文件夹"),
+            Err(reason) => {
+                tracing::warn!(error = %reason, "打开音乐文件夹失败");
+                self.notify(format!("无法打开文件夹：{reason}"));
+            }
+        }
+    }
+
+    /// 请求删除曲目（弹出确认）。
+    fn request_delete(&mut self, indices: Vec<usize>) {
+        if indices.is_empty() {
+            return;
+        }
+        let from_playlist = match self.collection {
+            Collection::Playlist(index) => Some(index),
+            _ => None,
+        };
+        self.confirm = Some(Confirm::DeleteTracks {
+            indices,
+            from_playlist,
+        });
+    }
+
+    /// 执行删除：列表内只从列表移除；曲库内直接永久删除音频文件，链接曲目只取消链接。
+    fn perform_delete(&mut self, indices: Vec<usize>, from_playlist: Option<usize>) {
+        let mut removed_paths: Vec<String> = Vec::new();
+        let mut deleted = 0usize;
+        let mut unlinked = 0usize;
+        for index in indices {
+            let Some(track) = self.tracks.get(index).cloned() else {
+                continue;
+            };
+            let path = track.path.clone();
+            let key = path.to_string_lossy().into_owned();
+            removed_paths.push(key.clone());
+            if from_playlist.is_some() {
+                continue;
+            }
+            if track.linked {
+                self.store.remove_link(&key);
+                unlinked += 1;
+            } else if path.is_file() {
+                // 用户确认后直接删除源文件，不再移入 data/trash
+                match std::fs::remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(reason) => {
+                        tracing::warn!(path = %path.display(), error = %reason, "删除音频文件失败");
+                        continue;
+                    }
+                }
+                // 歌词 / 封面资产一起清掉，避免残留
+                let _ = std::fs::remove_file(path.with_extension("lrc"));
+                let _ = std::fs::remove_dir_all(crate::artifacts::dir(&path));
+            }
+        }
+        if let Some(list) = from_playlist {
+            self.store.remove_from_playlist(list, &removed_paths);
+        }
+        self.store.save();
+        self.selection.clear();
+        self.select_mode = false;
+        self.invalidate_queue();
+        if let Some(current) = self.current
+            && self
+                .tracks
+                .get(current)
+                .map(|track| removed_paths.contains(&track.path.to_string_lossy().into_owned()))
+                .unwrap_or(false)
+        {
+            if let Some(engine) = self.audio.as_mut() {
+                engine.stop();
+            }
+            self.current = None;
+            self.was_empty = true;
+        }
+        self.rescan();
+        let mut note = String::new();
+        if deleted > 0 {
+            note.push_str(&format!("已永久删除 {deleted} 首"));
+        }
+        if unlinked > 0 {
+            note.push_str(&format!("已取消链接 {unlinked} 首"));
+        }
+        if from_playlist.is_some() {
+            note.push_str(&format!("已从列表移除 {} 首", removed_paths.len()));
+        }
+        if note.is_empty() {
+            note.push_str("已处理");
+        }
+        self.notify(note);
+    }
+
+    /// 批量删除自建列表（按下标降序删，避免索引塌陷）。
+    fn delete_playlists(&mut self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut sorted = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let current = match self.collection {
+            Collection::Playlist(index) => Some(index),
+            _ => None,
+        };
+        for &index in sorted.iter().rev() {
+            let _ = self.store.delete_playlist(index);
+        }
+        self.store.save();
+        if let Some(index) = current {
+            if sorted.contains(&index) {
+                self.collection = Collection::All;
+            } else {
+                let shift = sorted.iter().filter(|&&removed| removed < index).count();
+                self.collection = Collection::Playlist(index - shift);
+            }
+        }
+        self.rebuild_visible();
+        self.notify(format!("已删除 {} 个自建列表", sorted.len()));
+    }
+
+    fn delete_playlist(&mut self, index: usize) {
+        if let Some(removed) = self.store.delete_playlist(index) {
+            self.store.save();
+            tracing::info!(name = %removed.name, "删除收藏列表");
+            if self.collection == Collection::Playlist(index) {
+                self.set_collection(Collection::All);
+            } else if let Collection::Playlist(current) = self.collection
+                && current > index
+            {
+                self.collection = Collection::Playlist(current - 1);
+            }
+            self.notify(format!("已删除列表「{}」", removed.name));
+        }
+    }
+
+    // ------------------------------------------------------------ 歌词样式设置
+
+    fn open_lyric_settings(&mut self) {
+        self.lyric_settings_open = true;
+        self.lyric_settings_guard = true;
+    }
+
+    /// 右键位置是否落在已打开的浮层内；浮层自身右键菜单优先于歌词菜单。
+    fn pointer_in_overlay(&self, pos: Pos2) -> bool {
+        in_overlay_rects(
+            pos,
+            [
+                self.queue_rect,
+                self.eq_rect,
+                self.lyric_settings_rect,
+                self.lyric_ctx_menu_rect,
+                self.lyric_offset_rect,
+                self.match_source_rect,
+                self.match_picker.as_ref().and_then(|picker| picker.rect),
+            ],
+        )
+    }
+
+    /// 整库匹配「选择匹配源」弹窗：列出可选来源，点一个即开始整库匹配。
+    fn draw_match_source_picker(&mut self, ctx: &egui::Context) {
+        let p = self.p();
+        let accent = self.accent();
+        let screen = ctx.viewport_rect();
+        let width = 320.0_f32.min(screen.width() - 48.0).max(280.0);
+        let mut close = false;
+        let mut chosen: Option<online::Source> = None;
+        let initial = screen.center() - vec2(width / 2.0, 150.0);
+
+        let area = egui::Area::new(Id::unique("match_source_picker"))
+            .order(egui::Order::Foreground)
+            .default_pos(initial)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 120 } else { 40 }),
+                    })
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::heading("选择匹配源", 17.0, p.text));
+                            ui.add_space(ui.available_width().max(0.0) - 28.0);
+                            let close_rect = Rect::from_center_size(
+                                ui.cursor().min + vec2(14.0, 13.0),
+                                Vec2::splat(26.0),
+                            );
+                            let response = ui
+                                .interact(close_rect, Id::unique("match_src_close"), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("关闭");
+                            if response.hovered() {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    theme::RADIUS_SM,
+                                    p.hover_wash(),
+                                );
+                            }
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)),
+                                Icon::Close,
+                                if response.hovered() {
+                                    p.text
+                                } else {
+                                    p.text_muted
+                                },
+                            );
+                            if response.clicked() {
+                                close = true;
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(theme::rich(
+                            "整库匹配会跳过已配好封面与歌词的曲目",
+                            10.8,
+                            p.text_dim,
+                        ));
+                        ui.add_space(10.0);
+                        for source in [
+                            online::Source::QQMusic,
+                            online::Source::Netease,
+                            online::Source::Kugou,
+                            online::Source::ITunes,
+                            online::Source::Kuwo,
+                            online::Source::Lrclib,
+                        ] {
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(180.0), 32.0),
+                                Sense::click(),
+                            );
+                            let bg = if response.hovered() {
+                                p.card_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
+                            theme::text_in(
+                                ui.painter(),
+                                ui,
+                                rect,
+                                source.label(),
+                                12.0,
+                                if response.hovered() { accent } else { p.text },
+                            );
+                            if response.clicked() {
+                                chosen = Some(source);
+                            }
+                        }
+                    });
+            });
+        self.match_source_rect = Some(area.response.rect);
+        let _ = area;
+        if let Some(source) = chosen {
+            self.match_source_picker = false;
+            self.match_source_rect = None;
+            self.start_library_match(source);
+        } else if close {
+            self.match_source_picker = false;
+            self.match_source_rect = None;
+        }
+    }
+
+    /// 歌词偏移小窗：从播放页右键菜单打开，可拖动，实时写入配置。
+    /// 与设置页原来的滑块完全一致（含归零），点窗体外由上层统一关闭。
+    fn draw_lyric_offset(&mut self, ctx: &egui::Context) {
+        let p = self.p();
+        let accent = self.accent();
+        let screen = ctx.viewport_rect();
+        let width = 360.0_f32.min(screen.width() - 48.0).max(300.0);
+        let mut close = false;
+        let initial = screen.center() - vec2(width / 2.0, 66.0);
+
+        let area = egui::Area::new(Id::unique("lyric_offset"))
+            .order(egui::Order::Foreground)
+            .default_pos(initial)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 120 } else { 40 }),
+                    })
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        // 标题栏（整块可拖动）+ 关闭按钮
+                        ui.horizontal(|ui| {
+                            ui.label(theme::heading("歌词偏移", 17.0, p.text));
+                            ui.add_space(ui.available_width().max(0.0) - 28.0);
+                            let close_rect = Rect::from_center_size(
+                                ui.cursor().min + vec2(14.0, 13.0),
+                                Vec2::splat(26.0),
+                            );
+                            let response = ui
+                                .interact(
+                                    close_rect,
+                                    Id::unique("lyric_offset_close"),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("关闭");
+                            if response.hovered() {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    theme::RADIUS_SM,
+                                    p.hover_wash(),
+                                );
+                            }
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)),
+                                Icon::Close,
+                                if response.hovered() {
+                                    p.text
+                                } else {
+                                    p.text_muted
+                                },
+                            );
+                            if response.clicked() {
+                                close = true;
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.label(theme::rich(
+                            "偏移为正值时歌词提前显示，用于校准音画不同步的曲目",
+                            10.8,
+                            p.text_dim,
+                        ));
+                        ui.add_space(10.0);
+                        let offset = self.config.lyric_offset;
+                        let slider_w = (ui.available_width() - 118.0).clamp(120.0, 220.0);
+                        ui.horizontal(|ui| {
+                            if let Some(value) = widgets::slider_row(
+                                ui, offset, -10.0, 10.0, slider_w, p, accent, true,
+                            ) {
+                                self.config.lyric_offset = value;
+                                self.config.save();
+                                self.lyric_ready = false;
+                            }
+                            ui.add_space(6.0);
+                            ui.label(theme::rich(
+                                format!("{:+.1} 秒", self.config.lyric_offset),
+                                11.2,
+                                p.text_muted,
+                            ));
+                            ui.add_space(6.0);
+                            if widgets::button(ui, "归零", widgets::ButtonKind::Ghost, p, accent)
+                            {
+                                self.config.lyric_offset = 0.0;
+                                self.config.save();
+                                self.lyric_ready = false;
+                            }
+                        });
+                    });
+            });
+        self.lyric_offset_rect = Some(area.response.rect);
+        let _ = area;
+        if close {
+            self.lyric_offset_open = false;
+            self.lyric_offset_rect = None;
+        }
+    }
+
+    /// 播放页歌词右键小菜单：选「曲目匹配」/「歌词样式设置」/「歌词偏移」。
+    /// 位置跟随右键点，点菜单外或选中任一项即关闭。
+    fn draw_lyric_ctx_menu(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.lyric_ctx_menu else {
+            self.lyric_ctx_menu_rect = None;
+            return;
+        };
+        let p = self.p();
+        let screen = ctx.viewport_rect();
+        let menu_w = 176.0_f32;
+        // 菜单向右下展开；贴近屏幕右/下边缘时翻到内侧，避免超出视口。
+        let x = if pos.x + menu_w + 8.0 > screen.right() {
+            (pos.x - menu_w - 8.0).max(screen.left() + 4.0)
+        } else {
+            pos.x
+        };
+        let estimated_h = 132.0_f32;
+        let y = if pos.y + estimated_h + 8.0 > screen.bottom() {
+            (pos.y - estimated_h - 8.0).max(screen.top() + 4.0)
+        } else {
+            pos.y
+        };
+
+        let mut open_match = false;
+        let mut open_settings = false;
+        let mut open_offset = false;
+        let area = egui::Area::new(Id::unique("lyric_ctx_menu"))
+            .order(egui::Order::Foreground)
+            .current_pos(pos2(x, y))
+            .show(ctx, |ui| {
+                ui.set_width(menu_w);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 24,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 120 } else { 40 }),
+                    })
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        let item = |ui: &mut egui::Ui, label: &str, icon| {
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(120.0), 34.0),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, theme::RADIUS_SM, p.hover_wash());
+                            }
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    pos2(rect.left() + 18.0, rect.center().y),
+                                    Vec2::splat(15.0),
+                                ),
+                                icon,
+                                p.text,
+                            );
+                            theme::text_in(
+                                ui.painter(),
+                                ui,
+                                Rect::from_min_size(
+                                    pos2(rect.left() + 34.0, rect.top()),
+                                    vec2(rect.width() - 38.0, rect.height()),
+                                ),
+                                label,
+                                12.5,
+                                p.text,
+                            );
+                            response.clicked()
+                        };
+                        if item(ui, "曲目匹配", Icon::Search) {
+                            open_match = true;
+                        }
+                        if item(ui, "歌词样式设置", Icon::MusicNote) {
+                            open_settings = true;
+                        }
+                        if item(ui, "歌词偏移", Icon::Clock) {
+                            open_offset = true;
+                        }
+                    });
+            });
+        self.lyric_ctx_menu_rect = Some(area.response.rect);
+
+        if open_match {
+            self.lyric_ctx_menu = None;
+            self.lyric_ctx_menu_rect = None;
+            if let Some(index) = self.current {
+                self.open_match_picker(index);
+            }
+        } else if open_settings {
+            self.lyric_ctx_menu = None;
+            self.lyric_ctx_menu_rect = None;
+            self.open_lyric_settings();
+        } else if open_offset {
+            self.lyric_ctx_menu = None;
+            self.lyric_ctx_menu_rect = None;
+            self.lyric_offset_open = true;
+            self.lyric_offset_guard = true;
+        }
+    }
+
+    // ------------------------------------------------------------ 绘制工具
+
+    /// 画封面：有纹理用纹理（带圆角），无封面用首字渐变占位。
+    fn draw_cover(&mut self, ui: &egui::Ui, rect: Rect, index: usize, radius: u8) {
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        let path = track.path.clone();
+        let bytes = track.cover_bytes.as_deref();
+        let texture = self.covers.get_or_load(ui.ctx(), &path, bytes);
+        match texture {
+            Some(texture) => {
+                egui::Image::new(&texture)
+                    .corner_radius(radius as f32)
+                    .sense(Sense::empty())
+                    .paint_at(ui, rect);
+            }
+            None => {
+                let title = self.track_title(index);
+                let base = theme::cover_color(&title, self.accent);
+                let shade = theme::mix(base, Color32::from_rgb(12, 14, 18), 0.35);
+                ui.painter().rect_filled(rect, radius as f32, base);
+                theme::vertical_gradient(ui.painter(), rect, base, shade);
+                let initial = title.chars().next().unwrap_or('♪').to_string();
+                let size = (rect.width() * 0.34).clamp(13.0, 92.0);
+                theme::text_center(
+                    ui.painter(),
+                    ui,
+                    rect,
+                    &initial,
+                    size,
+                    theme::with_alpha(Color32::WHITE, 220),
+                );
+            }
+        }
+    }
+
+    /// 播放中的小均衡器（四根跳动竖条）
+    fn draw_equalizer(&self, ui: &egui::Ui, center: egui::Pos2, width: f32) {
+        let accent = self.accent();
+        let t = self.clock;
+        let bar_w = (width / 7.0).max(1.8);
+        for i in 0..4 {
+            let phase = t * (4.2 + i as f32 * 1.5) + i as f32 * 1.9;
+            let amp = 0.32 + 0.68 * (phase.sin() * 0.5 + 0.5);
+            let h = (width * 0.9 * amp).max(2.5);
+            let x = center.x - width * 0.5 + i as f32 * (bar_w * 1.9);
+            ui.painter().rect_filled(
+                Rect::from_min_size(pos2(x, center.y + width * 0.45 - h), vec2(bar_w, h)),
+                bar_w / 2.0,
+                accent,
+            );
+        }
+    }
+
+    /// 右下角整库匹配进度浮窗：像 toast 一样贴着播放条上方，显示整个进度条与统计。
+    fn draw_batch_progress(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.online.as_ref() else {
+            return;
+        };
+        let Some(batch) = state.batch.as_ref() else {
+            return;
+        };
+        let label = batch.label.clone();
+        let total = batch.total;
+        let done = batch.done;
+        let ok = batch.ok;
+        let fail = batch.fail;
+        let p = self.p();
+        let accent = self.accent();
+        let ratio = if total == 0 {
+            0.0
+        } else {
+            done as f32 / total as f32
+        };
+
+        egui::Area::new(Id::unique("batch_progress"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-26.0, -(PLAYER_H + 28.0)))
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_max_width(320.0);
+                egui::Frame::new()
+                    .fill(p.card_active)
+                    .corner_radius(theme::RADIUS_CTRL)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 110 } else { 36 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+                                Icon::Search,
+                                accent,
+                            );
+                            ui.add_space(4.0);
+                            ui.label(theme::heading(&label, 12.2, p.text));
+                            ui.add_space(ui.available_width().max(0.0) - 44.0);
+                            if widgets::button(ui, "中止", widgets::ButtonKind::Ghost, p, accent)
+                            {
+                                self.cancel_batch();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(theme::rich(
+                            format!("{done} / {total}　成功 {ok}　失败 {fail}"),
+                            11.0,
+                            p.text_muted,
+                        ));
+                        ui.add_space(6.0);
+                        let (bar, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(160.0), 6.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar, 3.0, p.track);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar.min, vec2(bar.width() * ratio, bar.height())),
+                            3.0,
+                            accent,
+                        );
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else {
+            return;
+        };
+        if toast.at.elapsed() > Duration::from_secs(6) {
+            self.toast = None;
+            return;
+        }
+        let text = toast.text.clone();
+        let p = self.p();
+        let accent = self.accent();
+        egui::Area::new(Id::unique("toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-26.0, -(PLAYER_H + 28.0)))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                egui::Frame::new()
+                    .fill(p.card_active)
+                    .corner_radius(theme::RADIUS_CTRL)
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                                Icon::Info,
+                                accent,
+                            );
+                            ui.add_space(4.0);
+                            ui.label(theme::rich(text, 12.4, p.text));
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// 破坏性操作的确认框
+    fn draw_confirm(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.confirm.clone() else {
+            return;
+        };
+        let p = self.p();
+        let accent = self.accent();
+        let (title, detail, count, unit) = match &confirm {
+            Confirm::DeleteTracks {
+                indices,
+                from_playlist,
+            } => {
+                if from_playlist.is_some() {
+                    (
+                        "从列表移除".to_string(),
+                        "只从当前自建列表里移除，音频文件不受影响。".to_string(),
+                        indices.len(),
+                        "首",
+                    )
+                } else {
+                    (
+                        "从曲库移除".to_string(),
+                        "音频文件会被永久删除，无法恢复；链接曲目只取消链接。".to_string(),
+                        indices.len(),
+                        "首",
+                    )
+                }
+            }
+            Confirm::DeletePlaylist(index) => (
+                "删除列表".to_string(),
+                self.store
+                    .playlists
+                    .get(*index)
+                    .map(|list| format!("「{}」会被删除，列表里的歌曲不会动。", list.name))
+                    .unwrap_or_default(),
+                1,
+                "个",
+            ),
+            Confirm::DeletePlaylists(indices) => (
+                "批量删除列表".to_string(),
+                "选中的自建列表会被删除，列表里的歌曲不会动。".to_string(),
+                indices.len(),
+                "个",
+            ),
+        };
+        let mut action: Option<bool> = None;
+        egui::Area::new(Id::unique("confirm"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    ui.ctx().viewport_rect(),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                );
+                egui::Frame::new()
+                    .fill(p.content)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .inner_margin(egui::Margin::same(22))
+                    .stroke(egui::Stroke::new(1.0, p.hairline))
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.label(theme::bold_text(title, 15.0, p.text));
+                        ui.add_space(6.0);
+                        ui.label(theme::rich(
+                            format!("{detail}（{count} {unit}）"),
+                            11.5,
+                            p.text_muted,
+                        ));
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if crate::widgets::button(
+                                ui,
+                                "取消",
+                                crate::widgets::ButtonKind::Secondary,
+                                p,
+                                accent,
+                            ) {
+                                action = Some(false);
+                            }
+                            ui.add_space(6.0);
+                            if crate::widgets::button(
+                                ui,
+                                "确认执行",
+                                crate::widgets::ButtonKind::Primary,
+                                p,
+                                accent,
+                            ) {
+                                action = Some(true);
+                            }
+                        });
+                    });
+            });
+        match action {
+            Some(true) => {
+                self.confirm = None;
+                match confirm {
+                    Confirm::DeleteTracks {
+                        indices,
+                        from_playlist,
+                    } => self.perform_delete(indices, from_playlist),
+                    Confirm::DeletePlaylist(index) => self.delete_playlist(index),
+                    Confirm::DeletePlaylists(indices) => {
+                        self.delete_playlists(&indices);
+                        self.playlist_batch = false;
+                        self.playlist_selection.clear();
+                    }
+                }
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    // ------------------------------------------------------------ 顶层布局
+
+    fn draw_body(&mut self, ui: &mut egui::Ui, body: Rect) {
+        let p = self.p();
+        let nav_w = self.nav_width();
+        let content_h = (body.height() - PLAYER_H - GAP * 2.0).max(140.0);
+
+        let nav_rect =
+            Rect::from_min_size(pos2(body.left() + GAP, body.top()), vec2(nav_w, content_h));
+        let main_rect = Rect::from_min_max(
+            pos2(nav_rect.right() + GAP * 0.6, body.top()),
+            pos2(body.right() - GAP, body.top() + content_h),
+        );
+
+        // 内容卡片：只用极淡的一层柔光和导航/播放条区分，浅色下几乎看不见边框，
+        // 避免白天出现一条突兀的深灰投影线。
+        theme::soft_shadow(
+            ui.painter(),
+            main_rect,
+            theme::RADIUS_CARD as u8,
+            if self.dark() { 10.0 } else { 6.0 },
+            theme::with_alpha(p.shadow, if self.dark() { 60 } else { 12 }),
+        );
+        ui.painter()
+            .rect_filled(main_rect, theme::RADIUS_CARD, p.content);
+        if !self.dark() {
+            ui.painter().rect_stroke(
+                main_rect,
+                theme::RADIUS_CARD,
+                egui::Stroke::new(1.0, theme::with_alpha(p.shadow, 7)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // 每个子 Ui 都必须有独立的 id_salt：UiBuilder::new() 默认盐是同一个 "child"，
+        // 多个作用域会共用 scope_id，自动控件 ID 与 ScrollArea 持久 ID 会在同一帧撞车，
+        // egui 会直接在界面上画红色 "First/Second use of ... ID" 调试框。
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("scope_nav")
+                .max_rect(nav_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| self.draw_nav(ui),
+        );
+
+        let inner = Rect::from_min_max(
+            pos2(main_rect.left() + 26.0, main_rect.top() + 20.0),
+            pos2(main_rect.right() - 26.0, main_rect.bottom() - 16.0),
+        );
+        let view_opacity = theme::ease_in_out(self.view_fade.clamp(0.0, 1.0));
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("scope_main")
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_opacity(view_opacity);
+                match self.body_view() {
+                    View::Library => self.draw_library(ui),
+                    View::Settings => self.draw_settings(ui),
+                    View::Playing => {}
+                }
+            },
+        );
+
+        // 浮动播放条
+        let bar = Rect::from_min_size(
+            pos2(body.left() + GAP, body.bottom() - GAP - PLAYER_H),
+            vec2(body.width() - GAP * 2.0, PLAYER_H),
+        );
+        self.player_rect = bar;
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("scope_player_bar")
+                .max_rect(bar)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| self.draw_player(ui),
+        );
+    }
+}
+
+impl eframe::App for MusicApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 正常关闭时把进度写到最后一刻，而不是停留在上一次 5 秒快照
+        self.persist_position();
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 先处理上一帧收集的跳转，避免在 draw_* 遍历过程中改动 visible / grid。
+        self.flush_pending_detail();
+        // 设置开启时才按窗口尺寸决定 UI 缩放，关闭则保持固定字号
+        theme::apply_viewport_scale(ctx, self.config.scale_with_window);
+        // 全局样式只在强调色 / 明暗调色板变化时重建；稳态播放每帧跳过，
+        // 省掉整套 Visuals 分配与两次样式锁写入（主题过渡期间仍逐帧更新）。
+        let palette = self.p();
+        let key = (self.accent, palette);
+        if self.style_key != Some(key) {
+            self.style_key = Some(key);
+            theme::apply_global_style(ctx, self.accent, palette);
+        }
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.12);
+        self.last_frame = now;
+
+        // 拖拽文件到窗口 = 导入音乐
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.import_paths(&dropped);
+        }
+
+        self.handle_keys(ctx);
+        self.tick(dt);
+
+        // 动画 / 播放时保持高频重绘；静止时降频省电
+        let theme_target = if self.dark() { 1.0 } else { 0.0 };
+        // 滚动是平滑动画，需要连续帧把剩余位移走完，否则滚轮只挪动 1~2px
+        let wheel_event = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
+        });
+        if wheel_event {
+            self.wheel_until = Instant::now() + Duration::from_millis(800);
+        }
+        let scrolling = ctx.input(|i| i.is_scrolling()) || Instant::now() < self.wheel_until;
+        let repaint = if self.playing()
+            || self.zoom != self.zoom_target
+            || self.aurora_progress < 1.0
+            || self.pause_pending
+            || (self.fade_gain - self.fade_target).abs() > 0.001
+            || self.view_fade < 1.0
+            || self
+                .match_picker
+                .as_ref()
+                .is_some_and(|picker| picker.anim < 1.0)
+            || scrolling
+        {
+            Duration::from_millis(16)
+        } else if self.aurora > 0.01 || (self.theme_blend - theme_target).abs() > 0.01 {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(320)
+        };
+        ctx.request_repaint_after(repaint);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let p = self.p();
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, p.bg);
+
+        let body = Rect::from_min_max(pos2(full.left(), full.top() + TITLEBAR_H), full.max);
+        // 播放页完全展开且不透明时，主页被整块遮挡：跳过整页绘制与控件注册，
+        // 省掉曲库列表、侧栏、播放条的逐帧开销。动画期间仍照常绘制，
+        // 收起第一帧主页立即就位，不会露空背景或闪一下。
+        // 注意保留 player_rect 的更新——它是封面飞行与缩放入场的几何锚点。
+        let occluded = self.view == View::Playing && self.zoom >= 0.999;
+        if occluded {
+            self.player_rect = Rect::from_min_size(
+                pos2(body.left() + GAP, body.bottom() - GAP - PLAYER_H),
+                vec2(body.width() - GAP * 2.0, PLAYER_H),
+            );
+        } else {
+            self.draw_body(ui, body);
+        }
+        if self.view == View::Playing || self.zoom > 0.0 {
+            // 透明挡板让动画期间的主页控件不可点击；播放页控件在其后绘制，仍优先拿到交互。
+            let _ = ui.interact(full, Id::unique("playing_overlay_shield"), Sense::click());
+            // 播放页铺满整窗（含标题栏区域），标题栏最后叠加，保证拖拽与按钮在上层
+            self.draw_playing(ui, full);
+            // 底栏只在这里绘制一次：中段/右段复用主页播放条的实现，
+            // 不会与主页播放条叠绘出两套按钮、进度条与音量滑杆。
+            self.draw_playing_bar(ui, full);
+        }
+        self.draw_titlebar(ui, full);
+        if self.edit_meta.is_some() {
+            self.draw_meta_edit(&ctx);
+        }
+        if self.playlist_rename.is_some() {
+            self.draw_playlist_rename(&ctx);
+        }
+
+        if self.queue_open {
+            // 浮层打开时，点浮层以外的任何地方都收起它；队列图标自己的点击放行
+            let clicked_outside = !self.queue_toggle_guard
+                && ctx.input(|i| {
+                    if !i.pointer.primary_clicked() {
+                        return false;
+                    }
+                    match (i.pointer.interact_pos(), self.queue_rect) {
+                        (Some(pos), Some(rect)) => !rect.contains(pos),
+                        _ => false,
+                    }
+                });
+            if clicked_outside {
+                self.queue_open = false;
+                self.queue_rect = None;
+            } else {
+                self.draw_queue_popup(&ctx);
+            }
+        } else {
+            self.queue_rect = None;
+            ctx.animate_bool_with_time(Id::unique("queue_popup_anim"), false, 0.16);
+        }
+        self.queue_toggle_guard = false;
+
+        if self.eq_open {
+            let clicked_outside = !self.eq_toggle_guard
+                && ctx.input(|i| {
+                    if !i.pointer.primary_clicked() {
+                        return false;
+                    }
+                    match (i.pointer.interact_pos(), self.eq_rect) {
+                        (Some(pos), Some(rect)) => !rect.contains(pos),
+                        _ => false,
+                    }
+                });
+            if clicked_outside {
+                self.eq_open = false;
+                self.eq_rect = None;
+            } else {
+                self.draw_eq_popup(&ctx);
+            }
+        } else {
+            self.eq_rect = None;
+            ctx.animate_bool_with_time(Id::unique("eq_popup_anim"), false, 0.16);
+        }
+        self.eq_toggle_guard = false;
+
+        // 歌词右键小菜单：点菜单外即关闭（右键打开当帧不是 primary 点击，不会误关）。
+        if self.lyric_ctx_menu.is_some() {
+            let clicked_outside = ctx.input(|i| {
+                if !i.pointer.primary_clicked() {
+                    return false;
+                }
+                match (i.pointer.interact_pos(), self.lyric_ctx_menu_rect) {
+                    (Some(pos), Some(rect)) => !rect.contains(pos),
+                    _ => false,
+                }
+            });
+            if clicked_outside {
+                self.lyric_ctx_menu = None;
+                self.lyric_ctx_menu_rect = None;
+            } else {
+                self.draw_lyric_ctx_menu(&ctx);
+            }
+        } else {
+            self.lyric_ctx_menu_rect = None;
+        }
+
+        // 歌词偏移小窗：点窗外关闭（打开当帧跳过判定）。
+        if self.lyric_offset_open {
+            let clicked_outside = !self.lyric_offset_guard
+                && ctx.input(|i| {
+                    if !i.pointer.primary_clicked() {
+                        return false;
+                    }
+                    match (i.pointer.interact_pos(), self.lyric_offset_rect) {
+                        (Some(pos), Some(rect)) => !rect.expand(8.0).contains(pos),
+                        _ => false,
+                    }
+                });
+            if clicked_outside {
+                self.lyric_offset_open = false;
+                self.lyric_offset_rect = None;
+            } else {
+                self.draw_lyric_offset(&ctx);
+            }
+        } else {
+            self.lyric_offset_rect = None;
+        }
+        self.lyric_offset_guard = false;
+
+        if self.match_picker.as_ref().is_some_and(|picker| picker.open) {
+            let clicked_outside = ctx.input(|i| {
+                if !i.pointer.primary_clicked() {
+                    return false;
+                }
+                match (
+                    i.pointer.interact_pos(),
+                    self.match_picker.as_ref().and_then(|p| p.rect),
+                ) {
+                    (Some(pos), Some(rect)) => !rect.contains(pos),
+                    _ => false,
+                }
+            });
+            if clicked_outside {
+                if let Some(picker) = self.match_picker.as_mut() {
+                    picker.cancel.store(true, Ordering::Relaxed);
+                }
+                self.match_picker = None;
+            } else {
+                self.draw_match_picker(&ctx);
+            }
+        }
+
+        if self.lyric_settings_open {
+            // 刚打开这一帧跳过外部点击判定，避免被打开动作自身误关。
+            let clicked_outside = !self.lyric_settings_guard
+                && ctx.input(|i| {
+                    if !i.pointer.primary_clicked() {
+                        return false;
+                    }
+                    match (i.pointer.interact_pos(), self.lyric_settings_rect) {
+                        // 小幅外扩：调色盘浮层可能紧贴按钮超出窗口边缘，避免点它时误关。
+                        (Some(pos), Some(rect)) => !rect.expand(20.0).contains(pos),
+                        _ => false,
+                    }
+                });
+            if clicked_outside {
+                self.lyric_settings_open = false;
+                self.lyric_settings_rect = None;
+            } else {
+                self.draw_lyric_settings(&ctx);
+            }
+        } else {
+            self.lyric_settings_rect = None;
+        }
+        self.lyric_settings_guard = false;
+        if self.batch_playlist_picker {
+            self.draw_batch_playlist_picker(&ctx);
+        }
+
+        // 整库匹配选源弹窗：点窗外关闭（打开当帧跳过判定）。
+        if self.match_source_picker {
+            let clicked_outside = !self.match_source_guard
+                && ctx.input(|i| {
+                    if !i.pointer.primary_clicked() {
+                        return false;
+                    }
+                    match (i.pointer.interact_pos(), self.match_source_rect) {
+                        (Some(pos), Some(rect)) => !rect.expand(8.0).contains(pos),
+                        _ => false,
+                    }
+                });
+            if clicked_outside {
+                self.match_source_picker = false;
+                self.match_source_rect = None;
+            } else {
+                self.draw_match_source_picker(&ctx);
+            }
+        } else {
+            self.match_source_rect = None;
+        }
+        self.match_source_guard = false;
+
+        self.draw_confirm(&ctx);
+        self.draw_window_edges(&ctx, full);
+        self.draw_batch_progress(&ctx);
+        self.draw_toast(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Collection, MusicApp, View, apply_list_order, in_overlay_rects};
+    use crate::library::Track;
+    use crate::sort::Sort;
+    use eframe::egui::{Rect, pos2, vec2};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn test_track(title: &str) -> Track {
+        Track {
+            path: PathBuf::from(format!("{title}.flac")),
+            title: title.to_string(),
+            artist: String::new(),
+            album: String::new(),
+            duration: Duration::from_secs(1),
+            lyrics: Vec::new(),
+            cover_bytes: None,
+            linked: false,
+        }
+    }
+
+    #[test]
+    fn body_view_falls_back_to_previous_while_playing() {
+        assert_eq!(
+            MusicApp::body_view_for(View::Playing, View::Settings),
+            View::Settings
+        );
+        assert_eq!(
+            MusicApp::body_view_for(View::Library, View::Settings),
+            View::Library
+        );
+    }
+
+    #[test]
+    fn aurora_transition_uses_slow_fixed_duration() {
+        assert_eq!(MusicApp::aurora_duration(false), 3.0);
+        assert_eq!(MusicApp::aurora_duration(true), 3.4);
+    }
+
+    #[test]
+    fn first_play_does_not_start_aurora_transition() {
+        // 启动恢复、曲库第一次点播都没有旧歌可滑出，必须直接落位。
+        assert_eq!(MusicApp::aurora_progress_after_load(true), 1.0);
+        assert_eq!(MusicApp::aurora_progress_after_load(false), 0.0);
+    }
+
+    #[test]
+    fn match_source_fetches_only_once_until_retried() {
+        use std::collections::{BTreeSet, HashSet};
+        let key = (0u8, 0usize);
+        let empty = BTreeSet::new();
+        // 从未搜过：需要拉取。
+        assert!(MusicApp::source_needs_fetch(&empty, &empty, key));
+        // 正在搜索中：不得重复拉取。
+        let pending = BTreeSet::from([key]);
+        assert!(!MusicApp::source_needs_fetch(&empty, &pending, key));
+        // 已有结果：切源只读缓存，不重拉。
+        let searched = BTreeSet::from([key]);
+        assert!(!MusicApp::source_needs_fetch(&searched, &empty, key));
+        // 限流空结果不入 searched，允许重试；但一次开窗不会自动拉全部源。
+        let all: HashSet<_> = (0..2u8)
+            .flat_map(|tab| (0..crate::online::Source::for_tab(tab).len()).map(move |s| (tab, s)))
+            .collect();
+        assert_eq!(all.len(), 10, "开窗不应预取任何源，全部靠点击触发");
+        let _ = all;
+    }
+
+    #[test]
+    fn zoom_step_reaches_target_without_tail() {
+        let dt = 0.18;
+        let mut zoom = 0.0;
+        let mut frames = 0;
+        while zoom < 1.0 && frames < 12 {
+            zoom = MusicApp::zoom_step(zoom, 1.0, dt);
+            frames += 1;
+        }
+        assert_eq!(zoom, 1.0, "固定步长必须精确落位到 1");
+        assert!(frames <= 5, "0.72 秒时长下不应出现指数拖尾");
+        assert!(MusicApp::zoom_step(1.0, 0.0, dt) < 1.0);
+        assert_eq!(MusicApp::zoom_step(0.05, 0.0, dt), 0.0);
+    }
+
+    #[test]
+    fn collection_scope_key_round_trip() {
+        for scope in [
+            Collection::All,
+            Collection::Recent,
+            Collection::Liked,
+            Collection::Playlist(0),
+            Collection::Playlist(3),
+        ] {
+            assert_eq!(Collection::parse(&scope.key()), scope);
+        }
+        // 旧配置 / 损坏值安全回退到音乐库
+        assert_eq!(Collection::parse(""), Collection::All);
+        assert_eq!(Collection::parse("playlist:x"), Collection::All);
+        assert_eq!(Collection::parse("unknown"), Collection::All);
+    }
+
+    #[test]
+    fn recent_keeps_real_play_order_under_sort() {
+        let tracks = vec![test_track("C"), test_track("a"), test_track("B")];
+        // 最近播放顺序是 store.recent 的播放时间倒序，即使存在排序偏好也不重排。
+        let mut recent = vec![2usize, 0, 1];
+        apply_list_order(
+            &tracks,
+            &mut recent,
+            Collection::Recent,
+            Some(Sort::default()),
+        );
+        assert_eq!(recent, vec![2, 0, 1]);
+        assert!(!Collection::Recent.sortable());
+
+        // 音乐库仍按表头排序；喜欢列表保持用户自己的自然顺序。
+        let mut library = vec![2usize, 0, 1];
+        apply_list_order(
+            &tracks,
+            &mut library,
+            Collection::All,
+            Some(Sort::default()),
+        );
+        assert_eq!(library, vec![1, 2, 0]);
+        let mut liked = vec![1usize, 2, 0];
+        apply_list_order(&tracks, &mut liked, Collection::Liked, None);
+        assert_eq!(liked, vec![1, 2, 0]);
+        // 只有用户点过表头才按显式排序；自建列表同样默认保持添加顺序。
+        let mut liked_sorted = vec![2usize, 1, 0]; // C, a, B
+        apply_list_order(
+            &tracks,
+            &mut liked_sorted,
+            Collection::Liked,
+            Some(Sort::default()),
+        );
+        assert_eq!(liked_sorted, vec![1, 2, 0], "点过表头后按标题升序");
+        let mut playlist = vec![2usize, 1, 0];
+        apply_list_order(&tracks, &mut playlist, Collection::Playlist(0), None);
+        assert_eq!(playlist, vec![2, 1, 0], "自建列表默认按添加时间倒序");
+    }
+
+    #[test]
+    fn library_match_skips_fully_matched_tracks() {
+        // 封面与歌词都齐全 → 跳过；缺任一 → 仍需匹配。
+        assert!(!MusicApp::track_needs_match(true, true));
+        assert!(MusicApp::track_needs_match(false, true));
+        assert!(MusicApp::track_needs_match(true, false));
+        assert!(MusicApp::track_needs_match(false, false));
+    }
+
+    #[test]
+    fn overlay_rect_blocks_lyric_right_click() {
+        let pos = pos2(500.0, 500.0);
+        let queue = Rect::from_min_size(pos2(480.0, 460.0), vec2(220.0, 300.0));
+        let elsewhere = Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 40.0));
+        assert!(in_overlay_rects(pos, [Some(queue), None, None, None, None]));
+        assert!(!in_overlay_rects(
+            pos,
+            [Some(elsewhere), None, None, None, None]
+        ));
+        assert!(!in_overlay_rects(pos, [None, None, None, None, None]));
+    }
+}

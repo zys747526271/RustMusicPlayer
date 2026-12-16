@@ -1,0 +1,232 @@
+//! 列表排序：标题 / 艺术家 / 专辑，升降序，默认标题升序。
+//!
+//! 故意**不提供按时长排序**（需求明确要求）：时长只作为展示信息，
+//! 排序维度只保留用户真正会用来找歌的三个维度。
+
+use crate::library::Track;
+
+/// 可排序的列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Title,
+    Artist,
+    Album,
+}
+
+impl SortKey {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "title" => Some(Self::Title),
+            "artist" => Some(Self::Artist),
+            "album" => Some(Self::Album),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Artist => "artist",
+            Self::Album => "album",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "标题",
+            Self::Artist => "艺术家",
+            Self::Album => "专辑",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    pub fn parse(value: &str) -> Self {
+        if value == "desc" {
+            Self::Desc
+        } else {
+            Self::Asc
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+}
+
+/// 一次排序状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub key: SortKey,
+    pub dir: SortDir,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Title,
+            dir: SortDir::Asc,
+        }
+    }
+}
+
+impl Sort {
+    #[allow(dead_code)]
+    pub fn new(key: SortKey, dir: SortDir) -> Self {
+        Self { key, dir }
+    }
+
+    /// 点击同一列时切换方向，点击其它列时切到该列并回到升序。
+    pub fn toggled(self, key: SortKey) -> Self {
+        if self.key == key {
+            Self {
+                key,
+                dir: match self.dir {
+                    SortDir::Asc => SortDir::Desc,
+                    SortDir::Desc => SortDir::Asc,
+                },
+            }
+        } else {
+            Self {
+                key,
+                dir: SortDir::Asc,
+            }
+        }
+    }
+
+    /// 配置串：`title:asc`
+    pub fn encode(self) -> String {
+        format!("{}:{}", self.key.key(), self.dir.key())
+    }
+
+    pub fn decode(value: &str) -> Option<Self> {
+        let (key, dir) = value.split_once(':')?;
+        Some(Self {
+            key: SortKey::parse(key)?,
+            dir: SortDir::parse(dir),
+        })
+    }
+}
+
+fn normalized(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
+fn title_of(track: &Track) -> String {
+    if track.title.trim().is_empty() {
+        track
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        track.title.clone()
+    }
+}
+
+/// 按当前排序规则就地重排下标列表。
+pub fn sort_indices(tracks: &[Track], indices: &mut [usize], sort: Sort) {
+    indices.sort_by(|a, b| {
+        let (ta, tb) = (&tracks[*a], &tracks[*b]);
+        let primary = match sort.key {
+            SortKey::Title => normalized(&title_of(ta)).cmp(&normalized(&title_of(tb))),
+            SortKey::Artist => normalized(&ta.artist).cmp(&normalized(&tb.artist)),
+            SortKey::Album => normalized(&ta.album).cmp(&normalized(&tb.album)),
+        };
+        // 次级排序保证结果稳定可预期：始终用标题 + 艺术家兜底
+        let ordered = primary
+            .then_with(|| normalized(&title_of(ta)).cmp(&normalized(&title_of(tb))))
+            .then_with(|| normalized(&ta.artist).cmp(&normalized(&tb.artist)));
+        match sort.dir {
+            SortDir::Asc => ordered,
+            SortDir::Desc => ordered.reverse(),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn track(title: &str, artist: &str, album: &str) -> Track {
+        Track {
+            path: PathBuf::from(format!("{title}.flac")),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration: Duration::from_secs(1),
+            lyrics: Vec::new(),
+            cover_bytes: None,
+            linked: false,
+        }
+    }
+
+    fn sample() -> Vec<Track> {
+        vec![
+            track("C", "甲", "二"),
+            track("a", "丙", "一"),
+            track("B", "乙", "三"),
+        ]
+    }
+
+    #[test]
+    fn default_is_title_ascending() {
+        let tracks = sample();
+        let mut indices: Vec<usize> = (0..tracks.len()).collect();
+        sort_indices(&tracks, &mut indices, Sort::default());
+        let titles: Vec<&str> = indices.iter().map(|&i| tracks[i].title.as_str()).collect();
+        assert_eq!(titles, ["a", "B", "C"], "大小写不敏感，按标题升序");
+    }
+
+    #[test]
+    fn clicking_same_column_flips_direction() {
+        let sort = Sort::default();
+        assert_eq!(sort.toggled(SortKey::Title).dir, SortDir::Desc);
+        assert_eq!(
+            sort.toggled(SortKey::Title).toggled(SortKey::Title).dir,
+            SortDir::Asc
+        );
+        let other = sort.toggled(SortKey::Artist);
+        assert_eq!(other.key, SortKey::Artist);
+        assert_eq!(other.dir, SortDir::Asc, "切列时回到升序");
+    }
+
+    #[test]
+    fn artist_and_album_sorting() {
+        let tracks = sample();
+        let mut indices: Vec<usize> = (0..tracks.len()).collect();
+        sort_indices(
+            &tracks,
+            &mut indices,
+            Sort::new(SortKey::Artist, SortDir::Asc),
+        );
+        let artists: Vec<&str> = indices.iter().map(|&i| tracks[i].artist.as_str()).collect();
+        assert_eq!(artists, ["丙", "乙", "甲"], "丙 < 乙 < 甲 按 Unicode 排序");
+
+        sort_indices(
+            &tracks,
+            &mut indices,
+            Sort::new(SortKey::Album, SortDir::Desc),
+        );
+        let albums: Vec<&str> = indices.iter().map(|&i| tracks[i].album.as_str()).collect();
+        assert_eq!(albums, ["二", "三", "一"], "Unicode 降序：二 > 三 > 一");
+    }
+
+    #[test]
+    fn encode_decode_round_trip() {
+        let sort = Sort::new(SortKey::Album, SortDir::Desc);
+        assert_eq!(Sort::decode(&sort.encode()), Some(sort));
+        assert!(Sort::decode("duration:asc").is_none(), "不支持按时长排序");
+    }
+}

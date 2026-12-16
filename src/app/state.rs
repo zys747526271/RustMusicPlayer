@@ -1,0 +1,617 @@
+//! 应用状态数据结构：视图枚举、匹配任务、布局常量与共享小工具。
+//!
+//! 从 `app/mod.rs` 拆出，供 `app` 各视图子模块通过 `use super::*` 共同使用。
+
+use super::{Icon, Sort, Track, online};
+use eframe::egui::{Pos2, Rect};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+/// 标题栏高度（自绘）
+pub(crate) const TITLEBAR_H: f32 = 44.0;
+/// 展开状态侧栏宽度
+pub(crate) const NAV_W: f32 = 236.0;
+/// 收起状态侧栏宽度（纯图标）
+pub(crate) const NAV_W_COLLAPSED: f32 = 74.0;
+/// 浮动播放条高度
+pub(crate) const PLAYER_H: f32 = 92.0;
+/// 播放页底部操作栏高度（与主播放栏同款，略留一点下方余量）
+pub(crate) const PAGE_CONTROLS_H: f32 = 100.0;
+/// 卡片与窗口之间的留白
+pub(crate) const GAP: f32 = 10.0;
+/// 列表行高（含行间距）
+pub(crate) const ROW_HEIGHT: f32 = 54.0;
+/// 行本体高度
+pub(crate) const ROW_BODY: f32 = 52.0;
+
+/// 主视图
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum View {
+    Library,
+    Playing,
+    Settings,
+}
+
+/// 曲库呈现方式（UI-004）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewMode {
+    List,
+    Grid,
+}
+
+impl ViewMode {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "grid" => Self::Grid,
+            _ => Self::List,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Grid => "grid",
+        }
+    }
+}
+
+/// 左侧导航当前选中的曲目集合
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Collection {
+    All,
+    Recent,
+    Liked,
+    Playlist(usize),
+}
+
+impl Collection {
+    /// 最近播放按真实播放时间倒序展示，不参与任何表头排序。
+    pub(crate) fn sortable(self) -> bool {
+        self != Self::Recent
+    }
+
+    /// 写入配置，供重启后把续播曲目的高亮放回原列表。
+    pub(crate) fn key(self) -> String {
+        match self {
+            Self::All => "all".to_string(),
+            Self::Recent => "recent".to_string(),
+            Self::Liked => "liked".to_string(),
+            Self::Playlist(index) => format!("playlist:{index}"),
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "recent" => Self::Recent,
+            "liked" => Self::Liked,
+            _ if value.starts_with("playlist:") => value["playlist:".len()..]
+                .parse::<usize>()
+                .map(Self::Playlist)
+                .unwrap_or(Self::All),
+            _ => Self::All,
+        }
+    }
+}
+
+/// 列表顺序规则：最近播放固定按播放时间倒序，不参与表头排序；
+/// 音乐库未显式排序时默认标题升序，喜欢与自建列表保持用户的自然顺序。
+pub(crate) fn apply_list_order(
+    tracks: &[Track],
+    indices: &mut [usize],
+    collection: Collection,
+    sort: Option<Sort>,
+) {
+    if !collection.sortable() {
+        return;
+    }
+    if let Some(sort) = sort {
+        crate::sort::sort_indices(tracks, indices, sort);
+    } else if collection == Collection::All {
+        crate::sort::sort_indices(tracks, indices, Sort::default());
+    }
+}
+
+/// 浮层遮挡判定：点击位置落在任一浮层内时，由该浮层自己处理右键菜单。
+pub(crate) fn in_overlay_rects(pos: Pos2, rects: impl IntoIterator<Item = Option<Rect>>) -> bool {
+    rects.into_iter().flatten().any(|rect| rect.contains(pos))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopMode {
+    List,
+    One,
+    Shuffle,
+}
+
+impl LoopMode {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "one" => Self::One,
+            "shuffle" => Self::Shuffle,
+            _ => Self::List,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::One => "one",
+            Self::Shuffle => "shuffle",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::List => "列表循环",
+            Self::One => "单曲循环",
+            Self::Shuffle => "随机播放",
+        }
+    }
+
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            Self::List => Icon::Loop,
+            Self::One => Icon::LoopOne,
+            Self::Shuffle => Icon::Shuffle,
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::List => Self::One,
+            Self::One => Self::Shuffle,
+            Self::Shuffle => Self::List,
+        }
+    }
+}
+
+/// 随机模式下点播一首歌时的行为。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShuffleInsert {
+    /// 立即插播（默认）
+    Insert,
+    /// 以这首歌为起点重新随机整个队列
+    Reshuffle,
+    /// 插到下一首，但不打断当前播放
+    Next,
+}
+
+impl ShuffleInsert {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "reshuffle" => Self::Reshuffle,
+            "next" => Self::Next,
+            _ => Self::Insert,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Reshuffle => "reshuffle",
+            Self::Next => "next",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Insert => "立即插播",
+            Self::Reshuffle => "重新随机",
+            Self::Next => "插入下一首",
+        }
+    }
+
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Insert => "马上播放这首，随机队列从它继续",
+            Self::Reshuffle => "以这首为起点，重新生成整个随机队列",
+            Self::Next => "当前歌继续放，这首排在下一首",
+        }
+    }
+
+    pub(crate) const ALL: [ShuffleInsert; 3] = [
+        ShuffleInsert::Insert,
+        ShuffleInsert::Reshuffle,
+        ShuffleInsert::Next,
+    ];
+}
+
+/// 右下角浮动提示
+pub(crate) struct Toast {
+    pub(crate) text: String,
+    pub(crate) at: Instant,
+}
+
+impl Toast {
+    pub(crate) fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            at: Instant::now(),
+        }
+    }
+}
+
+/// 网格视图中的专辑分组
+#[derive(Clone)]
+pub(crate) struct AlbumGroup {
+    pub(crate) album: String,
+    pub(crate) artist: String,
+    pub(crate) cover: usize,
+    pub(crate) tracks: Vec<usize>,
+}
+
+/// 列表列坐标（表头与行共用）
+#[derive(Clone, Copy)]
+pub(crate) struct Columns {
+    /// 勾选 / 序号 / 播放态
+    pub(crate) num_x: f32,
+    pub(crate) cover_l: f32,
+    pub(crate) title_l: f32,
+    pub(crate) artist_l: f32,
+    pub(crate) album_l: f32,
+    pub(crate) dur_r: f32,
+    pub(crate) heart_x: f32,
+}
+
+impl Columns {
+    pub(crate) fn for_width(width: f32) -> Self {
+        let title_l = 100.0;
+        let artist_l = (title_l + (width - title_l) * 0.42).max(title_l + 120.0);
+        let album_l = (title_l + (width - title_l) * 0.66).max(artist_l + 70.0);
+        Self {
+            num_x: 22.0,
+            cover_l: 42.0,
+            title_l,
+            artist_l,
+            album_l,
+            dur_r: width - 18.0,
+            heart_x: width - 76.0,
+        }
+    }
+}
+
+/// 把搜索框输入拆成多个关键词（支持「周杰伦 晴天」这类多词组合，全部命中才显示）。
+pub(crate) fn search_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect()
+}
+
+/// 多关键词搜索：每个关键词都要能在标题 / 歌手 / 专辑任一字段命中。
+pub(crate) fn matches_search(title: &str, artist: &str, album: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let title = title.to_lowercase();
+    let artist = artist.to_lowercase();
+    let album = album.to_lowercase();
+    terms.iter().all(|term| {
+        title.contains(term.as_str())
+            || artist.contains(term.as_str())
+            || album.contains(term.as_str())
+    })
+}
+
+/// 歌手 / 专辑分类页的筛选类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetailKind {
+    Artist,
+    Album,
+}
+
+impl DetailKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Artist => "歌手",
+            Self::Album => "专辑",
+        }
+    }
+
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            Self::Artist => Icon::MusicNote,
+            Self::Album => Icon::Tag,
+        }
+    }
+}
+
+/// 当前打开的歌手 / 专辑分类页：按名称筛选曲库。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackDetail {
+    pub(crate) kind: DetailKind,
+    pub(crate) name: String,
+}
+
+/// 曲目信息编辑对话框缓冲。
+pub(crate) struct MetaEdit {
+    pub(crate) index: usize,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+}
+
+/// 单曲在线匹配任务（右键菜单的固定组合），映射到内核的 `Wants`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatchTask {
+    Cover,
+    Lyrics,
+    Info,
+    All,
+}
+
+impl MatchTask {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "专辑封面",
+            Self::Lyrics => "歌词",
+            Self::Info => "专辑信息（含封面）",
+            Self::All => "封面 / 歌词 / 信息",
+        }
+    }
+
+    pub(crate) fn wants(self) -> online::Wants {
+        match self {
+            Self::Cover => online::Wants::new(true, false, false),
+            Self::Lyrics => online::Wants::new(false, true, false),
+            // 匹配曲目信息时连同专辑封面一起更新（用户预期「匹配信息」自带专辑图片）。
+            Self::Info => online::Wants::new(true, false, true),
+            Self::All => online::Wants::ALL,
+        }
+    }
+}
+
+/// 单曲后台匹配结果（后台线程 → 界面）
+pub(crate) struct MatchDone {
+    pub(crate) path: PathBuf,
+    pub(crate) task: MatchTask,
+    pub(crate) outcome: online::Outcome,
+}
+
+/// 后台任务事件：单曲结果 / 批量结束（含提前停止原因）
+pub(crate) enum OnlineEvent {
+    Done(MatchDone),
+    BatchEnded(String),
+}
+
+/// 批量匹配进度
+pub(crate) struct BatchState {
+    pub(crate) total: usize,
+    pub(crate) done: usize,
+    pub(crate) ok: usize,
+    pub(crate) fail: usize,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) label: String,
+}
+
+/// 需要进行破坏性确认的操作
+// Delete* 前缀表达「破坏性操作」这一共同语义，保留比缩写更直观。
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Debug)]
+pub(crate) enum Confirm {
+    DeleteTracks {
+        indices: Vec<usize>,
+        from_playlist: Option<usize>,
+    },
+    DeletePlaylist(usize),
+    DeletePlaylists(Vec<usize>),
+}
+
+pub(crate) struct OnlineState {
+    pub(crate) rx: Receiver<OnlineEvent>,
+    pub(crate) batch: Option<BatchState>,
+}
+
+/// 在线匹配窗口：一个候选（曲目信息 / 歌词二选一）
+#[derive(Clone, Debug)]
+pub(crate) struct MatchItem {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) source: online::Source,
+    pub(crate) cover_url: String,
+    /// 歌词正文（歌词候选时非空）
+    pub(crate) text: String,
+    /// 预览用封面字节（异步下载后填入）
+    pub(crate) cover: Option<Vec<u8>>,
+    /// 匹配百分比（内核多维评分）
+    pub(crate) score: u8,
+}
+
+impl MatchItem {
+    pub(crate) fn from_info(info: online::TrackInfo) -> Self {
+        Self {
+            title: info.title,
+            artist: info.artist,
+            album: info.album,
+            source: info.source,
+            cover_url: info.cover_url,
+            text: String::new(),
+            cover: None,
+            score: info.score,
+        }
+    }
+
+    pub(crate) fn from_lyric(choice: online::LyricChoice) -> Self {
+        Self {
+            title: choice.title,
+            artist: choice.artist,
+            album: choice.album,
+            source: choice.source,
+            cover_url: String::new(),
+            text: choice.text,
+            cover: None,
+            score: choice.score,
+        }
+    }
+
+    /// 候选列表副标题：`艺人 · 来源 · 匹配度`
+    pub(crate) fn subtitle(&self) -> String {
+        if self.score > 0 {
+            format!(
+                "{} · {} · {}%",
+                self.artist,
+                self.source.label(),
+                self.score
+            )
+        } else {
+            format!("{} · {}", self.artist, self.source.label())
+        }
+    }
+}
+
+/// 单个源按需搜索完成的结果
+pub(crate) struct MatchFetchDone {
+    pub(crate) tab: u8,
+    pub(crate) source: usize,
+    pub(crate) result: Result<Vec<MatchItem>, String>,
+}
+
+/// 匹配窗口后台事件：来源搜索完成 / 选中候选的封面下载完成。
+pub(crate) enum MatchEvent {
+    Fetched(MatchFetchDone),
+    Cover {
+        url: String,
+        result: Result<Vec<u8>, String>,
+    },
+}
+
+/// 应用匹配信息时，非首条候选的封面改为后台下载，避免慢网络卡住界面。
+pub(crate) struct CoverApplyDone {
+    pub(crate) path: PathBuf,
+    pub(crate) result: Result<Vec<u8>, String>,
+}
+
+/// 在线匹配独立窗口状态。
+/// 按需搜索：打开窗口不发起请求，用户点到某个源才搜索该源并缓存；
+/// 切回已搜索过的源只读缓存，不再请求。
+pub(crate) struct MatchPicker {
+    /// 目标曲目在 tracks 中的下标
+    pub(crate) index: usize,
+    /// 当前标签：0 = 曲目信息 / 封面，1 = 歌词
+    pub(crate) tab: u8,
+    /// 当前源下标（索引对应标签的源列表）
+    pub(crate) source: usize,
+    /// 每个标签各自记住上次选择的源，切换标签时回到该源但不自动请求
+    pub(crate) tab_sources: [usize; 2],
+    /// 各源缓存：(tab, source) -> 候选列表。搜索成功后写入，切源直接读取。
+    pub(crate) cache: HashMap<(u8, usize), Vec<MatchItem>>,
+    /// 仍在搜索中的源集合（用于状态提示，切到未完成的源显示"搜索中"）
+    pub(crate) pending: BTreeSet<(u8, usize)>,
+    /// 该来源是否有过结果（含空结果）。false 表示从未搜索过，需要按需拉取。
+    pub(crate) searched: BTreeSet<(u8, usize)>,
+    /// 当前展示的候选与选中项（从缓存派生）
+    pub(crate) items: Vec<MatchItem>,
+    pub(crate) selected: usize,
+    pub(crate) status: String,
+    /// 取消标志：窗口关闭时置位，后台线程检测到后停止后续搜索
+    pub(crate) cancel: Arc<AtomicBool>,
+    /// 按需搜索的后台结果队列（发送端随窗口状态走，无需额外挂在 App 上）
+    pub(crate) tx: Sender<MatchEvent>,
+    pub(crate) rx: Receiver<MatchEvent>,
+    /// 正在后台下载的候选封面 URL（避免同一张图重复请求）
+    pub(crate) cover_pending: BTreeSet<String>,
+    /// 尝试失败的封面 URL（避免每帧反复重试同一张图）
+    pub(crate) cover_failed: BTreeSet<String>,
+    pub(crate) rect: Option<Rect>,
+    pub(crate) open: bool,
+    /// 打开淡入进度（0→1）
+    pub(crate) anim: f32,
+}
+
+impl MatchPicker {
+    /// 切换标签：只换视图并恢复该标签上次选择的来源，**不发起任何请求**。
+    pub(crate) fn select_tab(&mut self, tab: u8) {
+        if tab >= 2 || self.tab == tab {
+            return;
+        }
+        let source = self.tab_sources[tab as usize];
+        let key = (tab, source);
+        self.tab = tab;
+        self.source = source;
+        self.selected = 0;
+        self.items = self.cache.get(&key).cloned().unwrap_or_default();
+        self.status = if self.pending.contains(&key) {
+            "该来源搜索中…".to_string()
+        } else if let Some(items) = self.cache.get(&key) {
+            if items.is_empty() {
+                "该来源没有匹配结果".to_string()
+            } else {
+                format!("找到 {} 条候选", items.len())
+            }
+        } else {
+            "点击来源开始搜索".to_string()
+        };
+    }
+
+    pub(crate) fn new(index: usize) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            index,
+            tab: 0,
+            source: 0,
+            tab_sources: [0, 0],
+            cache: HashMap::new(),
+            pending: BTreeSet::new(),
+            searched: BTreeSet::new(),
+            items: Vec::new(),
+            selected: 0,
+            status: String::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+            cover_pending: BTreeSet::new(),
+            cover_failed: BTreeSet::new(),
+            rect: None,
+            open: true,
+            anim: 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_tab_switch_never_triggers_search() {
+        let mut picker = MatchPicker::new(0);
+        picker.status = "选择来源后开始搜索".to_string();
+        picker.select_tab(1);
+        assert_eq!(picker.tab, 1);
+        assert!(picker.pending.is_empty(), "切标签不应发起请求");
+        assert!(picker.searched.is_empty(), "切标签不应把来源标记为已搜索");
+        assert!(picker.items.is_empty());
+        assert_eq!(picker.status, "点击来源开始搜索");
+        // 记住每个标签各自的来源，但同样不自动请求
+        picker.tab_sources[1] = 3;
+        picker.select_tab(0);
+        picker.select_tab(1);
+        assert_eq!(picker.source, 3);
+        assert!(picker.pending.is_empty());
+    }
+
+    #[test]
+    fn search_supports_multiple_terms_across_fields() {
+        let terms = search_terms("周杰伦  晴天");
+        assert_eq!(terms.len(), 2);
+        assert!(matches_search("晴天", "周杰伦", "叶惠美", &terms));
+        assert!(!matches_search("晴天", "孙燕姿", "叶惠美", &terms));
+        assert!(matches_search(
+            "Anything",
+            "Artist",
+            "Album",
+            &search_terms("  ")
+        ));
+        assert!(matches_search(
+            "七里香",
+            "周杰伦",
+            "七里香",
+            &search_terms("七里")
+        ));
+    }
+}

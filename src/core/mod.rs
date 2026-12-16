@@ -1,0 +1,11 @@
+//! 核心领域层：曲库扫描与导入、歌词解析、排序、随机、配置与本地存储。
+//!
+//! 该层不依赖任何 UI / 网络代码，可独立测试与复用。
+
+pub(crate) mod config;
+pub(crate) mod library;
+pub(crate) mod lyrics;
+pub(crate) mod paths;
+pub(crate) mod shuffle;
+pub(crate) mod sort;
+pub(crate) mod store;

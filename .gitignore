@@ -1,0 +1,16 @@
+# 构建产物
+/target
+
+# 运行时数据（曲库、配置、资产、回收站）
+/data/config.toml
+/data/library.toml
+/data/artwork/
+/data/trash/
+/music/
+
+# 开发与调试产物
+*.log
+/logs/
+/tools/screenshots/
+/tools/shot.png
+/.backup/

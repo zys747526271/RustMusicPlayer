@@ -1,0 +1,1151 @@
+//! 设置页：音乐库、外观、播放、歌词、在线匹配、关于。
+//! 均衡器面板已移到播放页入口，仍复用本模块的 `draw_eq_panel`。
+//!
+//! 卡片统一宽度（由调用方传入，内部用固定宽度子 Ui 承载），
+//! 标题用粗体字族，说明用次要色，控件之间保持 8~12px 的节奏。
+
+use super::*;
+use crate::effects::{BANDS, Preset};
+use crate::widgets;
+
+impl MusicApp {
+    pub(super) fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        let p = self.p();
+
+        ui.add_space(2.0);
+        ui.label(theme::heading("设置", 23.0, p.text));
+        ui.add_space(3.0);
+        ui.label(theme::rich(
+            "改动即时生效：偏好写入 data/config.toml，收藏与列表写入 data/library.toml",
+            11.4,
+            p.text_dim,
+        ));
+        ui.add_space(14.0);
+
+        let width = ui.max_rect().width().min(820.0);
+        // 分类导航：一次只呈现一类设置，避免一整页七张卡片把人淹没。
+        // 分类状态只在内存里，退出设置再回来仍是上次那一类。
+        const TABS: [&str; 7] = [
+            "音乐库",
+            "外观与动效",
+            "播放与队列",
+            "音效",
+            "歌词",
+            "在线匹配",
+            "关于",
+        ];
+        if self.settings_tab >= TABS.len() {
+            self.settings_tab = 0;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (index, label) in TABS.iter().enumerate() {
+                let selected = self.settings_tab == index;
+                if widgets::button(
+                    ui,
+                    label,
+                    if selected {
+                        widgets::ButtonKind::Primary
+                    } else {
+                        widgets::ButtonKind::Ghost
+                    },
+                    p,
+                    self.accent(),
+                ) {
+                    self.settings_tab = index;
+                }
+            }
+        });
+        ui.add_space(12.0);
+        ui.allocate_ui_with_layout(
+            vec2(width, ui.available_height()),
+            Layout::top_down(Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_sections")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.settings_tab {
+                            0 => self.section_library(ui, width),
+                            1 => self.section_appearance(ui, width),
+                            2 => self.section_playback(ui, width),
+                            3 => self.section_effect(ui, width),
+                            4 => self.section_lyric(ui, width),
+                            5 => self.section_online(ui, width),
+                            _ => self.section_about(ui, width),
+                        }
+                        ui.add_space(20.0);
+                    });
+            },
+        );
+    }
+
+    // ---------------------------------------------------------------- 音效设置
+
+    fn section_effect(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        let stages = crate::effects::EffectChain::<rodio::source::SineWave>::stages(&self.eq);
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "音效链",
+                "解码 → 均衡 → 低音 → 混响 → 立体声展宽 → 输出；每一级参数归零时自动直通，不额外消耗 CPU",
+            );
+            ui.add_space(12.0);
+            for (id, active) in stages {
+                ui.horizontal(|ui| {
+                    let dot = Rect::from_center_size(
+                        pos2(ui.cursor().min.x + 6.0, ui.cursor().min.y + 9.0),
+                        Vec2::splat(7.0),
+                    );
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        3.5,
+                        if active { accent } else { p.text_dim },
+                    );
+                    ui.add_space(18.0);
+                    ui.label(theme::rich(
+                        id.label(),
+                        11.8,
+                        if active { p.text } else { p.text_muted },
+                    ));
+                });
+                ui.label(theme::rich(
+                    format!("  ·  {}", id.description()),
+                    10.0,
+                    p.text_dim,
+                ));
+            }
+            ui.add_space(10.0);
+            ui.label(theme::rich(
+                "下面的参数即时生效，写在 data/config.toml；下方就是播放页同一个均衡器面板。",
+                10.2,
+                p.text_dim,
+            ));
+        });
+        ui.add_space(14.0);
+        self.draw_eq_panel(ui, width);
+    }
+
+    // ---------------------------------------------------------------- 歌词设置
+
+    fn section_lyric(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "歌词",
+                "当前行显著放大并逐字染色，上下行随距离缩小、虚化、渐隐；点击任意歌词行可跳转到对应时间",
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("时间偏移", 10.6, p.text_dim));
+                let mut offset = self.config.lyric_offset;
+                if let Some(value) =
+                    widgets::slider_row(ui, offset, -5.0, 5.0, 220.0, p, accent, true)
+                {
+                    offset = value;
+                    self.config.lyric_offset = offset;
+                    self.config.save();
+                }
+                ui.label(theme::rich(
+                    format!("{:+.2} 秒", self.config.lyric_offset),
+                    10.2,
+                    p.text_dim,
+                ));
+            });
+            ui.add_space(10.0);
+            ui.label(theme::rich(
+                "正值让歌词提前出现，负值让歌词延后出现。逐字扫色需要增强 LRC（行内时间标签）。",
+                10.2,
+                p.text_dim,
+            ));
+            ui.add_space(10.0);
+            if widgets::button(
+                ui,
+                "打开歌词样式设置",
+                widgets::ButtonKind::Secondary,
+                p,
+                accent,
+            ) {
+                self.lyric_settings_open = true;
+                self.lyric_settings_guard = true;
+            }
+            ui.add_space(8.0);
+            if widgets::button(ui, "重置歌词偏移", widgets::ButtonKind::Ghost, p, accent) {
+                self.config.lyric_offset = 0.0;
+                self.config.save();
+                self.notify("歌词偏移已归零");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 音乐库
+
+    fn section_library(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "音乐库",
+                "默认曲库为应用根目录下的 music 文件夹（安装程序/首次启动自动创建）；递归扫描 3 层，支持 mp3 / flac / ogg / wav / m4a",
+            );
+            ui.add_space(12.0);
+            egui::Frame::new()
+                .fill(p.bg)
+                .corner_radius(theme::RADIUS_SM)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dir_edit)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .text_color(p.text)
+                            .align(egui::Align2::LEFT_CENTER),
+                    );
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if widgets::button(
+                    ui,
+                    "应用并重新扫描",
+                    widgets::ButtonKind::Primary,
+                    p,
+                    accent,
+                ) {
+                    let dir = PathBuf::from(self.dir_edit.trim());
+                    if dir.is_dir() {
+                        self.config.music_dir = dir.clone();
+                        self.config.save();
+                        crate::artifacts::set_library_root(&dir);
+                        self.rescan();
+                        tracing::info!(dir = %dir.display(), "设置页切换音乐目录");
+                    } else {
+                        self.notify("目录不存在，请检查路径");
+                    }
+                }
+                if widgets::button(ui, "打开文件夹", widgets::ButtonKind::Secondary, p, accent)
+                {
+                    self.open_music_folder();
+                }
+                if widgets::button(
+                    ui,
+                    if self.import_open {
+                        "收起导入"
+                    } else {
+                        "导入音乐"
+                    },
+                    widgets::ButtonKind::Secondary,
+                    p,
+                    accent,
+                ) {
+                    self.import_open = !self.import_open;
+                    self.import_path.clear();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme::rich(
+                        format!(
+                            "当前 {} 首 · {}",
+                            self.tracks.len(),
+                            human_duration(self.tracks.iter().map(|track| track.duration).sum())
+                        ),
+                        10.8,
+                        p.text_dim,
+                    ));
+                });
+            });
+
+            ui.add_space(14.0);
+            ui.label(theme::rich("导入方式", 11.6, p.text_muted));
+            ui.add_space(6.0);
+            let gap = 8.0;
+            let cell = ((width - 40.0 - gap) / 2.0).max(120.0);
+            ui.horizontal(|ui| {
+                for mode in [ImportMode::Copy, ImportMode::Link] {
+                    let selected = self.import_mode() == mode;
+                    let (rect, response) = ui.allocate_exact_size(vec2(cell, 54.0), Sense::click());
+                    let bg = if selected {
+                        theme::with_opacity(accent, 0.14)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            theme::RADIUS_CTRL,
+                            egui::Stroke::new(1.2, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let title = mode.label();
+                    let desc = match mode {
+                        ImportMode::Copy => "复制进 music，按「艺术家 - 专辑」建文件夹",
+                        ImportMode::Link => "不复制，直接引用原来的文件路径",
+                    };
+                    theme::text_in_bold(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + 12.0, rect.top() + 10.0),
+                            vec2(rect.width() - 20.0, 18.0),
+                        ),
+                        title,
+                        12.2,
+                        if selected { accent } else { p.text },
+                    );
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + 12.0, rect.top() + 29.0),
+                            vec2(rect.width() - 20.0, 16.0),
+                        ),
+                        desc,
+                        10.2,
+                        p.text_dim,
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_import_mode(mode);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(theme::rich(
+                "不管哪种方式，在线同步的封面 / 歌词 / 信息都不会写进你原来的音乐文件夹：曲库内的歌跟随专辑文件夹，链接的歌统一存在 data/artwork",
+                10.2,
+                p.text_dim,
+            ));
+
+            if self.import_open {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(p.bg)
+                        .corner_radius(theme::RADIUS_SM)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.import_path)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(theme::rich(
+                                        "音频文件或文件夹路径（也可直接把文件拖进窗口）",
+                                        11.2,
+                                        p.text_dim,
+                                    ))
+                                    .desired_width((width - 220.0).max(140.0))
+                                    .text_color(p.text)
+                                    .align(egui::Align2::LEFT_CENTER),
+                            );
+                        });
+                    ui.add_space(6.0);
+                    if widgets::button(ui, "导入", widgets::ButtonKind::Secondary, p, accent) {
+                        let path = PathBuf::from(self.import_path.trim());
+                        if path.exists() {
+                            self.import_paths(&[path]);
+                            self.import_open = false;
+                        } else {
+                            self.notify("先填写有效路径");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 外观
+
+    fn section_appearance(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "外观",
+                "跟随时间会在 19:00 变暗、07:00 变亮，跨过时间点无需重启即生效",
+            );
+            ui.add_space(12.0);
+            let gap = 8.0;
+            let cell = ((width - 40.0 - gap * 2.0) / 3.0).max(90.0);
+            ui.horizontal(|ui| {
+                for mode in ThemeMode::ALL {
+                    let selected = self.theme_mode == mode;
+                    let (rect, response) = ui.allocate_exact_size(vec2(cell, 66.0), Sense::click());
+                    let bg = if selected {
+                        theme::with_opacity(accent, 0.14)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            theme::RADIUS_CTRL,
+                            egui::Stroke::new(1.2, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let icon = match mode {
+                        ThemeMode::Auto => Icon::Clock,
+                        ThemeMode::Light => Icon::Sun,
+                        ThemeMode::Dark => Icon::Moon,
+                    };
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            pos2(rect.center().x, rect.top() + 24.0),
+                            Vec2::splat(20.0),
+                        ),
+                        icon,
+                        if selected { accent } else { p.text_muted },
+                    );
+                    theme::text_center(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left(), rect.bottom() - 26.0),
+                            vec2(rect.width(), 18.0),
+                        ),
+                        mode.label(),
+                        11.4,
+                        if selected { p.text } else { p.text_muted },
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_theme(mode);
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            let scaled = self.config.scale_with_window;
+            if switch_row(
+                ui,
+                "按窗口比例缩放字体",
+                "开启后字号与布局随窗口大小等比变化；关闭则始终使用固定字号",
+                scaled,
+                p,
+                accent,
+            ) {
+                self.config.scale_with_window = !scaled;
+                self.config.save();
+            }
+            ui.add_space(8.0);
+            let converge = self.config.aurora_converge;
+            if switch_row(
+                ui,
+                "切歌极光：四面汇聚",
+                "关闭：旧极光缓慢横向移出、新极光从另一侧飘入；开启：新极光从四方缓缓飞来替换",
+                converge,
+                p,
+                accent,
+            ) {
+                self.config.aurora_converge = !converge;
+                self.config.save();
+            }
+            ui.add_space(8.0);
+            let reduce = self.config.reduce_aurora;
+            if switch_row(
+                ui,
+                "减弱流光效果",
+                "降低极光亮度与流动速度，减少低配设备的渲染压力",
+                reduce,
+                p,
+                accent,
+            ) {
+                self.config.reduce_aurora = !reduce;
+                self.config.save();
+            }
+            ui.add_space(14.0);
+            ui.label(theme::rich("强调色", 11.6, p.text_muted));
+            ui.add_space(6.0);
+            let swatch = ((width - 40.0 - 24.0) / 4.0).max(80.0);
+            ui.horizontal(|ui| {
+                for option in AccentTheme::ALL {
+                    let selected = self.accent == option;
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(swatch, 44.0), Sense::click());
+                    let color = option.accent();
+                    ui.painter().rect_filled(
+                        rect,
+                        theme::RADIUS_CTRL,
+                        if selected {
+                            theme::with_opacity(color, 0.16)
+                        } else if response.hovered() {
+                            p.card_hover
+                        } else {
+                            p.card
+                        },
+                    );
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            theme::RADIUS_CTRL,
+                            egui::Stroke::new(1.4, color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().circle_filled(
+                        pos2(rect.left() + 20.0, rect.center().y),
+                        7.0,
+                        color,
+                    );
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + 34.0, rect.center().y - 9.0),
+                            vec2(rect.width() - 42.0, 18.0),
+                        ),
+                        option.label(),
+                        11.4,
+                        if selected { p.text } else { p.text_muted },
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_accent(option);
+                    }
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- 播放
+
+    fn section_playback(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "播放",
+                "随机播放默认按播放热度加权洗牌；开启真随机后每次上/下一首从队列随机抽取",
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                for mode in [LoopMode::List, LoopMode::One, LoopMode::Shuffle] {
+                    let selected = self.mode == mode;
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(108.0, 34.0), Sense::click());
+                    let bg = if selected {
+                        theme::with_opacity(accent, 0.14)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            theme::RADIUS_CTRL,
+                            egui::Stroke::new(1.2, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    widgets::icon_label(
+                        ui,
+                        rect,
+                        mode.icon(),
+                        mode.label(),
+                        if selected { accent } else { p.text_muted },
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_mode(mode);
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.label(theme::rich("随机模式下点播一首歌时", 11.6, p.text_muted));
+            ui.add_space(6.0);
+            let gap = 8.0;
+            let cell = ((width - 40.0 - gap * 2.0) / 3.0).max(110.0);
+            ui.horizontal(|ui| {
+                let current = ShuffleInsert::parse(&self.config.shuffle_insert);
+                for behavior in ShuffleInsert::ALL {
+                    let selected = current == behavior;
+                    let (rect, response) = ui.allocate_exact_size(vec2(cell, 62.0), Sense::click());
+                    let bg = if selected {
+                        theme::with_opacity(accent, 0.14)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            theme::RADIUS_CTRL,
+                            egui::Stroke::new(1.2, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    theme::text_in_bold(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + 12.0, rect.top() + 10.0),
+                            vec2(rect.width() - 20.0, 18.0),
+                        ),
+                        behavior.label(),
+                        12.0,
+                        if selected { accent } else { p.text },
+                    );
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + 12.0, rect.top() + 30.0),
+                            vec2(rect.width() - 20.0, 26.0),
+                        ),
+                        behavior.hint(),
+                        10.0,
+                        p.text_dim,
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_shuffle_insert(behavior);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            let mut true_random = self.config.shuffle_true_random;
+            if switch_row(
+                ui,
+                "真随机模式",
+                "随机模式下每次上一首 / 下一首都从现有播放队列中随机抽取（不再沿洗牌顺序）",
+                true_random,
+                p,
+                accent,
+            ) {
+                true_random = !true_random;
+                self.config.shuffle_true_random = true_random;
+                self.config.save();
+                self.notify(if true_random {
+                    "已开启真随机模式"
+                } else {
+                    "已关闭真随机模式"
+                });
+            }
+            ui.add_space(8.0);
+            let mut fade = self.config.fade_playback;
+            if switch_row(
+                ui,
+                "播放 / 暂停淡入淡出",
+                "暂停时短淡出、继续播放与切歌时短淡入，减少爆音与突兀停顿",
+                fade,
+                p,
+                accent,
+            ) {
+                fade = !fade;
+                self.config.fade_playback = fade;
+                if !fade {
+                    self.fade_gain = 1.0;
+                    self.fade_target = 1.0;
+                    if self.pause_pending {
+                        self.pause_pending = false;
+                        if let Some(engine) = self.audio.as_mut() {
+                            engine.pause();
+                        }
+                        self.persist_position();
+                    }
+                    self.apply_output_gain();
+                }
+                self.config.save();
+                self.notify(if fade {
+                    "已开启播放淡入淡出"
+                } else {
+                    "已关闭播放淡入淡出"
+                });
+            }
+            ui.add_space(12.0);
+            let mut resume = self.config.resume;
+            if switch_row(
+                ui,
+                "启动时恢复上次播放",
+                "记住上次的曲目与进度，启动后停在原处（不自动出声）",
+                resume,
+                p,
+                accent,
+            ) {
+                resume = !resume;
+                self.config.resume = resume;
+                self.config.save();
+            }
+            let collapsed = self.config.nav_collapsed;
+            if switch_row(
+                ui,
+                "收起左侧栏",
+                "收起后只显示图标，状态随下次启动保留",
+                collapsed,
+                p,
+                accent,
+            ) {
+                self.toggle_nav();
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- 音效
+
+    /// 播放页的均衡器浮层：右上角关闭，点外部或 Esc 也能收起。
+    pub(super) fn draw_eq_popup(&mut self, ctx: &egui::Context) {
+        let p = self.p();
+        let screen = ctx.viewport_rect();
+        let width = 560.0_f32.min(screen.width() - 40.0);
+        let anim = ctx.animate_bool_with_time(Id::unique("eq_popup_anim"), true, 0.18);
+        // 贴近播放栏：浮层下沿停在播放栏上方，右边缘与窗口留 26px；展开时轻微上滑淡入
+        let area = egui::Area::new(Id::unique("eq_popup"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                vec2(-26.0, -(PLAYER_H + 12.0) + (1.0 - anim) * 14.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_opacity(anim.clamp(0.0, 1.0));
+                ui.set_width(width);
+                self.draw_eq_panel(ui, width);
+                // 关闭按钮浮在卡片内部右上角：不再单独占一行跑到窗口外面去。
+                let close = Rect::from_center_size(
+                    pos2(ui.min_rect().right() - 20.0, ui.min_rect().top() + 20.0),
+                    Vec2::splat(24.0),
+                );
+                let response = ui
+                    .interact(close, Id::unique("eq_close"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("关闭均衡器");
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(close, theme::RADIUS_SM, p.hover_wash());
+                }
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(close.center(), Vec2::splat(14.0)),
+                    Icon::Close,
+                    if response.hovered() {
+                        p.text
+                    } else {
+                        p.text_muted
+                    },
+                );
+                if response.clicked() {
+                    self.eq_open = false;
+                }
+            });
+        self.eq_rect = Some(area.response.rect);
+    }
+
+    pub(super) fn draw_eq_panel(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "音效",
+                "十段均衡器 + 低音增强 + 混响（RBJ 公开公式与 Schroeder 网络），实时生效，不改动音频文件",
+            );
+            ui.add_space(10.0);
+            let mut enabled = self.eq.enabled;
+            if switch_row(
+                ui,
+                "启用均衡器",
+                "关闭后所有频段直通，效果等同原声",
+                enabled,
+                p,
+                accent,
+            ) {
+                enabled = !enabled;
+                self.eq.enabled = enabled;
+                self.push_eq();
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let active = self.eq.preset;
+                for preset in Preset::ALL {
+                    let selected = active == preset && self.eq.enabled;
+                    let label_w = 11.0 * preset.label().chars().count() as f32 + 22.0;
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(label_w, 28.0), Sense::click());
+                    let bg = if selected {
+                        theme::with_opacity(accent, 0.16)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
+                    theme::text_center(
+                        ui.painter(),
+                        ui,
+                        rect,
+                        preset.label(),
+                        11.0,
+                        if selected { accent } else { p.text_muted },
+                    );
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if response.clicked() {
+                        self.set_eq_preset(preset);
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            // 十段滑杆：两列排布，标签 + 数值
+            let column_w = (width - 40.0 - 18.0) / 2.0;
+            let mut changed = false;
+            for row in 0..5 {
+                ui.horizontal(|ui| {
+                    for column in 0..2 {
+                        let band = row + column * 5;
+                        let gain = self.eq.gains[band];
+                        let label = if BANDS[band] >= 1000.0 {
+                            format!("{:.0}k", BANDS[band] / 1000.0)
+                        } else {
+                            format!("{:.0}", BANDS[band])
+                        };
+                        let block = ui.allocate_ui_with_layout(
+                            vec2(column_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                theme::text_in(
+                                    ui.painter(),
+                                    ui,
+                                    Rect::from_min_size(ui.cursor().min, vec2(34.0, 20.0)),
+                                    &label,
+                                    10.2,
+                                    p.text_dim,
+                                );
+                                ui.add_space(34.0);
+                                let slider_w = (column_w - 86.0).max(60.0);
+                                let value = widgets::slider_row(
+                                    ui, gain, -12.0, 12.0, slider_w, p, accent, true,
+                                );
+                                theme::text_in(
+                                    ui.painter(),
+                                    ui,
+                                    Rect::from_min_size(ui.cursor().min, vec2(46.0, 20.0)),
+                                    &format!("{gain:+.1}"),
+                                    10.0,
+                                    if gain.abs() > 0.1 { accent } else { p.text_dim },
+                                );
+                                ui.add_space(46.0);
+                                value
+                            },
+                        );
+                        if let Some(value) = block.inner {
+                            self.eq.set_band(band, value);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+            if changed {
+                if let Some(engine) = self.audio.as_mut() {
+                    engine.set_eq(&self.eq);
+                }
+                if ui.ctx().input(|i| i.pointer.any_released()) {
+                    self.push_eq();
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("前置增益", 10.4, p.text_dim));
+                let gain = self.eq.preamp;
+                if let Some(value) =
+                    widgets::slider_row(ui, gain, -12.0, 12.0, 180.0, p, accent, true)
+                {
+                    self.eq.set_preamp(value);
+                    if let Some(engine) = self.audio.as_mut() {
+                        engine.set_eq(&self.eq);
+                    }
+                    if ui.ctx().input(|i| i.pointer.any_released()) {
+                        self.push_eq();
+                    }
+                }
+                ui.label(theme::rich(
+                    format!("{:+.1} dB", self.eq.preamp),
+                    10.2,
+                    p.text_dim,
+                ));
+                ui.add_space(8.0);
+                if widgets::button(ui, "重置", widgets::ButtonKind::Ghost, p, accent) {
+                    self.eq.gains = [0.0; 10];
+                    self.eq.preamp = 0.0;
+                    self.eq.bass_boost = 0.0;
+                    self.eq.reverb = 0.0;
+                    self.eq.stereo_width = 0.0;
+                    self.eq.preset = Preset::Flat;
+                    self.eq.version += 1;
+                    self.push_eq();
+                    self.notify("均衡器已重置为原声");
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(theme::rich("附加音效", 11.0, p.text_muted));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("低音增强", 10.4, p.text_dim));
+                let boost = self.eq.bass_boost;
+                if let Some(value) =
+                    widgets::slider_row(ui, boost, 0.0, 12.0, 180.0, p, accent, true)
+                {
+                    self.eq.set_bass_boost(value);
+                    if let Some(engine) = self.audio.as_mut() {
+                        engine.set_eq(&self.eq);
+                    }
+                    if ui.ctx().input(|i| i.pointer.any_released()) {
+                        self.push_eq();
+                    }
+                }
+                ui.label(theme::rich(
+                    format!("{:+.1} dB", self.eq.bass_boost),
+                    10.2,
+                    p.text_dim,
+                ));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("混响    ", 10.4, p.text_dim));
+                let mix = self.eq.reverb;
+                if let Some(value) = widgets::slider_row(ui, mix, 0.0, 1.0, 180.0, p, accent, true)
+                {
+                    self.eq.set_reverb(value);
+                    if let Some(engine) = self.audio.as_mut() {
+                        engine.set_eq(&self.eq);
+                    }
+                    if ui.ctx().input(|i| i.pointer.any_released()) {
+                        self.push_eq();
+                    }
+                }
+                ui.label(theme::rich(
+                    format!("{:.0}%", self.eq.reverb * 100.0),
+                    10.2,
+                    p.text_dim,
+                ));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("声场展宽", 10.4, p.text_dim));
+                let width = self.eq.stereo_width;
+                if let Some(value) =
+                    widgets::slider_row(ui, width, 0.0, 1.0, 180.0, p, accent, true)
+                {
+                    self.eq.set_stereo_width(value);
+                    if let Some(engine) = self.audio.as_mut() {
+                        engine.set_eq(&self.eq);
+                    }
+                    if ui.ctx().input(|i| i.pointer.any_released()) {
+                        self.push_eq();
+                    }
+                }
+                ui.label(theme::rich(
+                    format!("{:.0}%", self.eq.stereo_width * 100.0),
+                    10.2,
+                    p.text_dim,
+                ));
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- 在线匹配
+
+    fn section_online(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "在线匹配",
+                "整库匹配：选一个来源，逐首补全封面与带时间轴的歌词；只写应用自己的存储，不改音频标签",
+            );
+            ui.add_space(10.0);
+            let mut online = self.config.online;
+            if switch_row(
+                ui,
+                "允许联网",
+                "关闭后所有匹配按钮都不会发起网络请求",
+                online,
+                p,
+                accent,
+            ) {
+                online = !online;
+                self.config.online = online;
+                self.config.save();
+            }
+
+            ui.add_space(12.0);
+            let busy = self.online.is_some();
+            ui.horizontal(|ui| {
+                let enabled = self.config.online && !busy;
+                if !enabled {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = widgets::button(
+                            ui,
+                            "一键整库匹配",
+                            widgets::ButtonKind::Secondary,
+                            p,
+                            accent,
+                        );
+                    });
+                } else if widgets::button(
+                    ui,
+                    "一键整库匹配",
+                    widgets::ButtonKind::Secondary,
+                    p,
+                    accent,
+                ) {
+                    self.match_source_picker = true;
+                    self.match_source_guard = true;
+                }
+                if busy && widgets::button(ui, "中止", widgets::ButtonKind::Ghost, p, accent) {
+                    self.cancel_batch();
+                }
+            });
+
+            ui.add_space(10.0);
+            let status = self
+                .online_status
+                .clone()
+                .unwrap_or_else(|| "就绪".to_string());
+            ui.label(theme::rich(status, 10.8, p.text_dim));
+            ui.add_space(8.0);
+            let (cached_lyrics, mappings) = crate::online::cache_summary();
+            ui.add_space(8.0);
+            ui.label(theme::rich(
+                format!(
+                    "持久缓存：{cached_lyrics} 条歌词 / {mappings} 条人工映射（匹配窗口里可标记纯音乐或清除记忆）"
+                ),
+                10.2,
+                p.text_dim,
+            ));
+            if widgets::button(ui, "清空匹配缓存", widgets::ButtonKind::Ghost, p, accent) {
+                crate::online::clear_cache();
+                self.notify("匹配缓存与人工映射已清空");
+            }
+            ui.add_space(8.0);
+            ui.label(theme::rich(
+                "提示：整库匹配会自动跳过已配好封面和歌词的曲目；右键任意曲目可单独匹配",
+                10.2,
+                p.text_dim,
+            ));
+        });
+    }
+
+    // ---------------------------------------------------------------- 关于
+
+    fn section_about(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        widgets::card(ui, p, width, |ui| {
+            card_heading(ui, p, "关于", "");
+            ui.add_space(10.0);
+            ui.label(theme::rich(
+                format!("{APP_TITLE} · 本地音乐播放器 {VERSION}"),
+                13.0,
+                p.text,
+            ));
+            ui.label(theme::rich(
+                "Rust · egui/eframe · rodio · lofty · 图标与动效全部自绘；内置 Noto Sans SC（SIL OFL 1.1）",
+                11.0,
+                p.text_muted,
+            ));
+            ui.add_space(12.0);
+            for (keys, action) in [
+                ("空格", "播放 / 暂停"),
+                ("← →", "快退 / 快进 5 秒（按住 Shift 为 15 秒）"),
+                ("↑ ↓", "音量增减"),
+                ("Ctrl+F", "聚焦搜索框"),
+                ("Ctrl+N / P", "下一曲 / 上一曲"),
+                ("Ctrl+Q", "打开 / 收起播放队列"),
+                ("Ctrl+A", "批量选择模式下全选"),
+                ("Esc", "关闭浮层 / 退出播放页"),
+            ] {
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(p.card_active)
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.label(theme::rich(keys, 10.4, p.text_muted));
+                        });
+                    ui.label(theme::rich(action, 10.8, p.text_dim));
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(theme::rich(
+                format!("数据目录：{}", paths::data_dir().display()),
+                10.0,
+                p.text_dim,
+            ));
+            ui.label(theme::rich(
+                format!("同步资产：{}", paths::artwork_dir().display()),
+                10.0,
+                p.text_dim,
+            ));
+            ui.label(theme::rich(
+                format!("日志目录：{}", logging_dir().display()),
+                10.0,
+                p.text_dim,
+            ));
+        });
+    }
+}
+
+/// 设置卡片小标题
+fn card_heading(ui: &mut egui::Ui, p: Palette, title: &str, desc: &str) {
+    ui.label(theme::bold_text(title, 13.5, p.text));
+    if !desc.is_empty() {
+        ui.add_space(2.0);
+        ui.label(theme::rich(desc, 10.9, p.text_dim));
+    }
+}
+
+/// 开关行：左侧标题与说明，右侧开关。返回是否点击。
+fn switch_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    desc: &str,
+    value: bool,
+    p: Palette,
+    accent: Color32,
+) -> bool {
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - 58.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(text_w, 38.0), Layout::top_down(Align::Min), |ui| {
+            ui.add_space(1.0);
+            ui.label(theme::rich(title, 12.3, p.text));
+            if !desc.is_empty() {
+                ui.label(theme::rich(desc, 10.4, p.text_dim));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::switch(ui, value, p, accent) {
+                toggled = true;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    toggled
+}

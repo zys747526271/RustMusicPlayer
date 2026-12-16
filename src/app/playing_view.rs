@@ -1,0 +1,693 @@
+//! 全屏播放页。
+//!
+//! 进入方式：点击播放条左侧小封面，页面从播放条位置放大铺满整窗（小封面同时飞成
+//! 舞台大封面）；退出时点大封面或按 Esc，大封面沿原路缩回小封面。占满窗口后
+//! 左侧导航与底部播放条左段都不再出现，中段/右段控件继续复用播放栏的同一套。
+//!
+//! 布局：左侧大封面（四周是取自封面四边的呼吸光晕），右侧歌名 + 歌词。
+//! 不再有「歌词 / 队列」切换——播放页本身就是歌词页，队列换成底部的小浮层。
+
+use super::*;
+use crate::widgets;
+
+/// 曲目信息头（歌名 + 歌手）的绘制高度：标题 34 + 间距 2 + 副标题 20。
+const INFO_HEADER_H: f32 = 56.0;
+/// 信息头底边与封面顶边之间预留的美观间距。
+const INFO_COVER_GAP: f32 = 16.0;
+
+/// 宽屏下曲目信息头的顶边：让它的**底边**对齐封面顶边，并留出 INFO_COVER_GAP 间距。
+/// 上方空间不足时钳到舞台顶部，避免信息头被裁切。
+fn info_header_top(cover_top: f32, stage_top: f32) -> f32 {
+    (cover_top - INFO_COVER_GAP - INFO_HEADER_H).max(stage_top + 4.0)
+}
+
+/// 当前播放行的垂直锚点：宽屏对齐专辑封面中心线，窄屏（封面在上、歌词在下）保持歌词区中心。
+/// 结果钳制在歌词区内并上下各留一点余量，避免封面中心落在区外时当前行被裁剪。
+fn lyric_active_center_y(body: Rect, cover_center_y: Option<f32>) -> f32 {
+    let target = cover_center_y.unwrap_or_else(|| body.center().y);
+    let margin = (body.height() * 0.25).clamp(0.0, 24.0);
+    let lo = body.top() + margin;
+    let hi = body.bottom() - margin;
+    if lo > hi {
+        body.center().y
+    } else {
+        target.clamp(lo, hi)
+    }
+}
+
+impl MusicApp {
+    pub(super) fn draw_playing(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let p = self.p();
+        let accent = self.accent();
+        // 前后都放缓，避免早期版本「唰」一下铺满、收起时又猛地缩回。
+        let t = theme::ease_in_out(self.zoom.clamp(0.0, 1.0));
+
+        if self.zoom <= 0.0 {
+            return;
+        }
+        let from = if self.zoom_from.is_positive() {
+            self.zoom_from
+        } else {
+            Rect::from_center_size(full.center(), vec2(full.width() * 0.6, PLAYER_H))
+        };
+        let rect = lerp_rect(from, full, t);
+        let painter = ui.painter().with_clip_rect(rect);
+
+        // ---------------- 背景：极光 + 渐变
+        self.ensure_bar_colors();
+        let colors = self.theme_colors().map(|colors| colors.aurora).unwrap_or([
+            accent,
+            theme::mix(accent, Color32::WHITE, 0.35),
+            theme::mix(accent, Color32::from_rgb(60, 90, 220), 0.5),
+        ]);
+        let page_base = if self.dark() {
+            Color32::from_rgb(12, 13, 18)
+        } else {
+            Color32::from_rgb(244, 246, 250)
+        };
+        // 底色从播放条的 panel 平滑过渡到播放页底色，交接帧颜色完全连续；
+        // 时钟与强度不再另算一套，展开时看到的就是同一团极光在长大。
+        let base = theme::mix(p.panel, page_base, t);
+        painter.rect_filled(rect, (1.0 - t) * theme::RADIUS_BAR, base);
+        let aurora_intensity = self.aurora_intensity();
+        if self.aurora_progress < 1.0 {
+            theme::aurora_transition(
+                &painter,
+                rect,
+                ((1.0 - t) * theme::RADIUS_BAR) as u8,
+                base,
+                &self.aurora_from,
+                &self.aurora_to,
+                self.clock,
+                aurora_intensity,
+                self.dark(),
+                self.aurora_progress,
+                self.aurora_dir,
+                self.config.aurora_converge,
+            );
+        } else {
+            theme::aurora(
+                &painter,
+                rect,
+                ((1.0 - t) * theme::RADIUS_BAR) as u8,
+                base,
+                &colors,
+                self.clock,
+                aurora_intensity,
+                self.dark(),
+            );
+        }
+        let Some(index) = self.current else {
+            widgets::empty_state(
+                ui,
+                Icon::MusicNote,
+                "还没有播放任何歌曲",
+                "回到曲库，双击任意曲目即可开始播放",
+                p,
+                accent,
+            );
+            return;
+        };
+
+        // 内容用矩形插值缩放（1-zoom 时四周多留 40px），形成放大镜头的观感
+        let content = rect.shrink((1.0 - t) * 42.0);
+        let safe = Rect::from_min_max(
+            pos2(content.left() + 52.0, content.top() + TITLEBAR_H + 14.0),
+            pos2(content.right() - 52.0, content.bottom() - 22.0),
+        );
+        // 动画早期舞台还没成型，但封面必须已经在飞：放宽到极小尺寸才放弃，
+        // 否则会出现「小封面消失一拍、大封面才出现」的闪断。
+        if safe.width() < 40.0 || safe.height() < 40.0 {
+            return;
+        }
+        // 底部控制区必须与主页播放条使用完全相同的矩形：从窗口内缩 GAP、高 PLAYER_H。
+        // 不能再用 safe 内缩推导（左右各多缩 42px、顶部抬高 18px），那样切到播放页
+        // 时进度条 / 音量 / 按钮会整体错位，产生明显视觉跳变。
+        let bar = Rect::from_min_size(
+            pos2(full.left() + GAP, full.bottom() - GAP - PLAYER_H),
+            vec2(full.width() - GAP * 2.0, PLAYER_H),
+        );
+        let stage = Rect::from_min_max(safe.min, pos2(safe.right(), bar.top() - 8.0));
+
+        // 播放条小封面的真实位置，与 draw_bar_info 中的封面矩形完全一致。
+        // 舞台大封面从这里起飞、收起时缩回这里，交接帧的位置与尺寸都严丝合缝。
+        let player_cover = Rect::from_center_size(
+            pos2(bar.left() + 14.0 + 29.0, bar.center().y),
+            Vec2::splat(56.0),
+        );
+        self.draw_stage(ui, stage, index, t, player_cover);
+        // 底栏由 draw_playing_bar 在最外层统一绘制一次，
+        // 不与主页播放条重复叠绘，避免按钮在展开/收起时闪烁或消失。
+
+        // 收起末段不再压暗，否则封面缩回小图的最后一瞬会先变暗、切回主页再突然变亮。
+        if t > 0.12 && t < 0.99 {
+            painter.rect_filled(
+                rect,
+                ((1.0 - t) * theme::RADIUS_BAR) as u8,
+                theme::with_alpha(base, ((1.0 - t) * 120.0) as u8),
+            );
+        }
+    }
+
+    /// 舞台：左侧大封面 + 四周呼吸光晕，右侧曲目信息与歌词
+    fn draw_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        stage: Rect,
+        index: usize,
+        t: f32,
+        from_cover: Rect,
+    ) {
+        let p = self.p();
+        let accent = self.accent();
+        // QQ 音乐式布局：宽窗口左侧大封面 + 右侧「标题 / 歌词」竖排，
+        // 两者作为一组在舞台内垂直居中；窄窗口退回上下排，保证缩放时都可用。
+        let wide = stage.width() > stage.height() * 1.15;
+        let (cover_rect, info_rect, info_top) = if wide {
+            let cover = (stage.height() * 0.58)
+                .min(stage.width() * 0.34)
+                .clamp(180.0, 540.0)
+                * (0.94 + 0.06 * t);
+
+            // 封面沿用上一版的分组定位，位置保持不变。
+            let stage_cx = stage.center().x;
+            let mut col_w = (stage.width() * 0.33).clamp(300.0, 500.0);
+            let gap = (stage.width() * 0.09).clamp(64.0, 150.0);
+            let max_group = (stage.width() - 88.0).max(320.0);
+            col_w = col_w.min((max_group - cover - gap).max(220.0));
+            let group_w = cover + gap + col_w;
+            let group_left = stage_cx - group_w / 2.0;
+            let cover_rect = Rect::from_center_size(
+                pos2(group_left + cover / 2.0, stage.center().y),
+                Vec2::splat(cover),
+            );
+
+            // 中间空白区域本身在舞台内居中：歌词左边取封面右边关于舞台中心的
+            // 镜像点，于是「封面右边 → 中心」与「中心 → 歌词左边」等宽。
+            // 保底 gap 防止窄窗口把空白压没，右边界防止歌词列溢出舞台。
+            let col_left = (stage_cx + (stage_cx - cover_rect.right()))
+                .max(cover_rect.right() + gap)
+                .min(stage.right() - col_w);
+
+            // 右栏信息头（歌名 + 歌手）：底边对齐封面顶边并留出美观间距。
+            // 歌词区仍从封面顶边略下开始，不随信息头一起上移。
+            let header_top = info_header_top(cover_rect.top(), stage.top());
+            let body_top = cover_rect.top() + 2.0;
+            let info = Rect::from_min_max(
+                pos2(col_left, body_top),
+                pos2(col_left + col_w, stage.bottom() - 6.0),
+            );
+            (cover_rect, info, header_top)
+        } else {
+            let cover = (stage.width() * 0.5)
+                .min(stage.height() * 0.42)
+                .clamp(120.0, 320.0);
+            let cover_rect = Rect::from_center_size(
+                pos2(stage.center().x, stage.top() + cover * 0.6),
+                Vec2::splat(cover),
+            );
+            let info = Rect::from_min_max(
+                pos2(stage.left() + 14.0, cover_rect.bottom() + 18.0),
+                pos2(stage.right() - 14.0, stage.bottom()),
+            );
+            let header_top = info.top();
+            (cover_rect, info, header_top)
+        };
+
+        // 不再给封面加矩形投影：叠在极光上会显出一个「限制框」，整窗背景应连续。
+        // 只保留从封面四边延伸出去、外缘完全透明的彩色光晕。
+
+        // 封面飞行：舞台布局仍按目标位置算，歌词区不会跟着抖；
+        // 只有封面与光晕从播放条小图插值放大，收起时沿原路缩回。
+        let drawn_cover = lerp_rect(from_cover, cover_rect, t);
+        if let Some(colors) = self.theme_colors() {
+            // 不裁到 stage：光晕被 stage 边界切掉会在左上留下一块突兀的灰色矩形
+            theme::edge_glow(
+                ui.painter(),
+                drawn_cover,
+                &colors.glow,
+                self.clock,
+                (0.55 + 0.45 * self.aurora).min(1.0),
+                self.dark(),
+            );
+        } else {
+            theme::radial_glow(
+                ui.painter(),
+                drawn_cover.center(),
+                drawn_cover.width() * (0.74 + 0.05 * (self.clock * 0.8).sin()),
+                if self.dark() {
+                    accent
+                } else {
+                    theme::mix(accent, Color32::BLACK, 0.25)
+                },
+            );
+        }
+        self.draw_cover(ui, drawn_cover, index, (10.0 + 6.0 * t) as u8);
+        // 封面只负责飞行，不承载收起点击；收起按钮与曲目信息留在底栏原位。
+
+        if info_rect.width() < 140.0 || info_rect.height() < 60.0 {
+            return;
+        }
+        let title = self.track_title(index);
+        let artist = self.track_artist(index);
+        let album = self.tracks[index].album.clone();
+
+        // 信息头（歌名 + 歌手）用独立顶边：宽屏下整体位于封面上方、底边对齐封面顶边。
+        // 歌词仍用 info_rect.top() 起排，位置与改动前一致。
+        let title_rect = Rect::from_min_size(
+            pos2(info_rect.left(), info_top),
+            vec2(info_rect.width(), 34.0),
+        );
+        theme::text_aligned(
+            ui.painter(),
+            ui,
+            title_rect,
+            &title,
+            25.0,
+            true,
+            self.on_media(),
+            egui::Align2::LEFT_CENTER,
+        );
+        // 副标题拆成两个独立链接：播放页里也能点歌手 / 专辑跳到对应分类页。
+        // 点击只记录意图（queue_detail），下一帧再切换集合，避免绘制中重建列表。
+        let meta_top = info_top + 36.0;
+        let meta_color = theme::with_alpha(self.on_media_muted(), 240);
+        let artist_text = if artist.trim().is_empty() {
+            "未知艺术家"
+        } else {
+            artist.as_str()
+        };
+        let album_text = if album.trim().is_empty() {
+            "未知专辑"
+        } else {
+            album.as_str()
+        };
+        let artist_w =
+            theme::single_line(ui, artist_text, crate::fonts::font(13.0, false), meta_color)
+                .size()
+                .x
+                .min(info_rect.width());
+        let sep = " · ";
+        let sep_w = if album.trim().is_empty() {
+            0.0
+        } else {
+            theme::single_line(ui, sep, crate::fonts::font(13.0, false), meta_color)
+                .size()
+                .x
+        };
+        let artist_rect = Rect::from_min_size(
+            pos2(info_rect.left(), meta_top),
+            vec2((artist_w + 6.0).min(info_rect.width()), 20.0),
+        );
+        let artist_link = ui
+            .interact(
+                artist_rect,
+                ui.scope_id().with(("playing_artist", index)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("查看该歌手的全部歌曲");
+        if artist_link.hovered() {
+            ui.painter()
+                .rect_filled(artist_rect, theme::RADIUS_SM, p.hover_wash());
+        }
+        theme::text_in(
+            ui.painter(),
+            ui,
+            artist_rect.shrink2(vec2(3.0, 0.0)),
+            artist_text,
+            13.0,
+            if artist_link.hovered() {
+                self.on_media()
+            } else {
+                meta_color
+            },
+        );
+        if !album.trim().is_empty() {
+            let sep_rect = Rect::from_min_size(
+                pos2(info_rect.left() + artist_w, meta_top),
+                vec2(sep_w, 20.0),
+            );
+            theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
+            let album_rect = Rect::from_min_size(
+                pos2(info_rect.left() + artist_w + sep_w, meta_top),
+                vec2((info_rect.width() - artist_w - sep_w).max(0.0), 20.0),
+            );
+            if album_rect.width() > 8.0 {
+                let album_link = ui
+                    .interact(
+                        album_rect,
+                        ui.scope_id().with(("playing_album", index)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("查看该专辑");
+                if album_link.hovered() {
+                    ui.painter()
+                        .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
+                }
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    album_rect.shrink2(vec2(3.0, 0.0)),
+                    album_text,
+                    13.0,
+                    if album_link.hovered() {
+                        self.on_media()
+                    } else {
+                        meta_color
+                    },
+                );
+                if album_link.clicked() {
+                    self.queue_detail(DetailKind::Album, album_text);
+                }
+            }
+        }
+        if artist_link.clicked() {
+            self.queue_detail(DetailKind::Artist, artist_text);
+        }
+
+        // 歌词区：整块占满剩余高度
+        let body = Rect::from_min_max(
+            pos2(info_rect.left(), info_rect.top() + 62.0),
+            info_rect.max,
+        );
+        if body.height() > 60.0 {
+            // 宽屏：当前播放行对齐专辑封面中心线；窄屏：封面在上、歌词在下，保持歌词区中心。
+            let cover_center = if wide {
+                Some(cover_rect.center().y)
+            } else {
+                None
+            };
+            let active_y = lyric_active_center_y(body, cover_center);
+            self.draw_lyrics_page(ui, body, index, active_y);
+        }
+    }
+
+    /// 播放页歌词：当前行居中放大并逐字染色，上下渐隐。
+    /// `active_y`：当前播放行的垂直锚点（宽屏为专辑封面中心线）。
+    fn draw_lyrics_page(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize, active_y: f32) {
+        let p = self.p();
+        // 歌词颜色 / 字号 / 字重可在右键设置窗口调整，配置为空时用默认值。
+        // 扫色走统一解析，与播放条完全一致（见 MusicApp::sing_color）。
+        self.ensure_bar_colors();
+        let sing_color = self.sing_color();
+        // 底色按主题解析：浅色主题自动用深墨字，深色主题用浅灰字，避免浅灰底糊在浅背景上。
+        // 空配置走 auto；与设置窗口预览共用同一解析，所见即所得。
+        // 底色恒有值（空配置走 auto），不再是 Option；下面两处直接取用即可。
+        let custom_base = theme::resolve_lyric_base(&self.config.lyric_base_color, self.dark());
+        let on_media = self.on_media();
+        let font_scale = self.config.lyric_font_scale.clamp(0.7, 1.6);
+        let lyric_bold = self.config.lyric_bold;
+        let blur_others = self.config.lyric_blur_others;
+        let blur_strength = self.config.lyric_blur_strength.clamp(0.0, 1.0);
+
+        // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「歌词样式设置」。
+        // 直接检测右键按下位置，避免被后续逐行 interact 抢走 context_menu。
+        // 队列等浮层盖在歌词上方时，右键由浮层自己的菜单处理，不再误开歌词菜单。
+        let menu_pos = ui.input(|i| {
+            if i.pointer.secondary_clicked() {
+                i.pointer
+                    .interact_pos()
+                    .filter(|pos| rect.contains(*pos) && !self.pointer_in_overlay(*pos))
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = menu_pos {
+            self.lyric_ctx_menu = Some(pos);
+        }
+        // 歌词区整体的悬停命中（让右键区域有反馈，但不抢逐行点击）
+        let _lyrics_area = ui.interact(rect, Id::unique("lyrics_area_hit"), Sense::hover());
+
+        if self.tracks[index].lyrics.is_empty() {
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(rect.min, vec2(rect.width(), 26.0)),
+                "这首歌还没有歌词",
+                13.5,
+                self.on_media(),
+            );
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(
+                    pos2(rect.left(), rect.top() + 28.0),
+                    vec2(rect.width(), 20.0),
+                ),
+                "右键歌词 → 在线匹配 → 歌词，或把同名 .lrc 放到音频旁边",
+                11.2,
+                theme::with_alpha(self.on_media_muted(), 210),
+            );
+            return;
+        }
+
+        // 行高与字号跟随窗口：大窗口不再卡在 58px 行高 / 22px 字的上限
+        let line_h = (rect.height() / 8.2).clamp(34.0, 84.0);
+        let center_y = active_y;
+        let pos = self.lyric_pos;
+        // 借用歌词而非整表克隆：每帧复制几百行（每行含 String 与逐字时间轴）
+        // 是持续的堆分配开销。绘制期间不再改动 self，借用即可覆盖整段。
+        let lines = &self.tracks[index].lyrics;
+        let painter = ui.painter().with_clip_rect(rect);
+        let half_rows = (rect.height() / 2.0 / line_h).ceil() + 1.0;
+        let first = ((pos - half_rows).floor().max(0.0)) as usize;
+        let last = ((pos + half_rows).ceil() as usize + 1).min(lines.len());
+        let mut seek: Option<Duration> = None;
+
+        // 当前播放时刻（含歌词偏移），用于逐字时间轴命中判断
+        let lyric_pos_secs = {
+            let offset = self.config.lyric_offset;
+            self.seek_secs.max(0.0) + offset
+        };
+        let now = Duration::from_secs_f32(lyric_pos_secs.max(0.0));
+        // 当前行必须按真实时间取，不能用平滑的 lyric_pos：拖动进度时平滑值还在
+        // 半路，会让「高亮行」与「扫色进度」错开一行，看起来像整行忽然变色。
+        let active_line = lyrics::active_index(lines, now).unwrap_or(0);
+
+        for i in first..last {
+            let delta = i as f32 - pos;
+            let y = center_y + delta * line_h;
+            if y < rect.top() - line_h || y > rect.bottom() + line_h {
+                continue;
+            }
+            let distance = delta.abs();
+            // QQ 音乐式渐隐：越远离当前行越淡，未播放（下方）与已播放（上方）都渐隐。
+            let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
+            let is_active = i == active_line;
+            // 靠近上下边缘的行淡出（比画一条遮罩矩形更干净，浅色主题也不会出现白块）
+            let edge = ((y - rect.top()) / 76.0)
+                .min((rect.bottom() - y) / 76.0)
+                .clamp(0.0, 1.0);
+            // 视图模型统一决定字号、景深虚化与透明度：当前行明显更大更清晰，
+            // 上下行按距离平滑缩小、变糊、变淡，滚动时层次一眼可见。
+            let base_size = lyrics::view::font_size(line_h, distance, is_active, font_scale);
+            // 长句按可用宽度自适应字号，保证一整行完整显示而不是被裁掉或加省略号。
+            let size = theme::fitted_size(
+                ui,
+                &lines[i].text,
+                base_size,
+                rect.width() - 14.0,
+                if is_active { 0.62 } else { 0.52 },
+            );
+            let frosted = blur_others && blur_strength > 0.0 && !is_active;
+            let (view_alpha, view_blur) =
+                lyrics::view::visibility(distance, edge, blur_strength, is_active);
+            let row_blur = if frosted { view_blur } else { 0.0 };
+            let alpha_float = if frosted {
+                view_alpha
+            } else if is_active {
+                edge
+            } else {
+                edge * (0.30 + 0.70 * fade) * if blur_others { 0.62 } else { 1.0 }
+            };
+            let alpha = (alpha_float * 255.0).clamp(0.0, 255.0) as u8;
+            let base_color = if !is_active && blur_others && !frosted {
+                theme::mix(custom_base, on_media, 0.35)
+            } else {
+                custom_base
+            };
+            let color = theme::with_alpha(base_color, alpha);
+
+            // 只有真正可见的歌词行才接收点击。上下淡出的行（edge≈0）过去仍有
+            // 透明命中区，会盖住曲目信息和底部控制栏，点空白也能触发歌词跳转。
+            let hit = Rect::from_center_size(
+                pos2(rect.center().x, y),
+                vec2(rect.width() - 6.0, line_h - 6.0),
+            )
+            .intersect(rect);
+            if edge > 0.05 && fade > 0.05 && hit.is_positive() {
+                let response = ui
+                    .interact(hit, ui.scope_id().with(("lyric", i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if response.hovered() && !is_active {
+                    painter.rect_filled(hit, theme::RADIUS_SM, p.hover_wash());
+                }
+                if response.clicked() {
+                    seek = Some(lines[i].time);
+                }
+            }
+
+            if is_active {
+                let region = Rect::from_center_size(
+                    pos2(rect.center().x, y),
+                    vec2(rect.width() - 10.0, line_h),
+                );
+                let base = theme::with_alpha(custom_base, 235);
+                // 当前行背后一层极淡的光晕：在极光背景上把「正在唱哪一句」一眼标出来，
+                // 透明度很低，不会盖住背景颜色，也不会影响文字对比度。
+                let glow_alpha = if self.dark() { 22 } else { 14 };
+                painter.rect_filled(
+                    region,
+                    theme::RADIUS_SM,
+                    theme::with_alpha(sing_color, glow_alpha),
+                );
+                // 有逐字时间轴走 KTV 逐字染色；普通 LRC 没有逐字轴时，
+                // 用行内进度做「从左到右逐渐染色」的扫光，而不是整行一下变红。
+                if let Some(progress) = lyrics::word_progress(&lines[i], now) {
+                    theme::karaoke_words(
+                        &painter,
+                        ui,
+                        region,
+                        &lines[i].text,
+                        size,
+                        base,
+                        sing_color,
+                        progress,
+                        true,
+                        lyric_bold,
+                    );
+                } else {
+                    let end = lines
+                        .get(i + 1)
+                        .map(|next| next.time)
+                        .unwrap_or(lines[i].time + Duration::from_secs(4));
+                    let span = end.saturating_sub(lines[i].time).as_secs_f32().max(0.4);
+                    let sweep =
+                        (now.saturating_sub(lines[i].time).as_secs_f32() / span).clamp(0.0, 1.0);
+                    theme::karaoke(
+                        &painter,
+                        ui,
+                        region,
+                        &lines[i].text,
+                        size,
+                        base,
+                        sing_color,
+                        sweep,
+                        0.0,
+                        lyric_bold,
+                    );
+                }
+            } else {
+                // 完整显示，不再用省略号截断；字号已在上面按可用宽度自适应缩小。
+                // 非当前行开启虚化时走整行毛玻璃绘制（高斯偏移叠加 + 磨砂底板）。
+                if frosted {
+                    let line_rect = Rect::from_center_size(
+                        pos2(rect.center().x, y),
+                        vec2(rect.width() - 6.0, line_h),
+                    );
+                    theme::frosted_line(
+                        &painter,
+                        ui,
+                        line_rect,
+                        &lines[i].text,
+                        crate::fonts::font(size, lyric_bold && is_active),
+                        color,
+                        row_blur,
+                    );
+                } else {
+                    let galley = theme::single_line(
+                        ui,
+                        &lines[i].text,
+                        crate::fonts::font(size, lyric_bold && is_active),
+                        color,
+                    );
+                    let y0 = y - galley.size().y / 2.0 + size * 0.045;
+                    painter.galley(pos2(rect.left(), y0), galley, color);
+                }
+            }
+        }
+
+        if let Some(position) = seek {
+            self.pending_seek = Some(position);
+            self.seek_secs = position.as_secs_f32();
+        }
+    }
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    Rect::from_min_max(
+        pos2(mix(a.left(), b.left()), mix(a.top(), b.top())),
+        pos2(mix(a.right(), b.right()), mix(a.bottom(), b.bottom())),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y};
+    use crate::egui::{Rect, pos2};
+
+    #[test]
+    fn cover_flight_start_and_end_match_both_covers() {
+        // t=0 必须正好是播放条小封面，t=1 必须正好是舞台大封面，
+        // 这样展开起飞与收起落位都不会出现尺寸或位置跳变。
+        let small = Rect::from_center_size(pos2(43.0, 700.0), crate::egui::vec2(56.0, 56.0));
+        let large = Rect::from_center_size(pos2(300.0, 300.0), crate::egui::vec2(400.0, 400.0));
+        assert_eq!(lerp_rect(small, large, 0.0), small);
+        assert_eq!(lerp_rect(small, large, 1.0), large);
+        let mid = lerp_rect(small, large, 0.5);
+        assert!(mid.width() > small.width() && mid.width() < large.width());
+    }
+
+    #[test]
+    fn info_header_bottom_aligns_cover_top_with_gap() {
+        let cover_top = 300.0;
+        let top = info_header_top(cover_top, 40.0);
+        // 信息头顶边 = 封面顶边 - 间距 - 块高
+        assert!((top - (cover_top - INFO_COVER_GAP - INFO_HEADER_H)).abs() < 0.001);
+        // 块底边 = 封面顶边 - 间距，即底边对齐封面顶边并留有间距
+        let bottom = top + INFO_HEADER_H;
+        assert!((bottom - (cover_top - INFO_COVER_GAP)).abs() < 0.001);
+        assert!((cover_top - bottom - INFO_COVER_GAP).abs() < 0.001);
+    }
+
+    #[test]
+    fn info_header_clamps_to_stage_top() {
+        // 封面顶边离舞台上沿过近时，信息头不越过舞台上沿
+        let top = info_header_top(50.0, 40.0);
+        assert!(top >= 44.0, "信息头顶边不应越过舞台上沿，实际 {top}");
+    }
+
+    #[test]
+    fn lyric_active_line_aligns_cover_center() {
+        let body = Rect::from_min_max(pos2(0.0, 100.0), pos2(400.0, 600.0));
+        let cover_center = 250.0;
+        let y = lyric_active_center_y(body, Some(cover_center));
+        assert!(
+            (y - cover_center).abs() < 0.001,
+            "当前行应对齐封面中心线，实际 {y}"
+        );
+    }
+
+    #[test]
+    fn lyric_active_line_falls_back_to_body_center_when_narrow() {
+        // 窄屏无封面中心锚点，退回歌词区中心
+        let body = Rect::from_min_max(pos2(0.0, 100.0), pos2(400.0, 600.0));
+        let y = lyric_active_center_y(body, None);
+        assert!(
+            (y - body.center().y).abs() < 0.001,
+            "窄屏应保持歌词区中心，实际 {y}"
+        );
+    }
+
+    #[test]
+    fn lyric_active_line_clamps_inside_body() {
+        let body = Rect::from_min_max(pos2(0.0, 100.0), pos2(400.0, 180.0));
+        // 封面中心落在歌词区上方很多，仍被钳制在区内（含 margin）
+        let y = lyric_active_center_y(body, Some(-500.0));
+        assert!(y >= body.top(), "当前行不得越出歌词区顶部，实际 {y}");
+        assert!(y <= body.bottom(), "当前行不得越出歌词区底部，实际 {y}");
+    }
+}
