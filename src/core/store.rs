@@ -87,12 +87,19 @@ impl Store {
     }
 
     pub fn load() -> Self {
-        if let Ok(text) = std::fs::read_to_string(Self::path()) {
-            if let Ok(mut store) = toml::from_str::<Store>(&text) {
-                store.relocate_to_current_root();
-                return store;
+        let path = Self::path();
+        if let Some(text) = crate::persist::read_text(&path) {
+            match toml::from_str::<Store>(&text) {
+                Ok(mut store) => {
+                    store.relocate_to_current_root();
+                    return store;
+                }
+                Err(reason) => {
+                    // 先隔离损坏原文，避免下次 save 直接覆盖掉可恢复的收藏 / 自建列表。
+                    tracing::error!(error = %reason, "library.toml 解析失败，使用空资料");
+                    crate::persist::quarantine(&path);
+                }
             }
-            tracing::warn!("library.toml 解析失败，使用空资料");
         }
         Self::migrate_favorites()
     }
@@ -157,9 +164,6 @@ impl Store {
 
     pub fn save(&self) {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         // 与 config 同样：内存保持绝对路径，落盘时应用内路径压成相对路径。
         let root = paths::app_root();
         let mut out = self.clone();
@@ -174,7 +178,7 @@ impl Store {
         out.saved_root = Some(root);
         match toml::to_string_pretty(&out) {
             Ok(text) => {
-                if let Err(reason) = std::fs::write(&path, text) {
+                if let Err(reason) = crate::persist::write_atomic(&path, &text) {
                     tracing::error!(error = %reason, "写入 library.toml 失败");
                 }
             }

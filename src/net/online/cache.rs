@@ -120,7 +120,7 @@ fn now_secs() -> u64 {
 }
 
 fn load(path: &Path) -> CacheFile {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = crate::persist::read_text(path) else {
         return CacheFile::default();
     };
     match toml::from_str::<CacheFile>(&text) {
@@ -130,6 +130,7 @@ fn load(path: &Path) -> CacheFile {
         }
         Err(reason) => {
             tracing::warn!(error = %reason, "匹配缓存解析失败，将重新建立");
+            crate::persist::quarantine(path);
             CacheFile::default()
         }
     }
@@ -170,24 +171,12 @@ impl Store {
         let Some(target) = self.path.as_ref() else {
             return;
         };
-        let Some(parent) = target.parent() else {
-            return;
-        };
-        if let Err(reason) = std::fs::create_dir_all(parent) {
-            tracing::warn!(error = %reason, "创建匹配缓存目录失败");
-            return;
-        }
-        let temp = target.with_extension("toml.tmp");
         let mut out = data.clone();
         out.version = CACHE_VERSION;
         match toml::to_string_pretty(&out) {
             Ok(text) => {
-                if let Err(reason) = std::fs::write(&temp, text) {
+                if let Err(reason) = crate::persist::write_atomic(target, &text) {
                     tracing::warn!(error = %reason, "写入匹配缓存失败");
-                    return;
-                }
-                if let Err(reason) = std::fs::rename(&temp, target) {
-                    tracing::warn!(error = %reason, "替换匹配缓存失败");
                 }
             }
             Err(reason) => tracing::warn!(error = %reason, "序列化匹配缓存失败"),

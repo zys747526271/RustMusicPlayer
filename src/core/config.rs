@@ -217,10 +217,18 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+        let path = Self::path();
+        let Some(text) = crate::persist::read_text(&path) else {
             return Self::default();
         };
-        let mut config: Config = toml::from_str(&text).unwrap_or_default();
+        let mut config: Config = match toml::from_str(&text) {
+            Ok(config) => config,
+            Err(reason) => {
+                tracing::error!(error = %reason, "config.toml 解析失败，使用默认配置");
+                crate::persist::quarantine(&path);
+                Self::default()
+            }
+        };
         config.relocate_to_current_root();
         config
     }
@@ -268,9 +276,6 @@ impl Config {
 
     pub fn save(&self) {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         // 内存里始终用绝对路径；落盘时应用内的压成相对路径，文件夹可直接整体搬走。
         let root = paths::app_root();
         let mut out = self.clone();
@@ -282,8 +287,13 @@ impl Config {
             .map(|entry| paths::portable_str(entry, &root))
             .collect();
         out.saved_root = Some(root);
-        if let Ok(text) = toml::to_string_pretty(&out) {
-            let _ = std::fs::write(path, text);
+        match toml::to_string_pretty(&out) {
+            Ok(text) => {
+                if let Err(reason) = crate::persist::write_atomic(&path, &text) {
+                    tracing::error!(error = %reason, "写入 config.toml 失败");
+                }
+            }
+            Err(reason) => tracing::error!(error = %reason, "序列化 config.toml 失败"),
         }
     }
 }
