@@ -6,20 +6,24 @@
 
 ## 运行
 
-**测试启动（推荐，当前处于调试阶段）：**
+**测试启动（推荐，调试阶段）：**
 
 ```bat
-run-dev.bat
+dev.bat run
 ```
 
-该脚本会先构建 debug 版本再启动，无需生成发布版。适合后续边调试边改。
+`dev.bat` 把可移植 Rust/MinGW 工具链注入 PATH 后，把参数原样交给 `cargo`，
+所以 `dev.bat <cargo 子命令>` 都可用，无需另装 Rust。
 
 **其他命令：**
 
 ```bat
-dev.bat test        :: 运行单元测试（170 项）
-dev.bat run         :: 仅构建并运行 debug 版
+dev.bat test                       :: 运行全部单元测试
+dev.bat build --release            :: 构建发布版
+dev.bat fmt && dev.bat clippy      :: 格式与 lint 检查
 ```
+
+发布版可执行文件位于 `target\release\rust_music_player.exe`；复制整个文件夹到任意位置即可独立运行。
 
 工具链、依赖缓存、构建产物全部位于 D 盘，不写入 C 盘：
 
