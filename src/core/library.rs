@@ -4,7 +4,7 @@ use crate::lyrics::{self, LyricLine};
 use crate::md5;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::Accessor;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -410,22 +410,29 @@ fn cover_relevance(audio_stem: &str, name: &str) -> i32 {
 ///
 /// 这是为「导入文件夹可能存在文件夹嵌套」预留的扩展点：候选规则集中在这里，
 /// 以后要支持 `lyrics/` `artwork/` 之类的子目录，只改本函数，导入主流程不用动。
+#[cfg(test)]
 pub fn find_sidecars(audio: &Path, search_root: &Path) -> Sidecars {
+    let mut files = Vec::new();
+    collect_media(search_root, &mut files);
+    find_sidecars_in(audio, &files)
+}
+
+/// 从**已收集好的候选文件列表**里为某首歌挑歌词 / 封面。
+///
+/// 导入整批时只遍历一次目录树，然后每首歌复用这份列表，避免 O(n²) 重扫。
+/// `files` 需已排序（调用方 `collect_media` 后 `sort`）。
+fn find_sidecars_in(audio: &Path, files: &[PathBuf]) -> Sidecars {
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let audio_dir = audio.parent().unwrap_or(search_root);
+    let audio_dir = audio.parent().unwrap_or_else(|| Path::new(""));
     let mut result = Sidecars::default();
     let mut lrc_best = None;
     let mut cover_best = None;
 
-    let mut files = Vec::new();
-    collect_media(search_root, &mut files);
-    files.sort();
-
     for path in files {
-        if is_audio(&path) {
+        if is_audio(path) {
             continue;
         }
         let ext = path
@@ -461,7 +468,7 @@ pub fn find_sidecars(audio: &Path, search_root: &Path) -> Sidecars {
                 score += 20;
             }
             if lrc_best.as_ref().is_none_or(|(s, _)| score > *s)
-                && let Ok(bytes) = fs::read(&path)
+                && let Ok(bytes) = fs::read(path)
                 && !bytes.is_empty()
             {
                 lrc_best = Some((score, bytes));
@@ -479,7 +486,7 @@ pub fn find_sidecars(audio: &Path, search_root: &Path) -> Sidecars {
                 score += 20;
             }
             if cover_best.as_ref().is_none_or(|(s, _)| score > *s)
-                && let Ok(bytes) = fs::read(&path)
+                && let Ok(bytes) = fs::read(path)
                 && !bytes.is_empty()
             {
                 cover_best = Some((score, bytes));
@@ -520,15 +527,26 @@ pub fn import(sources: &[PathBuf], dest: &Path, mode: ImportMode) -> ImportRepor
     // 同时记住每个媒体的「导入根」：文件夹导入时是那个文件夹，
     // 单文件导入时是文件所在目录。find_sidecars 据此在整个子树里找歌词 / 封面。
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // 每个导入根只遍历一次目录树；同一根下的所有歌曲共用这份候选列表找歌词 / 封面。
+    let mut sidecar_cache: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for source in sources {
         if source.is_dir() {
             let root = source.clone();
             let mut found = Vec::new();
-            collect_media(source, &mut found);
+            collect_media(&root, &mut found);
+            found.sort();
+            sidecar_cache.insert(root.clone(), found.clone());
             files.extend(found.into_iter().map(|f| (f, root.clone())));
         } else if is_media(source) {
             let root = source.parent().unwrap_or(source).to_path_buf();
-            files.push((source.clone(), root));
+            files.push((source.clone(), root.clone()));
+            sidecar_cache.entry(root.clone()).or_insert_with(|| {
+                let mut found = Vec::new();
+                // 与原 find_sidecars 一致：单文件导入时在其父目录下找同名歌词 / 封面。
+                collect_media(&root, &mut found);
+                found.sort();
+                found
+            });
         }
     }
 
@@ -569,8 +587,12 @@ pub fn import(sources: &[PathBuf], dest: &Path, mode: ImportMode) -> ImportRepor
             continue;
         };
 
-        // 嵌套目录里的歌词 / 封面：在整个导入根下搜索（预留的扩展点）
-        let sidecars = find_sidecars(&file, &source_root);
+        // 复用本导入根一次性收集的候选列表，避免每首歌都重扫整棵目录树。
+        let candidates = sidecar_cache
+            .get(&source_root)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let sidecars = find_sidecars_in(&file, candidates);
 
         if let Err(reason) = fs::copy(&file, &target) {
             tracing::warn!(from = %file.display(), error = %reason, "导入文件失败");

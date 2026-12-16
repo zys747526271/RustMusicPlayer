@@ -109,25 +109,37 @@ mod tests {
 
     #[test]
     fn writes_log_file_to_disk() {
-        init();
+        // 用独立 subscriber + 临时目录自检，绝不调用全局 init()，
+        // 避免污染仓库真实 logs/ 或与并行测试争抢全局 subscriber。
+        let dir = std::env::temp_dir().join(format!("rmp_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("selftest")
+            .filename_suffix("log")
+            .build(&dir)
+            .expect("临时日志 appender 应可创建");
         const MARKER: &str = "selftest_marker_verify_disk_flush";
-        tracing::info!(marker = MARKER, "日志落盘自检");
-
-        let found = std::fs::read_dir(log_dir())
-            .expect("logs 目录应可读取")
+        {
+            let subscriber = tracing_subscriber::registry().with(
+                fmt::layer()
+                    .with_writer(appender)
+                    .with_timer(LocalTimer)
+                    .with_ansi(false),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(marker = MARKER, "日志落盘自检");
+            });
+        }
+        let found = std::fs::read_dir(&dir)
+            .expect("临时 logs 目录应可读取")
             .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .map(|ext| ext == "log")
-                    .unwrap_or(false)
-            })
             .any(|entry| {
                 std::fs::read_to_string(entry.path())
                     .map(|text| text.contains(MARKER))
                     .unwrap_or(false)
             });
-        assert!(found, "日志事件未写入 logs 目录下的任何 .log 文件");
+        assert!(found, "日志事件未写入临时目录下的 .log 文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
