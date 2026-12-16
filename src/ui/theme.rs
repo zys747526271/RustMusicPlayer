@@ -642,11 +642,6 @@ pub fn ease_in_out(t: f32) -> f32 {
     }
 }
 
-/// 缓出：四面汇聚时用，光团迅速起步后缓缓落位。
-pub fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
-}
-
 /// 横向切换的入场距离（相对区域宽度）。小于 1 让光团在区域边缘内缓缓聚拢，
 /// 而不是整屏横扫。
 pub const AURORA_TRAVEL_RATIO: f32 = 0.92;
@@ -662,9 +657,6 @@ pub fn slide_offsets(progress: f32, direction: i8, width: f32) -> (f32, f32) {
         (-travel * p, travel * (1.0 - p))
     }
 }
-
-/// 四面汇聚的四个入口：上 / 右 / 下 / 左。
-const AURORA_ENTRY: [(f32, f32); 4] = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
 
 /// 极光光团本体：`offset` / `scale` 让整层光团平移或缩放，`alpha_scale` 控制淡入淡出。
 // 绘制基元：painter/rect 定位，其余为独立视觉参数；打包成结构体会让两层过渡调用更绕。
@@ -686,16 +678,21 @@ fn aurora_blobs_shifted(
     let count = colors.len();
     let boost = (if dark { 74.0 } else { 58.0 }) * intensity * alpha_scale;
     for (i, color) in colors.iter().enumerate() {
-        // 真实极光是缓慢舒展的：光团漂移与呼吸都降到原来的六成左右，
-        // 避免切歌后整片光像被风吹着快速跑动。
-        let speed = 0.14 + i as f32 * 0.055;
+        // CPU 流体近似：两层低频正弦做 domain warp，比单层圆周漂移更像
+        // BetterLyrics 的缓慢流体；速度压低，避免切歌后整片光快速跑动。
+        let speed = 0.09 + i as f32 * 0.035;
         let phase = t * speed + i as f32 * 2.1;
+        let warp =
+            0.085 * (phase * 0.37 + i as f32).sin() + 0.055 * (phase * 0.19 + i as f32 * 0.7).cos();
         let sway = 0.30 + 0.10 * (i % 3) as f32;
         let cx = rect.left()
             + rect.width()
-                * (0.5 + sway * (phase * 0.62).sin() * (0.55 + 0.45 * (phase * 0.26).cos()));
-        let cy = rect.center().y + rect.height() * 0.34 * (phase * 0.86 + i as f32).cos();
-        let breath = 0.88 + 0.14 * (t * 0.48 + i as f32 * 1.7).sin();
+                * (0.5 + sway * (phase * 0.62).sin() * (0.55 + 0.45 * (phase * 0.26).cos()) + warp);
+        let cy = rect.center().y
+            + rect.height()
+                * (0.34 * (phase * 0.86 + i as f32).cos()
+                    + 0.07 * (phase * 0.23 + i as f32 * 1.3).sin());
+        let breath = 0.88 + 0.14 * (t * 0.34 + i as f32 * 1.7).sin();
         let radius = rect.height() * (1.05 + 0.22 * i as f32) * breath * scale;
         radial_fill(
             clip,
@@ -704,60 +701,25 @@ fn aurora_blobs_shifted(
             with_alpha(*color, boost.min(255.0) as u8),
         );
         let next = colors[(i + 1) % count];
+        let mixed = mix(*color, next, 0.5);
         radial_fill(
             clip,
             pos2(
-                rect.left() + rect.width() * (0.5 + 0.22 * (phase * 0.5).cos()),
+                rect.left() + rect.width() * (0.5 + 0.22 * (phase * 0.5).cos() - warp * 0.6),
                 rect.center().y + rect.height() * 0.14 * (phase * 1.1).sin(),
             ) + offset,
             radius * 0.95,
-            with_alpha(mix(*color, next, 0.5), (boost * 0.55) as u8),
+            with_alpha(mixed, (boost * 0.55) as u8),
         );
-    }
-}
-
-/// 四面汇聚：每团新极光从自己的入口飞向最终位置，同时由小变大、由淡变浓。
-// 同样逐项传入 painter/rect 与视觉参数，保持与 aurora_blobs_shifted 的调用形式一致。
-#[allow(clippy::too_many_arguments)]
-fn aurora_blobs_converge(
-    clip: &egui::Painter,
-    rect: Rect,
-    colors: &[Color32],
-    t: f32,
-    intensity: f32,
-    dark: bool,
-    alpha_scale: f32,
-    progress: f32,
-) {
-    if colors.is_empty() || alpha_scale <= 0.001 {
-        return;
-    }
-    let p = ease_out(progress);
-    let boost = (if dark { 74.0 } else { 58.0 }) * intensity * alpha_scale;
-    for (i, color) in colors.iter().enumerate() {
-        let (dx, dy) = AURORA_ENTRY[i % AURORA_ENTRY.len()];
-        let fly = egui::vec2(
-            dx * rect.width() * 0.62 * (1.0 - p),
-            dy * rect.height() * 0.85 * (1.0 - p),
-        );
-        let phase = t * (0.14 + i as f32 * 0.055) + i as f32 * 2.1;
-        let center = pos2(
-            rect.left() + rect.width() * (0.5 + 0.24 * (phase * 0.9).sin()),
-            rect.center().y + rect.height() * 0.28 * (phase * 1.23 + i as f32).cos(),
-        );
-        let radius = rect.height() * (1.05 + 0.22 * i as f32) * (0.68 + 0.32 * p);
+        // 第三层低频混合光斑让颜色过渡更连续，仍只做一次径向填充。
         radial_fill(
             clip,
-            center + fly,
-            radius * 1.5,
-            with_alpha(*color, boost.min(255.0) as u8),
-        );
-        let next = colors[(i + 1) % colors.len()];
-        radial_fill(
-            clip,
-            center + fly * 0.62,
-            radius * 0.92,
-            with_alpha(mix(*color, next, 0.5), (boost * 0.55) as u8),
+            pos2(
+                rect.left() + rect.width() * (0.5 + 0.18 * (phase * 0.31).sin() + warp * 0.5),
+                rect.center().y - rect.height() * 0.20 * (phase * 0.41 + i as f32).cos(),
+            ) + offset,
+            radius * 0.72,
+            with_alpha(mix(mixed, *color, 0.35), (boost * 0.28) as u8),
         );
     }
 }
@@ -818,10 +780,8 @@ pub fn aurora(
     aurora_veil(&clip, rect, dark);
 }
 
-/// 切歌极光过渡：`progress` 0→1 时旧配色退出、新配色落位。
-///
-/// - `converge = false`：旧光团优雅左移（上一曲为右移）出视线，新光团从相反一侧飞入聚集。
-/// - `converge = true`：旧光团原地渐隐，新光团从上/右/下/左四个方向飞入并渐变替换。
+/// 切歌极光过渡：`progress` 0→1 时旧配色平滑横移退出，新配色从另一侧滑入。
+/// 四面汇聚入口已删除，切歌只保留这一套横移与淡入淡出。
 // 绘制基元：painter/rect 定位，其余为过渡参数，逐项传入比配置结构更直观。
 #[allow(clippy::too_many_arguments)]
 pub fn aurora_transition(
@@ -836,7 +796,6 @@ pub fn aurora_transition(
     dark: bool,
     progress: f32,
     direction: i8,
-    converge: bool,
 ) {
     if rect.width() < 4.0 || rect.height() < 4.0 {
         return;
@@ -848,45 +807,29 @@ pub fn aurora_transition(
         return;
     }
     let p = progress.clamp(0.0, 1.0);
-    if converge {
-        let eased = ease_out(p);
-        aurora_blobs_shifted(
-            &clip,
-            rect,
-            from,
-            t,
-            intensity,
-            dark,
-            1.0 - eased,
-            egui::Vec2::ZERO,
-            0.94 + 0.06 * eased,
-        );
-        aurora_blobs_converge(&clip, rect, to, t, intensity, dark, eased, p);
-    } else {
-        let (old_offset, new_offset) = slide_offsets(p, direction, rect.width());
-        aurora_blobs_shifted(
-            &clip,
-            rect,
-            from,
-            t,
-            intensity,
-            dark,
-            1.0 - ease_in_out(p),
-            egui::vec2(old_offset, 0.0),
-            1.0,
-        );
-        aurora_blobs_shifted(
-            &clip,
-            rect,
-            to,
-            t,
-            intensity,
-            dark,
-            ease_in_out(p),
-            egui::vec2(new_offset, 0.0),
-            1.0,
-        );
-    }
+    let (old_offset, new_offset) = slide_offsets(p, direction, rect.width());
+    aurora_blobs_shifted(
+        &clip,
+        rect,
+        from,
+        t,
+        intensity,
+        dark,
+        1.0 - ease_in_out(p),
+        egui::vec2(old_offset, 0.0),
+        1.0,
+    );
+    aurora_blobs_shifted(
+        &clip,
+        rect,
+        to,
+        t,
+        intensity,
+        dark,
+        ease_in_out(p),
+        egui::vec2(new_offset, 0.0),
+        1.0,
+    );
     aurora_veil(&clip, rect, dark);
 }
 
@@ -928,14 +871,25 @@ pub fn edge_glow(
     let center = cover.center();
     let hw = cover.width() * 0.5;
     let hh = cover.height() * 0.5;
-    // 环的半径与 alpha：第一圈在封面下（不可见），第二圈紧贴封面外沿最亮，然后渐隐
-    let rings = [
-        (hw * 0.94, hh * 0.94, 0.0),
-        (hw + 2.0, hh + 2.0, 0.92),
-        (hw + 18.0, hh + 18.0, 0.72),
-        (hw + reach * 0.52, hh + reach * 0.52, 0.30),
-        (hw + reach, hh + reach, 0.0),
-    ];
+    // 环的半径与 alpha：正常呼吸保留贴边高亮环；RMS/FFT 只保留随音频起伏的
+    // 外扩光环，不再叠一层恒定亮度的普通光圈。
+    let rings = if audio_pulse.is_some() {
+        [
+            (hw * 0.94, hh * 0.94, 0.0),
+            (hw + reach * 0.05, hh + reach * 0.05, 0.42),
+            (hw + reach * 0.16, hh + reach * 0.16, 0.86),
+            (hw + reach * 0.58, hh + reach * 0.58, 0.38),
+            (hw + reach, hh + reach, 0.0),
+        ]
+    } else {
+        [
+            (hw * 0.94, hh * 0.94, 0.0),
+            (hw + 2.0, hh + 2.0, 0.92),
+            (hw + 18.0, hh + 18.0, 0.72),
+            (hw + reach * 0.52, hh + reach * 0.52, 0.30),
+            (hw + reach, hh + reach, 0.0),
+        ]
+    };
     // 角度：0=右，PI/2=下，PI=左，3PI/2=上；与四边色顺序 上右下左 对应
     let color_at = |angle: f32| -> Color32 {
         let quarter = angle.rem_euclid(std::f32::consts::TAU) / (std::f32::consts::PI * 0.5);
@@ -1363,6 +1317,30 @@ pub fn karaoke_words(
     left_align: bool,
     bold: bool,
 ) {
+    karaoke_words_ex(
+        painter, ui, rect, text, size, base, active, progress, offset, left_align, bold, 0.0, 0.0,
+    );
+}
+
+/// 增强扫字：在共用字形/裁剪逻辑上叠加两项播放页专属细节。
+/// `float` 让未唱到的字轻微下沉、唱到时上浮归位（BetterLyrics 的行高 10% 规则）；
+/// `glow` 在扫光头部画一小段柔和光晕，用于长音拖尾。播放栏传 0 走原效果。
+#[allow(clippy::too_many_arguments)]
+pub fn karaoke_words_ex(
+    painter: &egui::Painter,
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    size: f32,
+    base: Color32,
+    active: Color32,
+    progress: f32,
+    offset: f32,
+    left_align: bool,
+    bold: bool,
+    float: f32,
+    glow: f32,
+) {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return;
@@ -1383,7 +1361,8 @@ pub fn karaoke_words(
     };
     let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
     let clip = painter.with_clip_rect(rect);
-    clip.galley(pos2(x, y), galley.clone(), base);
+    // 未唱部分下沉，唱到时由上层 active 在 y 位置覆盖，形成上浮归位。
+    clip.galley(pos2(x, y + float.max(0.0)), galley.clone(), base);
 
     // 按真实字形宽度求每个字的右边界；不做均匀切分，避免中英混排时刷色错位。
     let glyphs = galley
@@ -1412,6 +1391,32 @@ pub fn karaoke_words(
     if head <= rect.left() {
         return;
     }
+
+    // 长音辉光：只在扫光头部一小段窗口内重绘强调色，避免整行发亮。
+    let glow = glow.clamp(0.0, 1.0);
+    if glow > 0.01 {
+        let half = (size * 1.35).min(rect.width() * 0.32);
+        let glow_clip = clip.with_clip_rect(Rect::from_min_max(
+            pos2((head - half).max(rect.left()), rect.top()),
+            pos2((head + half).min(rect.right()), rect.bottom()),
+        ));
+        glow_clip.galley(
+            pos2(x, y),
+            galley.clone(),
+            with_alpha(active, (glow * 72.0) as u8),
+        );
+        let inner = half * 0.42;
+        let inner_clip = clip.with_clip_rect(Rect::from_min_max(
+            pos2((head - inner).max(rect.left()), rect.top()),
+            pos2((head + inner).min(rect.right()), rect.bottom()),
+        ));
+        inner_clip.galley(
+            pos2(x, y),
+            galley.clone(),
+            with_alpha(active, (glow * 96.0) as u8),
+        );
+    }
+
     let active_clip = clip.with_clip_rect(Rect::from_min_max(
         pos2(rect.left(), rect.top()),
         pos2(head, rect.bottom()),
@@ -1605,14 +1610,13 @@ mod tests {
 
     #[test]
     fn aurora_easing_is_bounded_and_monotonic() {
-        for ease in [ease_in_out as fn(f32) -> f32, ease_out] {
-            assert_eq!(ease(0.0), 0.0);
-            assert_eq!(ease(1.0), 1.0);
-            assert_eq!(ease(-1.0), 0.0);
-            assert_eq!(ease(2.0), 1.0);
-            assert!(ease(0.25) < ease(0.5));
-            assert!(ease(0.5) < ease(0.75));
-        }
+        let ease = ease_in_out as fn(f32) -> f32;
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        assert_eq!(ease(-1.0), 0.0);
+        assert_eq!(ease(2.0), 1.0);
+        assert!(ease(0.25) < ease(0.5));
+        assert!(ease(0.5) < ease(0.75));
     }
 
     #[test]

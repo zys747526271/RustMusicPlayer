@@ -126,29 +126,8 @@ pub fn active_index(lines: &[LyricLine], pos: Duration) -> Option<usize> {
 /// 真实的演唱区间——否则一旦越过末字起点就会瞬间跳到满色（用户反馈的
 /// 「扫到最后一个字瞬间满色再切下一句」）。没有逐字轴时返回 `None`。
 pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Option<f32> {
-    if line.char_times.is_empty() || line.text.is_empty() {
-        return None;
-    }
+    let (index, start, end) = word_span(line, pos, line_end)?;
     let count = line.text.chars().count();
-    if count != line.char_times.len() {
-        return None;
-    }
-    let mut sung = 0usize;
-    while sung < count && line.char_times[sung] <= pos {
-        sung += 1;
-    }
-    if sung == 0 {
-        return Some(0.0);
-    }
-    // 当前正在唱的字下标：越过所有字时停在最后一个字，继续用 [末字起点, 行尾] 插值。
-    let index = (sung - 1).min(count - 1);
-    let start = line.char_times[index];
-    let end = if sung < count {
-        line.char_times[sung]
-    } else {
-        // 末字没有下一个字的时间戳，用下一行时间（至少比起点长一点）。
-        line_end.max(start + Duration::from_millis(60))
-    };
     let span = end.saturating_sub(start).as_secs_f32();
     let within = if span > 0.0 {
         pos.saturating_sub(start).as_secs_f32() / span
@@ -156,6 +135,34 @@ pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Opt
         1.0
     };
     Some((index as f32 + within.clamp(0.0, 1.0)) / count as f32)
+}
+
+/// 当前正在唱的字及其真实时间区间：`(字下标, 起点, 终点)`。
+/// 末字用下一行时间作为终点，所以长音能拿到完整的演唱区间；供长音辉光使用。
+pub fn word_span(
+    line: &LyricLine,
+    pos: Duration,
+    line_end: Duration,
+) -> Option<(usize, Duration, Duration)> {
+    if line.char_times.is_empty() || line.text.is_empty() {
+        return None;
+    }
+    let count = line.text.chars().count();
+    if count != line.char_times.len() {
+        return None;
+    }
+    let mut started = 0usize;
+    while started < count && line.char_times[started] <= pos {
+        started += 1;
+    }
+    let index = started.saturating_sub(1).min(count - 1);
+    let start = line.char_times[index];
+    let end = if started < count {
+        line.char_times[started]
+    } else {
+        line_end.max(start + Duration::from_millis(60))
+    };
+    Some((index, start, end))
 }
 
 /// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
@@ -214,6 +221,13 @@ pub mod view {
         let accel = (target - position) * stiffness - velocity * damping;
         let velocity = (velocity + accel * dt).clamp(-80.0, 80.0);
         (position + velocity * dt, velocity)
+    }
+
+    /// 指数错峰滚动：中心行先动，越远的行跟随越慢，形成 BetterLyrics 那种
+    /// 逐层展开的流动感。`velocity` 是弹簧的行/秒速度，静止时返回 0。
+    pub fn stagger_lag(distance: f32, velocity: f32, line_h: f32) -> f32 {
+        let follow = 1.0 - (-distance.abs() * 0.55).exp();
+        (velocity.clamp(-40.0, 40.0) / 40.0) * follow * line_h * 0.16
     }
 }
 
@@ -300,6 +314,34 @@ mod tests {
         assert!(blur > near_blur);
         assert!(alpha < near_alpha);
         assert_eq!(view::visibility(3.0, 1.0, 1.0, true), (1.0, 0.0));
+    }
+
+    #[test]
+    fn word_span_covers_last_character_until_line_end() {
+        let parsed = parse_lrc("[00:10.00]<00:10.00>我<00:10.50>爱<00:11.00>你");
+        let line = &parsed[0];
+        let end = Duration::from_secs(12);
+        assert_eq!(
+            word_span(line, Duration::from_millis(10_100), end),
+            Some((
+                0,
+                Duration::from_millis(10_000),
+                Duration::from_millis(10_500)
+            ))
+        );
+        assert_eq!(
+            word_span(line, Duration::from_millis(11_800), end),
+            Some((2, Duration::from_millis(11_000), end))
+        );
+    }
+
+    #[test]
+    fn stagger_lag_is_zero_at_center_and_grows_with_distance() {
+        assert_eq!(view::stagger_lag(0.0, 20.0, 70.0), 0.0);
+        let near = view::stagger_lag(1.0, 20.0, 70.0);
+        let far = view::stagger_lag(3.0, 20.0, 70.0);
+        assert!(near > 0.0 && far > near);
+        assert_eq!(view::stagger_lag(3.0, 0.0, 70.0), 0.0);
     }
 
     #[test]

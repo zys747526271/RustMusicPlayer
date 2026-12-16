@@ -204,6 +204,8 @@ pub struct MusicApp {
     zoom_from: Rect,
     /// 播放条上一次布局位置（作为缩放入场起点）
     player_rect: Rect,
+    /// 播放栏左下角歌词矩形（歌词飞入/飞回的起点与终点）
+    bar_lyric_rect: Rect,
     /// 歌词滚动位置（小数行号，用于平滑过渡）
     lyric_pos: f32,
     /// 歌词滚动速度：弹簧动画用，切歌时必须清零
@@ -471,6 +473,7 @@ impl MusicApp {
             zoom: 0.0,
             zoom_target: 0.0,
             zoom_from: Rect::NOTHING,
+            bar_lyric_rect: Rect::NOTHING,
             player_rect: Rect::NOTHING,
             lyric_pos: 0.0,
             lyric_velocity: 0.0,
@@ -1904,9 +1907,9 @@ impl MusicApp {
 
     // ------------------------------------------------------------ 每帧推进
 
-    /// 切歌极光的固定时长（秒）。横向滑行与四面汇聚分别调校。
-    fn aurora_duration(converge: bool) -> f32 {
-        if converge { 3.4 } else { 3.0 }
+    /// 切歌极光的固定时长（秒）。只保留横向滑行一套过渡。
+    fn aurora_duration() -> f32 {
+        3.0
     }
 
     /// 首次载入没有旧曲目可滑出，直接落位；真实切歌才从 0 开始过渡。
@@ -2101,7 +2104,7 @@ impl MusicApp {
         // 用固定时长推进线性进度，缓动交给绘制端；这样不会像指数逼近那样
         // 起步过猛、看起来像光团被一下子甩出去。
         if self.aurora_progress < 1.0 {
-            let duration = Self::aurora_duration(self.config.aurora_converge);
+            let duration = Self::aurora_duration();
             self.aurora_progress = (self.aurora_progress + dt / duration).min(1.0);
         }
 
@@ -3786,8 +3789,7 @@ mod tests {
 
     #[test]
     fn aurora_transition_uses_slow_fixed_duration() {
-        assert_eq!(MusicApp::aurora_duration(false), 3.0);
-        assert_eq!(MusicApp::aurora_duration(true), 3.4);
+        assert_eq!(MusicApp::aurora_duration(), 3.0);
     }
 
     #[test]

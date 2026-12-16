@@ -516,19 +516,6 @@ impl MusicApp {
                 self.config.save();
                 self.notify(format!("背景极光：{}", options[index].0));
             }
-            ui.add_space(4.0);
-            let converge = self.config.aurora_converge;
-            if switch_row(
-                ui,
-                "切歌时四面汇聚",
-                "关闭：旧极光横向移出、新极光从另一侧飘入；开启：新极光从四方缓缓飞来替换",
-                converge,
-                p,
-                accent,
-            ) {
-                self.config.aurora_converge = !converge;
-                self.config.save();
-            }
         });
         ui.add_space(14.0);
 
@@ -543,12 +530,15 @@ impl MusicApp {
             ui.add_space(12.0);
             use crate::media::analysis::GlowDriver;
             let current = GlowDriver::parse(&self.config.glow_driver);
-            let options: [(&str, &str); 4] = [
-                (GlowDriver::Normal.label(), GlowDriver::Normal.description()),
-                (GlowDriver::Off.label(), GlowDriver::Off.description()),
-                (GlowDriver::Rms.label(), GlowDriver::Rms.description()),
-                (GlowDriver::Fft.label(), GlowDriver::Fft.description()),
+            // 显示顺序与驱动值绑定，避免标签与 GlowDriver::ALL 下标错位。
+            let drivers = [
+                GlowDriver::Normal,
+                GlowDriver::Off,
+                GlowDriver::Rms,
+                GlowDriver::Fft,
             ];
+            let options: [(&str, &str); 4] =
+                std::array::from_fn(|i| (drivers[i].label(), drivers[i].description()));
             if let Some(index) = option_picker(
                 ui,
                 "光圈驱动",
@@ -558,7 +548,7 @@ impl MusicApp {
                 p,
                 accent,
             ) {
-                let driver = GlowDriver::ALL[index];
+                let driver = drivers[index];
                 self.set_glow_driver(driver);
                 self.notify(format!("光圈：{}", driver.label()));
             }

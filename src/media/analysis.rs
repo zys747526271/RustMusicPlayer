@@ -31,13 +31,6 @@ pub enum GlowDriver {
 }
 
 impl GlowDriver {
-    pub const ALL: [GlowDriver; 4] = [
-        GlowDriver::Off,
-        GlowDriver::Normal,
-        GlowDriver::Rms,
-        GlowDriver::Fft,
-    ];
-
     pub fn parse(value: &str) -> Self {
         match value {
             // 新语义：none = 整圈关闭。
@@ -362,7 +355,12 @@ mod tests {
 
     #[test]
     fn driver_round_trip() {
-        for driver in GlowDriver::ALL {
+        for driver in [
+            GlowDriver::Off,
+            GlowDriver::Normal,
+            GlowDriver::Rms,
+            GlowDriver::Fft,
+        ] {
             assert_eq!(GlowDriver::parse(driver.key()), driver);
         }
         assert_eq!(GlowDriver::parse("nope"), GlowDriver::Normal);

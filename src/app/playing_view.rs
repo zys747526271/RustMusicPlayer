@@ -98,7 +98,6 @@ impl MusicApp {
                 self.dark(),
                 self.aurora_progress,
                 self.aurora_dir,
-                self.config.aurora_converge,
             );
         } else {
             theme::aurora(
@@ -400,17 +399,34 @@ impl MusicApp {
             // 歌词复用封面的展开/收起缓动：展开早段从播放栏方向（下方）滑入并淡入，
             // 收起时滑回淡出，交接帧位置与主页播放条同一套 t，观感像歌词跟着封面一起飞。
             let flight = t.clamp(0.0, 1.0);
-            let flight_y = active_y + (1.0 - flight) * 26.0;
+            // 起点取播放栏左下角歌词的真实矩形；没有歌词时用同一行的标题位置兜底。
+            let from_rect = if self.bar_lyric_rect.is_positive() {
+                self.bar_lyric_rect
+            } else {
+                Rect::from_min_size(
+                    pos2(body.left(), body.bottom() - 21.0),
+                    vec2((body.width() * 0.5).min(280.0), 21.0),
+                )
+            };
             ui.scope(|ui| {
                 ui.set_opacity(flight.max(0.04));
-                self.draw_lyrics_page(ui, body, index, flight_y);
+                self.draw_lyrics_page(ui, body, index, active_y, flight, from_rect);
             });
         }
     }
 
     /// 播放页歌词：当前行居中放大并逐字染色，上下渐隐。
     /// `active_y`：当前播放行的垂直锚点（宽屏为专辑封面中心线）。
-    fn draw_lyrics_page(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize, active_y: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyrics_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        index: usize,
+        active_y: f32,
+        flight: f32,
+        from_rect: Rect,
+    ) {
         // 歌词颜色 / 字号 / 字重可在右键设置窗口调整，配置为空时用默认值。
         // 扫色走统一解析，与播放条完全一致（见 MusicApp::sing_color）。
         self.ensure_bar_colors();
@@ -531,12 +547,18 @@ impl MusicApp {
         // 视觉焦点行 = 小数滚动位置取整：正中间那句永远最大最清晰。
         // 拖拽预览时 pos 跟着手指走，原来的播放句被拖离中心后自然缩小、虚化。
         let focus_line = pos.round() as usize;
+        // 拖拽预览 / 停手冷却期：按 BetterLyrics 的鼠标滚动规则，关闭模糊与距离淡出，
+        // 只保留中心行放大，所有行保持清晰，松手回弹后再恢复景深。
+        let drag_preview = self.lyric_previewing;
 
         // 收集本帧真正悬停的行：背景框只在鼠标碰到某一句时才出现（需求 2）。
         // 先跑一遍命中检测拿到 hovered，再在绘制时据此画框，避免边画边抢交互。
         let mut hovered_line: Option<usize> = None;
         for (i, line) in lines.iter().enumerate().take(last).skip(first) {
-            let y = center_y + (i as f32 - pos) * line_h;
+            let delta = i as f32 - pos;
+            let y = center_y
+                + delta * line_h
+                + lyrics::view::stagger_lag(delta.abs(), self.lyric_velocity, line_h);
             let edge = ((y - rect.top()) / 76.0)
                 .min((rect.bottom() - y) / 76.0)
                 .clamp(0.0, 1.0);
@@ -566,7 +588,9 @@ impl MusicApp {
 
         for i in first..last {
             let delta = i as f32 - pos;
-            let y = center_y + delta * line_h;
+            let mut y = center_y
+                + delta * line_h
+                + lyrics::view::stagger_lag(delta.abs(), self.lyric_velocity, line_h);
             if y < rect.top() - line_h || y > rect.bottom() + line_h {
                 continue;
             }
@@ -581,18 +605,23 @@ impl MusicApp {
             // 视图模型：正中间那句明显更大更清晰，上下行按到中心的距离平滑缩小、
             // 变糊、变淡；拖拽时播放句离开中心也会跟着变小变虚。
             let base_size = lyrics::view::font_size(line_h, distance, is_focus, font_scale);
-            let size = theme::fitted_size(
+            let mut size = theme::fitted_size(
                 ui,
                 &lines[i].text,
                 base_size,
                 rect.width() - 14.0,
                 if is_focus { 0.62 } else { 0.52 },
             );
-            let frosted = blur_others && blur_strength > 0.0 && !is_focus;
-            let (view_alpha, view_blur) =
-                lyrics::view::visibility(distance, edge, blur_strength, is_focus);
+            let frosted = blur_others && blur_strength > 0.0 && !is_focus && !drag_preview;
+            let (view_alpha, view_blur) = if drag_preview {
+                (edge, 0.0)
+            } else {
+                lyrics::view::visibility(distance, edge, blur_strength, is_focus)
+            };
             let row_blur = if frosted { view_blur } else { 0.0 };
-            let alpha_float = if frosted {
+            let alpha_float = if drag_preview {
+                edge
+            } else if frosted {
                 view_alpha
             } else if is_focus {
                 edge
@@ -600,15 +629,22 @@ impl MusicApp {
                 edge * (0.30 + 0.70 * fade) * if blur_others { 0.62 } else { 1.0 }
             };
             let alpha = (alpha_float * 255.0).clamp(0.0, 255.0) as u8;
-            let base_color = if !is_focus && blur_others && !frosted {
+            let base_color = if !drag_preview && !is_focus && blur_others && !frosted {
                 theme::mix(custom_base, on_media, 0.35)
             } else {
                 custom_base
             };
             let color = theme::with_alpha(base_color, alpha);
 
-            let region =
+            let mut region =
                 Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 10.0, line_h));
+            // 展开/收起时只让中心句从播放栏歌词位置飞入飞回：位置与字号一起插值，
+            // 其余行随整页透明度淡入淡出，不再只是整体上移 26px。
+            if is_focus && flight < 0.999 {
+                region = lerp_rect(from_rect, region, flight);
+                y = region.center().y;
+                size = 13.4 + (size - 13.4) * flight;
+            }
             // 背景框：只在鼠标悬停某一句时出现，当前播放/焦点行平时不带任何底板。
             if hovered_line == Some(i) && edge > 0.05 {
                 let wash = theme::with_alpha(sing_color, if self.dark() { 26 } else { 18 });
@@ -632,7 +668,15 @@ impl MusicApp {
                 let word = lyrics::word_progress(&lines[i], now, line_end);
                 if i == active_line && !self.lyric_previewing && !self.lyric_rebounding {
                     if let Some(progress) = word {
-                        theme::karaoke_words(
+                        // BetterLyrics 增强渐进：未唱字下沉行高 10%，唱到时上浮归位；
+                        // 长音（>=0.3s）按剩余时长给扫光头部加柔和拖尾。
+                        let (float, glow) = lyrics::word_span(&lines[i], now, line_end)
+                            .map(|(_, start, end)| {
+                                let duration = end.saturating_sub(start).as_secs_f32();
+                                (line_h * 0.10, ((duration - 0.30) / 1.20).clamp(0.0, 1.0))
+                            })
+                            .unwrap_or((0.0, 0.0));
+                        theme::karaoke_words_ex(
                             &painter,
                             ui,
                             region,
@@ -644,6 +688,8 @@ impl MusicApp {
                             0.0,
                             true,
                             lyric_bold,
+                            float,
+                            glow,
                         );
                     } else {
                         let end = lines
@@ -675,7 +721,7 @@ impl MusicApp {
                         base,
                     );
                     let y0 = y - galley.size().y / 2.0 + size * 0.045;
-                    painter.galley(pos2(rect.left(), y0), galley, base);
+                    painter.galley(pos2(region.left(), y0), galley, base);
                 }
             } else {
                 // 完整显示，不再用省略号截断；字号已在上面按可用宽度自适应缩小。

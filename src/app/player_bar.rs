@@ -143,7 +143,6 @@ impl MusicApp {
                     self.dark(),
                     self.aurora_progress,
                     self.aurora_dir,
-                    self.config.aurora_converge,
                 );
             } else {
                 theme::aurora(
@@ -322,6 +321,8 @@ impl MusicApp {
             && !line.trim().is_empty()
         {
             let region = Rect::from_min_size(pos2(text_left, cy - 21.0), vec2(text_w, 21.0));
+            // 记录播放栏歌词的真实矩形，展开播放页时歌词从这里飞入、收起时飞回这里。
+            self.bar_lyric_rect = region;
             let text_w_px = theme::single_line(ui, &line, FontId::proportional(13.4), p.text_muted)
                 .size()
                 .x;
@@ -358,6 +359,8 @@ impl MusicApp {
         }
 
         let title_region = Rect::from_min_size(pos2(text_left, cy - 20.0), vec2(text_w, 20.0));
+        // 没有歌词时歌名占据同一位置，飞行起点保持一致。
+        self.bar_lyric_rect = title_region;
         if overflows(ui, &title, 13.2, title_region.width()) {
             let scroll = (self.clock * 26.0) % 100_000.0;
             let text_w_px = theme::single_line(ui, &title, FontId::proportional(13.2), p.text)

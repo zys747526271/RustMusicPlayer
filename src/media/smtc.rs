@@ -9,6 +9,7 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::path::Path;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -22,14 +23,136 @@ mod imp {
     use windows::Storage::Streams::{
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemAlloc, IPersistFile,
+        StructuredStorage::{PROPVARIANT, PropVariantClear},
+    };
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
+    };
+    use windows::core::{HSTRING, Interface, PWSTR, w};
 
     /// 进程级 AppUserModelID + SMTC 卡片上显示的应用名。
     /// 未打包的 Win32 程序不设置 AUMID 时，Win+A 媒体卡片会显示「未知应用」。
     const APP_USER_MODEL_ID: &str = "Yunlv.Music.Player";
     const APP_DISPLAY_NAME: &str = "韵律Music";
+
+    /// 把 UTF-16 字符串（含结尾 0）按小端字节序展开，供 REG_SZ 写入。
+    fn wide_bytes(value: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((value.len() + 1) * 2);
+        for unit in value.encode_utf16().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// 注册进程 AUMID、HKCU 显示名/图标以及开始菜单快捷方式。
+    /// 未打包 Win32 程序的媒体卡片名称来自 AUMID 对应的 Shell 元数据与同 ID 快捷方式，
+    /// 只调用 `SetCurrentProcessExplicitAppUserModelID` 不足以稳定消除「未知应用」。
+    fn register_app_identity() {
+        if let Err(reason) =
+            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID)) }
+        {
+            tracing::warn!(error = %reason, "SMTC 设置 AppUserModelID 失败");
+        }
+
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(reason) => {
+                tracing::warn!(error = %reason, "SMTC 获取 exe 路径失败，跳过 AUMID 注册");
+                return;
+            }
+        };
+        let exe_text = exe.to_string_lossy().into_owned();
+
+        unsafe {
+            let mut key = Default::default();
+            let code = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Classes\AppUserModelId\Yunlv.Music.Player"),
+                None,
+                w!(""),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            if code.0 != 0 {
+                tracing::warn!(code = code.0, "SMTC 注册 AUMID 注册表项失败");
+            } else {
+                let name = wide_bytes(APP_DISPLAY_NAME);
+                let icon = wide_bytes(&exe_text);
+                let name_code = RegSetValueExW(key, w!("DisplayName"), None, REG_SZ, Some(&name));
+                let icon_code = RegSetValueExW(key, w!("DisplayIcon"), None, REG_SZ, Some(&icon));
+                if name_code.0 != 0 || icon_code.0 != 0 {
+                    tracing::warn!(
+                        name = name_code.0,
+                        icon = icon_code.0,
+                        "SMTC 写入 AUMID 显示名或图标失败"
+                    );
+                }
+                let _ = RegCloseKey(key);
+            }
+        }
+
+        let appdata = match std::env::var("APPDATA") {
+            Ok(value) if !value.is_empty() => value,
+            _ => {
+                tracing::warn!("SMTC 未找到 APPDATA，跳过开始菜单快捷方式注册");
+                return;
+            }
+        };
+        let start_menu = Path::new(&appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join(format!("{APP_DISPLAY_NAME}.lnk"));
+        if let Err(reason) = register_shortcut(&exe_text, &start_menu) {
+            tracing::warn!(error = %reason, path = %start_menu.display(), "SMTC 创建开始菜单快捷方式失败");
+        }
+    }
+
+    /// 创建绑定同一 AUMID 的 .lnk；Windows 用它把媒体会话映射成有名字的应用。
+    fn register_shortcut(exe: &str, lnk: &Path) -> windows::core::Result<()> {
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe))?;
+            link.SetArguments(&HSTRING::from(""))?;
+            link.SetDescription(&HSTRING::from(APP_DISPLAY_NAME))?;
+            link.SetIconLocation(&HSTRING::from(exe), 0)?;
+
+            let store: IPropertyStore = link.cast()?;
+            let wide = wide_bytes(APP_USER_MODEL_ID);
+            let buffer = CoTaskMemAlloc(wide.len()) as *mut u8;
+            if buffer.is_null() {
+                tracing::warn!("SMTC 分配 AUMID 属性内存失败");
+                return Ok(());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
+            let mut value = PROPVARIANT::default();
+            let inner = &mut *value.Anonymous.Anonymous;
+            inner.vt = VT_LPWSTR;
+            inner.Anonymous.pwszVal = PWSTR(buffer as *mut u16);
+            let result = store
+                .SetValue(&PKEY_AppUserModel_ID, &value)
+                .and_then(|_| store.Commit());
+            let _ = PropVariantClear(&mut value);
+            result?;
+
+            let persist: IPersistFile = link.cast()?;
+            persist.Save(&HSTRING::from(lnk.to_string_lossy().as_ref()), true)
+        }
+    }
 
     /// 系统媒体键动作（回传 UI 线程执行）。
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +213,9 @@ mod imp {
             tracing::warn!(error = %reason, "SMTC COM 初始化失败，跳过系统媒体控制");
             return;
         }
-        // 未打包的 Win32 程序若不设置 AppUserModelID，Win+A 媒体卡片会把应用名显示成
-        // 「未知应用」。这里在进程级设置一次稳定的 AUMID（整个进程只需一次，重复调用无害）。
-        if let Err(reason) =
-            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID)) }
-        {
-            tracing::warn!(error = %reason, "SMTC 设置 AppUserModelID 失败，卡片可能显示「未知应用」");
-        }
+        // 未打包 Win32 程序必须同时设置进程 AUMID、注册 Shell 元数据并绑定同 ID 快捷方式，
+        // Win+A 媒体卡片才会显示应用名而不是「未知应用」。
+        register_app_identity();
         let state = match init_controls(button_tx) {
             Some(state) => state,
             None => return,
@@ -233,10 +352,6 @@ mod imp {
         };
         if let Err(reason) = updater.SetType(MediaPlaybackType::Music) {
             tracing::warn!(error = %reason, "SMTC 设置音乐类型失败");
-        }
-        // 卡片左上角的应用显示名：未设置时系统回退成「未知应用」。
-        if let Err(reason) = updater.SetAppMediaId(&HSTRING::from(APP_DISPLAY_NAME)) {
-            tracing::warn!(error = %reason, "SMTC 设置应用显示名失败");
         }
         if let Ok(music) = updater.MusicProperties() {
             let _ = music.SetTitle(&HSTRING::from(update.title.as_str()));

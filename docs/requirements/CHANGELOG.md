@@ -2,6 +2,29 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v2.2.0 — 2026-12-16
+
+BetterLyrics 交互学习、SMTC 应用名与视觉细节修复：
+
+- 变更（歌词动效）：按用户选定「增强渐进」档借鉴 BetterLyrics `LyricsAnimator`：
+  逐字扫光加入未唱字下沉 / 唱到上浮归位（行高 10%），长音按字区间给扫光头部加柔和拖尾；
+  滚动加入指数错峰滞后，拖拽预览期间关闭距离虚化与淡出，只保留中心行放大，停手后继续柔和回弹。
+  普通 LRC 保持 Auto 语义：没有真实逐字时间轴时按行进度平滑染色，不按字数均分伪造时间点。
+- 修复（歌词飞行锚点）：播放栏每次绘制时记录左下角歌词真实矩形，展开播放页时中心句从该矩形
+  插值飞入并同步放大，收起时沿原路飞回；不再只做整体上移 26px 的近似动画。
+- 修复（SMTC 应用名）：删除无效的 `DisplayUpdater.SetAppMediaId`，改为进程 AUMID +
+  `HKCU\Software\Classes\AppUserModelId\Yunlv.Music.Player` 的 DisplayName / DisplayIcon，
+  并在开始菜单创建绑定同一 AUMID 的「韵律Music.lnk」（写入 `PKEY_AppUserModel_ID`）。
+  SMTC 歌词不在本版实现。
+- 修复（光圈选框）：设置页选项现在直接绑定驱动枚举，修正「正常呼吸 / 关闭」标签与选中值互换；
+  RMS / FFT 模式移除恒定的普通贴边光圈，只保留随音频脉冲变化的外扩光环；关闭档仍整圈不画。
+- 变更（背景极光）：改为 CPU 流体近似（双层低频 domain warp + 第三层混合光斑），流速更慢、
+  颜色过渡更连续；彻底删除「切歌四面汇聚」绘制分支、设置开关与配置项，只保留平滑横移与淡入淡出。
+  设置页中极光与呼吸光圈仍为独立卡片。
+- 验证：`cargo fmt --check`、`cargo clippy --offline --all-targets -- -D warnings` 通过；
+  `cargo test --offline` 211 通过 / 0 失败 / 2 按设计 ignored；
+  `cargo build --release --offline` 成功。
+
 ## v2.1.0 — 2026-12-16
 
 歌词动效与系统卡片细节打磨：

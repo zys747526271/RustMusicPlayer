@@ -25,9 +25,6 @@ pub struct Config {
     /// 是否按窗口比例缩放字体与布局（默认关闭）
     #[serde(default)]
     pub scale_with_window: bool,
-    /// 切歌极光效果：false = 横向滑入滑出；true = 新极光从四面汇聚渐变替换
-    #[serde(default)]
-    pub aurora_converge: bool,
     /// 减弱流光效果：降低极光亮度与流速，减少 GPU 压力（参考 Salt Player）
     #[serde(default)]
     pub reduce_aurora: bool,
@@ -192,7 +189,6 @@ impl Default for Config {
             view_mode: default_view_mode(),
             theme: default_theme(),
             scale_with_window: false,
-            aurora_converge: false,
             reduce_aurora: false,
             nav_collapsed: false,
             resume: true,
