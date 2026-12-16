@@ -304,21 +304,8 @@ impl MusicApp {
         } else {
             online::remember_mapping(&query, &item.title, &item.artist, &item.album, item.source);
         }
-        // 确认后同步把歌词 / 封面嵌入音频文件，让歌曲自包含。
-        if lyric_text.is_some() || cover_bytes.is_some() {
-            match crate::embed::embed_assets(&path, lyric_text.as_deref(), cover_bytes.as_deref()) {
-                Ok(done) if done.any() => tracing::info!(
-                    path = %path.display(),
-                    lyrics = done.lyrics,
-                    cover = done.cover,
-                    "匹配确认后已嵌入歌词 / 封面"
-                ),
-                Ok(_) => {}
-                Err(reason) => {
-                    tracing::warn!(error = %reason, "匹配确认后嵌入失败，外置文件仍可用")
-                }
-            }
-        }
+        // 确认后把歌词 / 封面嵌入音频文件，让歌曲自包含；内嵌写盘放后台，不卡 UI。
+        self.spawn_embed(path.clone(), lyric_text, cover_bytes);
         if let Some(url) = pending_cover_url {
             let (tx, rx) = channel();
             let cover_path = path.clone();
@@ -335,13 +322,50 @@ impl MusicApp {
         // 应用后保持窗口打开：用户常需继续匹配歌词/信息，或对比多个候选，
         // 关闭时机交给用户自己决定。
         let message = if is_lyric {
-            "歌词已应用并嵌入音频，可继续匹配其它内容"
+            "歌词已应用，正在后台嵌入音频，可继续匹配其它内容"
         } else if self.cover_apply.is_some() {
             "曲目信息已应用，封面正在后台下载…"
         } else {
-            "曲目信息与封面已应用并嵌入音频，可继续匹配歌词"
+            "曲目信息与封面已应用，正在后台嵌入音频，可继续匹配歌词"
         };
         self.notify(message);
+    }
+
+    /// 把歌词 / 封面嵌入放到后台线程：MP3 的 ID3v2 写入会整文件重写，
+    /// 在 UI 线程做会明显卡顿。外置 sidecar 已同步写好，这里只追加内嵌。
+    pub(crate) fn spawn_embed(
+        &self,
+        path: std::path::PathBuf,
+        lyric: Option<String>,
+        cover: Option<Vec<u8>>,
+    ) {
+        if lyric.is_none() && cover.is_none() {
+            return;
+        }
+        let tx = self.embed_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::embed::embed_assets(&path, lyric.as_deref(), cover.as_deref());
+            tracing::debug!(path = %path.display(), "后台内嵌任务完成");
+            let _ = tx.send(EmbedApplyDone { path, result });
+        });
+    }
+
+    /// 收取后台内嵌结果：仅记日志，UI 状态在提交任务前已更新完毕。
+    pub(crate) fn poll_embed_apply(&mut self) {
+        while let Ok(done) = self.embed_rx.try_recv() {
+            match done.result {
+                Ok(report) if report.any() => tracing::info!(
+                    path = %done.path.display(),
+                    lyrics = report.lyrics,
+                    cover = report.cover,
+                    "后台内嵌歌词 / 封面完成"
+                ),
+                Ok(_) => {}
+                Err(reason) => {
+                    tracing::warn!(error = %reason, path = %done.path.display(), "后台内嵌失败，外置文件仍可用");
+                }
+            }
+        }
     }
 
     /// 收取后台封面下载结果：写入资产、刷新曲库显示并嵌入音频。
@@ -371,13 +395,10 @@ impl MusicApp {
                         self.tracks[index].cover_bytes = Some(bytes.clone());
                         self.covers.invalidate(&path);
                         self.bar_colors_key = None;
-                        if let Err(reason) =
-                            crate::embed::embed_assets(&path, None, Some(bytes.as_slice()))
-                        {
-                            tracing::warn!(error = %reason, "追加嵌入封面失败，外置文件仍可用");
-                        }
+                        // 内嵌写盘放后台，避免下载完成后又卡一次 UI。
+                        self.spawn_embed(path, None, Some(bytes));
                         self.rebuild_visible();
-                        self.notify("封面已应用并嵌入音频");
+                        self.notify("封面已应用，正在后台嵌入音频");
                     }
                     Err(reason) => self.notify(format!("写入封面失败：{reason}")),
                 }
@@ -820,24 +841,14 @@ impl MusicApp {
             changed = true;
         }
 
-        // 在线匹配确认后同步嵌入歌词 / 封面，歌曲拷走也不丢资产。
+        // 在线匹配确认后嵌入歌词 / 封面，歌曲拷走也不丢资产。
+        // 整库匹配会在短时间内连续命中多首，写盘必须离开 UI 线程。
         if changed {
-            let lyric = outcome.lyric.as_deref();
-            let cover = outcome.cover.as_deref();
-            if lyric.is_some() || cover.is_some() {
-                match crate::embed::embed_assets(&done.path, lyric, cover) {
-                    Ok(report) if report.any() => tracing::info!(
-                        path = %done.path.display(),
-                        lyrics = report.lyrics,
-                        cover = report.cover,
-                        "在线匹配后已嵌入歌词 / 封面"
-                    ),
-                    Ok(_) => {}
-                    Err(reason) => {
-                        tracing::warn!(error = %reason, "在线匹配后嵌入失败，外置文件仍可用")
-                    }
-                }
-            }
+            self.spawn_embed(
+                done.path.clone(),
+                outcome.lyric.clone(),
+                outcome.cover.clone(),
+            );
             self.rebuild_visible();
         }
         changed

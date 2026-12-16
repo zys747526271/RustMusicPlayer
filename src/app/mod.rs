@@ -227,6 +227,9 @@ pub struct MusicApp {
     match_picker: Option<MatchPicker>,
     /// 应用匹配信息后的后台封面下载
     cover_apply: Option<std::sync::mpsc::Receiver<CoverApplyDone>>,
+    /// 匹配确认 / 整库匹配后的后台内嵌写入结果通道
+    embed_rx: std::sync::mpsc::Receiver<EmbedApplyDone>,
+    embed_tx: std::sync::mpsc::Sender<EmbedApplyDone>,
     /// 歌词样式设置窗口是否打开
     lyric_settings_open: bool,
     /// 歌词设置窗口实际矩形（点击外部关闭用）
@@ -410,6 +413,7 @@ impl MusicApp {
                 .map(|list| paths_to_indices(&tracks, &list.tracks))
                 .unwrap_or_default(),
         };
+        let (embed_tx, embed_rx) = channel();
         let mut app = Self {
             tracks,
             bg_library: None,
@@ -486,6 +490,8 @@ impl MusicApp {
             online_status: None,
             match_picker: None,
             cover_apply: None,
+            embed_rx,
+            embed_tx,
             lyric_settings_open: false,
             lyric_settings_rect: None,
             lyric_settings_guard: false,
@@ -1893,6 +1899,7 @@ impl MusicApp {
         self.poll_match_fetch();
         self.ensure_match_cover();
         self.poll_cover_apply();
+        self.poll_embed_apply();
 
         // 滑杆停手 500ms 后落盘；仍在连续拖动则不断顺延，拖一次只写一次。
         if self

@@ -486,6 +486,13 @@ pub(crate) struct CoverApplyDone {
     pub(crate) result: Result<Vec<u8>, String>,
 }
 
+/// 匹配确认 / 整库匹配后的内嵌写入移到后台：MP3 写 ID3v2 会整文件重写，
+/// 留在 UI 线程会让界面卡住。结果只需回报日志，外置 sidecar 已同步写好。
+pub(crate) struct EmbedApplyDone {
+    pub(crate) path: PathBuf,
+    pub(crate) result: Result<crate::embed::EmbedReport, String>,
+}
+
 /// 在线匹配独立窗口状态。
 /// 按需搜索：打开窗口不发起请求，用户点到某个源才搜索该源并缓存；
 /// 切回已搜索过的源只读缓存，不再请求。

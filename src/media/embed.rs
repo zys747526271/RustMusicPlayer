@@ -16,6 +16,12 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::tag::{ItemKey, Tag, TagType};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// 所有内嵌写入串行化：匹配确认后可能先后派发「歌词+封面」与「补下封面」两个
+/// 后台任务，若并发读写同一文件，后写者会覆盖掉先写者刚嵌入的字段。
+/// 锁住整个「读标签→改标签→落盘」过程，保证同一时刻只有一个写入者。
+static EMBED_LOCK: Mutex<()> = Mutex::new(());
 
 /// WAV 注释里存放歌词的标记，用于区分普通备注与降级写入的歌词。
 const LYRIC_COMMENT_PREFIX: &str = "YUNLU_LRC:";
@@ -43,6 +49,11 @@ pub fn embed_assets(
     lyrics: Option<&str>,
     cover: Option<&[u8]>,
 ) -> Result<EmbedReport, String> {
+    // 持锁期间完成整次读改写；即便某次写入 panic 中毒，也取回内部锁继续，
+    // 避免一个后台任务的异常卡死后续所有嵌入。
+    let _guard = EMBED_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
     let file_type = tagged.file_type();
     let tag_type = file_type.primary_tag_type();
