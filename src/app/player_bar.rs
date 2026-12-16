@@ -331,7 +331,9 @@ impl MusicApp {
             } else {
                 0.0
             };
-            theme::karaoke(
+            // 与播放页复用同一套 KTV 逐字扫字：播放栏和播放页的扫色规则完全一致，
+            // 少维护一套 karaoke 调用；长歌词用 offset 做跑马灯跟随（clip 仍是 region）。
+            theme::karaoke_words(
                 ui.painter(),
                 ui,
                 region,
@@ -341,6 +343,7 @@ impl MusicApp {
                 self.sing_color(),
                 progress,
                 offset,
+                true,
                 false,
             );
             theme::text_in(

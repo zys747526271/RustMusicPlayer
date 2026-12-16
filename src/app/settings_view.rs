@@ -139,24 +139,12 @@ impl MusicApp {
                 ui,
                 p,
                 "歌词",
-                "当前行显著放大并逐字染色，上下行随距离缩小、虚化、渐隐；点击任意歌词行可跳转到对应时间",
+                "正中间那句最大最清晰并逐字扫色，上下行随距离缩小、虚化、渐隐；拖拽歌词可预览前后句，点击任意行跳转到对应时间",
             );
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::rich("本曲时间偏移", 10.6, p.text_dim));
-                let mut offset = self.active_lyric_offset();
-                if let Some(value) =
-                    widgets::slider_row(ui, offset, -5.0, 5.0, 220.0, p, accent, true)
-                {
-                    offset = value;
-                    self.set_active_lyric_offset(offset);
-                }
-                ui.label(theme::rich(format!("{:+.2} 秒", offset), 10.2, p.text_dim));
-            });
-            ui.add_space(10.0);
             ui.label(theme::rich(
-                "偏移只作用于当前曲目；没有选中曲目时作为新曲目的默认值。正值让歌词提前出现，负值让歌词延后出现。逐字扫色需要增强 LRC。",
-                10.2,
+                "单曲歌词偏移在播放页右键歌词 →「歌词偏移」里调整，只作用于当前曲目。逐字扫色需要增强 LRC。",
+                10.6,
                 p.text_dim,
             ));
             ui.add_space(10.0);
@@ -171,9 +159,15 @@ impl MusicApp {
                 self.lyric_settings_guard = true;
             }
             ui.add_space(8.0);
-            if widgets::button(ui, "重置本曲偏移", widgets::ButtonKind::Ghost, p, accent) {
-                self.set_active_lyric_offset(0.0);
-                self.notify("本曲歌词偏移已归零");
+            if widgets::button(
+                ui,
+                "重置所有歌曲的歌词偏移",
+                widgets::ButtonKind::Ghost,
+                p,
+                accent,
+            ) {
+                self.reset_all_lyric_offsets();
+                self.notify("已清空所有歌曲的单独歌词偏移");
             }
         });
     }
@@ -435,95 +429,7 @@ impl MusicApp {
                 self.config.scale_with_window = !scaled;
                 self.config.save();
             }
-            ui.add_space(8.0);
-            let converge = self.config.aurora_converge;
-            if switch_row(
-                ui,
-                "切歌极光：四面汇聚",
-                "关闭：旧极光缓慢横向移出、新极光从另一侧飘入；开启：新极光从四方缓缓飞来替换",
-                converge,
-                p,
-                accent,
-            ) {
-                self.config.aurora_converge = !converge;
-                self.config.save();
-            }
-            ui.add_space(8.0);
-            let reduce = self.config.reduce_aurora;
-            if switch_row(
-                ui,
-                "减弱流光效果",
-                "降低极光亮度与流动速度，减少低配设备的渲染压力",
-                reduce,
-                p,
-                accent,
-            ) {
-                self.config.reduce_aurora = !reduce;
-                self.config.save();
-            }
             ui.add_space(12.0);
-            // 封面呼吸光圈的音频驱动：三种模式就地展示效果与性能说明，点选即生效。
-            use crate::media::analysis::GlowDriver;
-            let current = GlowDriver::parse(&self.config.glow_driver);
-            ui.label(theme::rich("封面呼吸光圈", 11.6, p.text));
-            ui.add_space(4.0);
-            ui.label(theme::rich(
-                "选择光晕随音乐律动的方式；关闭可省电并降低 CPU 占用",
-                10.6,
-                p.text_dim,
-            ));
-            ui.add_space(6.0);
-            for driver in GlowDriver::ALL {
-                let selected = current == driver;
-                let (rect, response) = ui.allocate_exact_size(
-                    vec2(width - 48.0, if selected { 52.0 } else { 42.0 }),
-                    Sense::click(),
-                );
-                let bg = if selected {
-                    theme::with_opacity(accent, 0.12)
-                } else if response.hovered() {
-                    p.card_hover
-                } else {
-                    p.card
-                };
-                ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
-                if selected {
-                    ui.painter().rect_stroke(
-                        rect,
-                        theme::RADIUS_CTRL,
-                        egui::Stroke::new(1.2, accent),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let dot_color = if selected { accent } else { p.text_muted };
-                ui.painter().circle_filled(
-                    pos2(rect.left() + 18.0, rect.top() + 16.0),
-                    4.0,
-                    dot_color,
-                );
-                ui.painter().text(
-                    pos2(rect.left() + 30.0, rect.top() + 10.0),
-                    egui::Align2::LEFT_TOP,
-                    driver.label(),
-                    crate::fonts::font(11.4, true),
-                    if selected { p.text } else { p.text_muted },
-                );
-                if selected {
-                    ui.painter().text(
-                        pos2(rect.left() + 30.0, rect.top() + 28.0),
-                        egui::Align2::LEFT_TOP,
-                        driver.description(),
-                        crate::fonts::font(10.0, false),
-                        p.text_dim,
-                    );
-                }
-                response.clone().on_hover_cursor(CursorIcon::PointingHand);
-                if response.clicked() && !selected {
-                    self.set_glow_driver(driver);
-                }
-                ui.add_space(4.0);
-            }
-            ui.add_space(10.0);
             ui.label(theme::rich("强调色", 11.6, p.text_muted));
             ui.add_space(6.0);
             let swatch = ((width - 40.0 - 24.0) / 4.0).max(80.0);
@@ -574,6 +480,88 @@ impl MusicApp {
                     }
                 }
             });
+        });
+        ui.add_space(14.0);
+
+        // 背景极光：独立卡片，选框切换 正常 / 减弱 / 完全关闭。
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "背景极光",
+                "播放页与播放条背后的流光；关闭可彻底不绘制极光，减弱则降低亮度与流速省电",
+            );
+            ui.add_space(12.0);
+            let mode = self.aurora_mode();
+            let (mode_label, mode_desc) = match mode {
+                "off" => ("完全关闭", "整片极光都不绘制，只留纯色背景，最省 GPU"),
+                "reduced" => ("减弱", "降低极光亮度与流动速度，减少低配设备渲染压力"),
+                _ => ("正常", "极光随播放渐亮、暂停渐灭，保留完整流动感"),
+            };
+            let options: [(&str, &str); 3] = [
+                ("正常", "完整亮度与流速，观感最佳"),
+                ("减弱", "亮度与流速降低，省电省 GPU"),
+                ("完全关闭", "整片极光都不画，只留纯色背景"),
+            ];
+            if let Some(index) =
+                option_picker(ui, "极光模式", mode_label, mode_desc, &options, p, accent)
+            {
+                let chosen = match index {
+                    0 => "normal",
+                    1 => "reduced",
+                    _ => "off",
+                };
+                self.config.aurora_mode = chosen.to_string();
+                self.config.reduce_aurora = false;
+                self.config.save();
+                self.notify(format!("背景极光：{}", options[index].0));
+            }
+            ui.add_space(4.0);
+            let converge = self.config.aurora_converge;
+            if switch_row(
+                ui,
+                "切歌时四面汇聚",
+                "关闭：旧极光横向移出、新极光从另一侧飘入；开启：新极光从四方缓缓飞来替换",
+                converge,
+                p,
+                accent,
+            ) {
+                self.config.aurora_converge = !converge;
+                self.config.save();
+            }
+        });
+        ui.add_space(14.0);
+
+        // 封面呼吸光圈：独立卡片，选框切换 正常 / 关闭 / RMS / FFT。
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "封面呼吸光圈",
+                "专辑封面背后那圈彩色光晕的呼吸方式；点开选框可看每种效果与性能说明",
+            );
+            ui.add_space(12.0);
+            use crate::media::analysis::GlowDriver;
+            let current = GlowDriver::parse(&self.config.glow_driver);
+            let options: [(&str, &str); 4] = [
+                (GlowDriver::Normal.label(), GlowDriver::Normal.description()),
+                (GlowDriver::Off.label(), GlowDriver::Off.description()),
+                (GlowDriver::Rms.label(), GlowDriver::Rms.description()),
+                (GlowDriver::Fft.label(), GlowDriver::Fft.description()),
+            ];
+            if let Some(index) = option_picker(
+                ui,
+                "光圈驱动",
+                current.label(),
+                current.description(),
+                &options,
+                p,
+                accent,
+            ) {
+                let driver = GlowDriver::ALL[index];
+                self.set_glow_driver(driver);
+                self.notify(format!("光圈：{}", driver.label()));
+            }
         });
     }
 
@@ -1204,4 +1192,89 @@ fn switch_row(
     });
     ui.add_space(4.0);
     toggled
+}
+
+/// 弹出式选框：左侧标题 + 当前值，点击当前值弹出选项（每项带说明），返回选中序号。
+/// 用于「封面光圈」「背景极光」这类多选项，点开像右键菜单，不占用整页高度。
+fn option_picker(
+    ui: &mut egui::Ui,
+    title: &str,
+    current_label: &str,
+    current_desc: &str,
+    options: &[(&str, &str)],
+    p: Palette,
+    accent: Color32,
+) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - 176.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(text_w, 40.0), Layout::top_down(Align::Min), |ui| {
+            ui.add_space(1.0);
+            ui.label(theme::rich(title, 12.3, p.text));
+            ui.label(theme::rich(current_desc, 10.4, p.text_dim));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 用 egui 原生 menu_button：点击即弹出选项菜单，点外部自动关闭。
+            // 每项两行（标题 + 说明），选中项高亮，点选后回传序号。
+            let response = ui.menu_button(current_label, |ui| {
+                ui.set_min_width(248.0);
+                for (index, (opt_label, opt_desc)) in options.iter().enumerate() {
+                    let selected = opt_label == &current_label;
+                    let (rect, rsp) = ui.allocate_exact_size(
+                        vec2(ui.available_width().max(180.0), 44.0),
+                        Sense::click(),
+                    );
+                    ui.painter().rect_filled(
+                        rect,
+                        theme::RADIUS_SM,
+                        if selected {
+                            theme::with_opacity(accent, 0.14)
+                        } else if rsp.hovered() {
+                            p.card_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                    );
+                    ui.painter().circle_filled(
+                        pos2(rect.left() + 13.0, rect.top() + 15.0),
+                        4.0,
+                        if selected { accent } else { p.text_dim },
+                    );
+                    theme::text_in_bold(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            rect.min + vec2(24.0, 3.0),
+                            vec2(rect.width() - 30.0, 18.0),
+                        ),
+                        opt_label,
+                        11.6,
+                        if selected { accent } else { p.text },
+                    );
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            rect.min + vec2(24.0, 22.0),
+                            vec2(rect.width() - 30.0, 18.0),
+                        ),
+                        opt_desc,
+                        9.6,
+                        p.text_dim,
+                    );
+                    rsp.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    if rsp.clicked() {
+                        picked = Some(index);
+                        ui.close();
+                    }
+                }
+            });
+            response
+                .response
+                .clone()
+                .on_hover_cursor(CursorIcon::PointingHand);
+        });
+    });
+    ui.add_space(6.0);
+    picked
 }

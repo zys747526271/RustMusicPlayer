@@ -215,6 +215,10 @@ pub struct MusicApp {
     lyric_drag_last_y: f32,
     lyric_drag_idle_at: Option<Instant>,
     lyric_previewing: bool,
+    /// 拖拽回弹期：停手待机结束后用柔和的指数缓动回到正在播放的行，落位后清除。
+    lyric_rebounding: bool,
+    /// 光圈音频驱动脉冲的 UI 层慢速平滑值（避免 RMS/FFT 的逐帧闪动）。
+    glow_smooth: f32,
     /// 上一帧时间与步长
     last_frame: Instant,
     dt: f32,
@@ -476,6 +480,8 @@ impl MusicApp {
             lyric_drag_last_y: 0.0,
             lyric_drag_idle_at: None,
             lyric_previewing: false,
+            lyric_rebounding: false,
+            glow_smooth: 0.0,
             last_frame: Instant::now(),
             dt: 0.0,
             bar_scroll: 0.0,
@@ -568,22 +574,56 @@ impl MusicApp {
         self.accent.accent()
     }
 
-    /// 极光强度：开启「减弱流光」时降半，仍保留呼吸感但减少绘制开销。
-    fn aurora_intensity(&self) -> f32 {
-        if self.config.reduce_aurora {
-            self.aurora * 0.55
-        } else {
-            self.aurora
+    /// 极光模式：normal / reduced / off。旧配置的 reduce_aurora 合并进来。
+    fn aurora_mode(&self) -> &'static str {
+        match self.config.aurora_mode.as_str() {
+            "off" => "off",
+            "reduced" => "reduced",
+            // 兼容：旧版只开过「减弱流光」开关的用户切到 reduced。
+            _ if self.config.reduce_aurora => "reduced",
+            _ => "normal",
         }
     }
 
-    /// 当前呼吸光圈的驱动强度：关闭时返回 None，绘制层回退到时间正弦。
+    /// 极光强度：完全关闭时返回 0（绘制层不画极光），减弱时降半。
+    fn aurora_intensity(&self) -> f32 {
+        match self.aurora_mode() {
+            "off" => 0.0,
+            "reduced" => self.aurora * 0.42,
+            _ => self.aurora,
+        }
+    }
+
+    /// 光圈是否整圈关闭（Off 时封面背后一点光晕都不画）。
+    fn glow_disabled(&self) -> bool {
+        use crate::media::analysis::GlowDriver;
+        GlowDriver::parse(&self.config.glow_driver) == GlowDriver::Off
+    }
+
+    /// 当前呼吸光圈的驱动强度：Normal 返回 None（绘制层用时间正弦），
+    /// RMS/FFT 返回分析脉冲，Off 返回 None 但绘制层会整体跳过。
     fn glow_pulse(&self) -> Option<f32> {
         use crate::media::analysis::GlowDriver;
-        if GlowDriver::parse(&self.config.glow_driver) == GlowDriver::Off {
-            return None;
+        match GlowDriver::parse(&self.config.glow_driver) {
+            GlowDriver::Rms | GlowDriver::Fft => Some(self.glow_smooth),
+            _ => None,
         }
-        self.audio.as_ref().map(|engine| engine.analysis().pulse())
+    }
+
+    /// 更新光圈脉冲的慢速平滑：上升稍快、回落更慢，形成优雅的大幅呼吸而非频闪。
+    fn update_glow_smooth(&mut self, dt: f32) {
+        use crate::media::analysis::GlowDriver;
+        let mode = GlowDriver::parse(&self.config.glow_driver);
+        let target = match mode {
+            GlowDriver::Rms | GlowDriver::Fft => self
+                .audio
+                .as_ref()
+                .map(|engine| engine.analysis().pulse())
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let rate = if target > self.glow_smooth { 2.6 } else { 1.5 };
+        self.glow_smooth += (target - self.glow_smooth) * (1.0 - (-dt * rate).exp());
     }
 
     /// 切换呼吸光圈驱动并立即生效、落盘。
@@ -1351,6 +1391,7 @@ impl MusicApp {
                     self.lyric_drag_moved = false;
                     self.lyric_drag_idle_at = None;
                     self.lyric_previewing = false;
+                    self.lyric_rebounding = false;
                     self.bar_scroll = 0.0;
                     let key = path.to_string_lossy().into_owned();
                     self.store.record_play(&key);
@@ -1563,6 +1604,7 @@ impl MusicApp {
         self.lyric_drag_moved = false;
         self.lyric_drag_idle_at = None;
         self.lyric_previewing = false;
+        self.lyric_rebounding = false;
         self.bar_scroll = 0.0;
         self.pause_pending = false;
         self.fade_gain = 1.0;
@@ -2053,6 +2095,7 @@ impl MusicApp {
             0.55
         };
         self.aurora += (aurora_target - self.aurora) * (1.0 - (-dt * rate).exp());
+        self.update_glow_smooth(dt);
 
         // 切歌极光过渡：横向滑行约 3 秒、四面汇聚约 3.4 秒。
         // 用固定时长推进线性进度，缓动交给绘制端；这样不会像指数逼近那样
@@ -2143,19 +2186,21 @@ impl MusicApp {
             self.lyric_pos = 0.0;
             self.lyric_velocity = 0.0;
             self.lyric_previewing = false;
+            self.lyric_rebounding = false;
             return;
         }
-        // 拖拽预览期间冻结自动跟随；停手 900ms 后再平滑回到正在播放的行。
+        // 拖拽预览期间冻结自动跟随；停手 750ms 后进入柔和回弹，缓缓回到播放行。
         if self.lyric_previewing {
             let cooling = self
                 .lyric_drag_idle_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(750));
             if self.lyric_drag_active || cooling {
                 return;
             }
             self.lyric_previewing = false;
             self.lyric_drag_idle_at = None;
             self.lyric_velocity = 0.0;
+            self.lyric_rebounding = true;
         }
         let offset = self.active_lyric_offset();
         let position = Duration::from_secs_f32(self.seek_secs.max(0.0));
@@ -2166,12 +2211,22 @@ impl MusicApp {
         };
         let target = lyrics::active_index(lines, adjusted).unwrap_or(0) as f32;
         let target = target.clamp(0.0, (lines.len() - 1) as f32);
-        if !self.lyric_ready || (target - self.lyric_pos).abs() > 5.0 {
+        if self.lyric_rebounding {
+            // 柔和回弹：指数缓动（约 0.8s 落位），越接近目标越慢，没有弹簧的过冲。
+            let rate = 1.0 - (-dt * 4.2).exp();
+            self.lyric_pos += (target - self.lyric_pos) * rate;
+            self.lyric_velocity = 0.0;
+            if (target - self.lyric_pos).abs() < 0.015 {
+                self.lyric_pos = target;
+                self.lyric_rebounding = false;
+                self.lyric_ready = true;
+            }
+        } else if !self.lyric_ready || (target - self.lyric_pos).abs() > 5.0 {
             self.lyric_pos = target;
             self.lyric_velocity = 0.0;
             self.lyric_ready = true;
         } else {
-            // 弹簧滚动：行号先加速再缓缓落位，拖动进度造成的远距离跳变仍直接 snap。
+            // 正常跟随的弹簧滚动：行号先加速再缓缓落位。
             let (position, velocity) =
                 lyrics::view::spring_step(self.lyric_pos, self.lyric_velocity, target, dt);
             self.lyric_pos = position;
@@ -2215,8 +2270,12 @@ impl MusicApp {
             .get(active + 1)
             .map(|next| next.time)
             .unwrap_or_else(|| line.time + Duration::from_secs(4));
-        let span = end.saturating_sub(line.time).as_secs_f32().max(0.4);
-        let progress = ((adjusted.saturating_sub(line.time).as_secs_f32()) / span).clamp(0.0, 1.0);
+        // 播放栏与播放页复用同一套进度解析：有逐字轴走 KTV 逐字进度，
+        // 没有则退化为整行扫光。这样两处扫字完全一致，也少维护一套逻辑。
+        let progress = lyrics::word_progress(line, adjusted, end).unwrap_or_else(|| {
+            let span = end.saturating_sub(line.time).as_secs_f32().max(0.4);
+            ((adjusted.saturating_sub(line.time).as_secs_f32()) / span).clamp(0.0, 1.0)
+        });
         Some((line.text.clone(), progress))
     }
 
@@ -2248,6 +2307,15 @@ impl MusicApp {
             self.config.lyric_offset = value;
             self.request_config_save();
         }
+        self.lyric_ready = false;
+    }
+
+    /// 重置所有曲目的歌词偏移（含全局默认值），设置页的「全局重置」入口。
+    fn reset_all_lyric_offsets(&mut self) {
+        self.store.clear_all_lyric_offsets();
+        self.store.save();
+        self.config.lyric_offset = 0.0;
+        self.request_config_save();
         self.lyric_ready = false;
     }
 

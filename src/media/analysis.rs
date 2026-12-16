@@ -19,9 +19,11 @@ use std::time::Duration;
 /// 呼吸光圈的驱动方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GlowDriver {
-    /// 关闭：不插入分析节点，光圈按固定时间正弦缓慢呼吸。
-    #[default]
+    /// 关闭：整圈光晕都不绘制，零开销。
     Off,
+    /// 正常呼吸：按固定时间正弦缓慢起伏，不读取音频数据。
+    #[default]
+    Normal,
     /// RMS 能量探针：跟随整体音量，成本极低。
     Rms,
     /// FFT 频段驱动：低频推外扩、高频提亮度，成本中等。
@@ -29,19 +31,30 @@ pub enum GlowDriver {
 }
 
 impl GlowDriver {
-    pub const ALL: [GlowDriver; 3] = [GlowDriver::Off, GlowDriver::Rms, GlowDriver::Fft];
+    pub const ALL: [GlowDriver; 4] = [
+        GlowDriver::Off,
+        GlowDriver::Normal,
+        GlowDriver::Rms,
+        GlowDriver::Fft,
+    ];
 
     pub fn parse(value: &str) -> Self {
         match value {
+            // 新语义：none = 整圈关闭。
+            "none" => GlowDriver::Off,
+            // 兼容 v2.0.0：旧配置里 "off" 表示「按时间正弦呼吸」，即现在的 Normal，
+            // 所以 off / normal / 缺省都落到 Normal，升级不会让已有光圈突然消失。
+            "off" | "normal" => GlowDriver::Normal,
             "rms" => GlowDriver::Rms,
             "fft" => GlowDriver::Fft,
-            _ => GlowDriver::Off,
+            _ => GlowDriver::Normal,
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            GlowDriver::Off => "off",
+            GlowDriver::Off => "none",
+            GlowDriver::Normal => "off",
             GlowDriver::Rms => "rms",
             GlowDriver::Fft => "fft",
         }
@@ -49,21 +62,23 @@ impl GlowDriver {
 
     pub fn label(self) -> &'static str {
         match self {
-            GlowDriver::Off => "关闭（节省性能）",
+            GlowDriver::Off => "关闭光圈",
+            GlowDriver::Normal => "正常呼吸",
             GlowDriver::Rms => "RMS 能量探针",
             GlowDriver::Fft => "FFT 频段驱动",
         }
     }
 
-    /// 设置弹窗里的说明：视觉效果与性能成本都写清楚。
+    /// 选择后提示与设置弹窗里的说明：视觉效果与性能成本都写清楚。
     pub fn description(self) -> &'static str {
         match self {
-            GlowDriver::Off => "光圈按固定节奏缓慢呼吸，不读取音频数据，零额外开销。",
+            GlowDriver::Off => "整圈光晕完全关闭，封面周围不再有彩色光圈，最省电。",
+            GlowDriver::Normal => "光圈按固定节奏缓慢柔和地呼吸，不读取音频数据，零额外开销。",
             GlowDriver::Rms => {
-                "取 10ms 窗口的整体响度，音量越大光晕越亮越外扩。跟随平缓，几乎不占 CPU。"
+                "取 10ms 窗口的整体响度，音量越大光晕越亮越外扩；经慢速平滑，柔和跟随、几乎不占 CPU。"
             }
             GlowDriver::Fft => {
-                "1024 点频谱拆成低/中/高频：鼓点推动外扩、高频提升亮度，节奏感最强，CPU 占用中等。"
+                "1024 点频谱拆成低/中/高频：鼓点推动外扩、高频提升亮度；经慢速平滑，节奏感强、CPU 占用中等。"
             }
         }
     }
@@ -296,7 +311,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let sample = self.inner.next()?;
         match self.active {
-            GlowDriver::Off => {}
+            GlowDriver::Off | GlowDriver::Normal => {}
             GlowDriver::Rms => self.tap_rms(sample),
             GlowDriver::Fft => self.tap_fft(sample),
         }
@@ -350,7 +365,11 @@ mod tests {
         for driver in GlowDriver::ALL {
             assert_eq!(GlowDriver::parse(driver.key()), driver);
         }
-        assert_eq!(GlowDriver::parse("nope"), GlowDriver::Off);
+        assert_eq!(GlowDriver::parse("nope"), GlowDriver::Normal);
+        // 兼容旧配置：off 语义升级为「正常呼吸」，none 才是整圈关闭。
+        assert_eq!(GlowDriver::parse("off"), GlowDriver::Normal);
+        assert_eq!(GlowDriver::parse(""), GlowDriver::Normal);
+        assert_eq!(GlowDriver::parse("none"), GlowDriver::Off);
     }
 
     #[test]

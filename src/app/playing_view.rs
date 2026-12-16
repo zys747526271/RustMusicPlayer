@@ -235,28 +235,31 @@ impl MusicApp {
         // 封面飞行：舞台布局仍按目标位置算，歌词区不会跟着抖；
         // 只有封面与光晕从播放条小图插值放大，收起时沿原路缩回。
         let drawn_cover = lerp_rect(from_cover, cover_rect, t);
-        if let Some(colors) = self.theme_colors() {
-            // 不裁到 stage：光晕被 stage 边界切掉会在左上留下一块突兀的灰色矩形
-            theme::edge_glow(
-                ui.painter(),
-                drawn_cover,
-                &colors.glow,
-                self.clock,
-                (0.55 + 0.45 * self.aurora).min(1.0),
-                self.dark(),
-                self.glow_pulse(),
-            );
-        } else {
-            theme::radial_glow(
-                ui.painter(),
-                drawn_cover.center(),
-                drawn_cover.width() * (0.74 + 0.05 * (self.clock * 0.8).sin()),
-                if self.dark() {
-                    accent
-                } else {
-                    theme::mix(accent, Color32::BLACK, 0.25)
-                },
-            );
+        // 关闭光圈时整圈光晕都不画（需求 7），只留下封面本身。
+        if !self.glow_disabled() {
+            if let Some(colors) = self.theme_colors() {
+                // 不裁到 stage：光晕被 stage 边界切掉会在左上留下一块突兀的灰色矩形
+                theme::edge_glow(
+                    ui.painter(),
+                    drawn_cover,
+                    &colors.glow,
+                    self.clock,
+                    (0.55 + 0.45 * self.aurora).min(1.0),
+                    self.dark(),
+                    self.glow_pulse(),
+                );
+            } else {
+                theme::radial_glow(
+                    ui.painter(),
+                    drawn_cover.center(),
+                    drawn_cover.width() * (0.62 + 0.30 * self.glow_pulse().unwrap_or(0.5)),
+                    if self.dark() {
+                        accent
+                    } else {
+                        theme::mix(accent, Color32::BLACK, 0.25)
+                    },
+                );
+            }
         }
         self.draw_cover(ui, drawn_cover, index, (10.0 + 6.0 * t) as u8);
         // 封面只负责飞行，不承载收起点击；收起按钮与曲目信息留在底栏原位。
@@ -394,7 +397,14 @@ impl MusicApp {
                 None
             };
             let active_y = lyric_active_center_y(body, cover_center);
-            self.draw_lyrics_page(ui, body, index, active_y);
+            // 歌词复用封面的展开/收起缓动：展开早段从播放栏方向（下方）滑入并淡入，
+            // 收起时滑回淡出，交接帧位置与主页播放条同一套 t，观感像歌词跟着封面一起飞。
+            let flight = t.clamp(0.0, 1.0);
+            let flight_y = active_y + (1.0 - flight) * 26.0;
+            ui.scope(|ui| {
+                ui.set_opacity(flight.max(0.04));
+                self.draw_lyrics_page(ui, body, index, flight_y);
+            });
         }
     }
 
@@ -490,6 +500,7 @@ impl MusicApp {
             self.lyric_drag_last_y = origin.y;
             self.lyric_drag_idle_at = None;
             self.lyric_previewing = true;
+            self.lyric_rebounding = false;
         }
         if self.lyric_drag_active {
             if let Some(pos) = pointer_pos {
@@ -517,6 +528,41 @@ impl MusicApp {
         // 当前行必须按真实时间取，不能用平滑的 lyric_pos：拖动进度时平滑值还在
         // 半路，会让「高亮行」与「扫色进度」错开一行，看起来像整行忽然变色。
         let active_line = lyrics::active_index(lines, now).unwrap_or(0);
+        // 视觉焦点行 = 小数滚动位置取整：正中间那句永远最大最清晰。
+        // 拖拽预览时 pos 跟着手指走，原来的播放句被拖离中心后自然缩小、虚化。
+        let focus_line = pos.round() as usize;
+
+        // 收集本帧真正悬停的行：背景框只在鼠标碰到某一句时才出现（需求 2）。
+        // 先跑一遍命中检测拿到 hovered，再在绘制时据此画框，避免边画边抢交互。
+        let mut hovered_line: Option<usize> = None;
+        for (i, line) in lines.iter().enumerate().take(last).skip(first) {
+            let y = center_y + (i as f32 - pos) * line_h;
+            let edge = ((y - rect.top()) / 76.0)
+                .min((rect.bottom() - y) / 76.0)
+                .clamp(0.0, 1.0);
+            let distance = (i as f32 - pos).abs();
+            let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
+            if edge <= 0.05 || fade <= 0.05 {
+                continue;
+            }
+            let hit = Rect::from_center_size(
+                pos2(rect.center().x, y),
+                vec2(rect.width() - 6.0, line_h - 6.0),
+            )
+            .intersect(rect);
+            if !hit.is_positive() {
+                continue;
+            }
+            let response = ui.interact(hit, ui.scope_id().with(("lyric", i)), Sense::click());
+            if response.hovered() {
+                hovered_line = Some(i);
+                response.clone().on_hover_cursor(CursorIcon::PointingHand);
+            }
+            // 拖拽结束这一帧的 clicked 不算点歌；再次点击某一行才从该行播放。
+            if response.clicked() && !self.lyric_drag_moved {
+                seek = Some(line.time);
+            }
+        }
 
         for i in first..last {
             let delta = i as f32 - pos;
@@ -525,115 +571,114 @@ impl MusicApp {
                 continue;
             }
             let distance = delta.abs();
-            // QQ 音乐式渐隐：越远离当前行越淡，未播放（下方）与已播放（上方）都渐隐。
+            // QQ 音乐式渐隐：越远离中心越淡，未播放（下方）与已播放（上方）都渐隐。
             let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
-            let is_active = i == active_line;
+            let is_focus = i == focus_line;
             // 靠近上下边缘的行淡出（比画一条遮罩矩形更干净，浅色主题也不会出现白块）
             let edge = ((y - rect.top()) / 76.0)
                 .min((rect.bottom() - y) / 76.0)
                 .clamp(0.0, 1.0);
-            // 视图模型统一决定字号、景深虚化与透明度：当前行明显更大更清晰，
-            // 上下行按距离平滑缩小、变糊、变淡，滚动时层次一眼可见。
-            let base_size = lyrics::view::font_size(line_h, distance, is_active, font_scale);
-            // 长句按可用宽度自适应字号，保证一整行完整显示而不是被裁掉或加省略号。
+            // 视图模型：正中间那句明显更大更清晰，上下行按到中心的距离平滑缩小、
+            // 变糊、变淡；拖拽时播放句离开中心也会跟着变小变虚。
+            let base_size = lyrics::view::font_size(line_h, distance, is_focus, font_scale);
             let size = theme::fitted_size(
                 ui,
                 &lines[i].text,
                 base_size,
                 rect.width() - 14.0,
-                if is_active { 0.62 } else { 0.52 },
+                if is_focus { 0.62 } else { 0.52 },
             );
-            let frosted = blur_others && blur_strength > 0.0 && !is_active;
+            let frosted = blur_others && blur_strength > 0.0 && !is_focus;
             let (view_alpha, view_blur) =
-                lyrics::view::visibility(distance, edge, blur_strength, is_active);
+                lyrics::view::visibility(distance, edge, blur_strength, is_focus);
             let row_blur = if frosted { view_blur } else { 0.0 };
             let alpha_float = if frosted {
                 view_alpha
-            } else if is_active {
+            } else if is_focus {
                 edge
             } else {
                 edge * (0.30 + 0.70 * fade) * if blur_others { 0.62 } else { 1.0 }
             };
             let alpha = (alpha_float * 255.0).clamp(0.0, 255.0) as u8;
-            let base_color = if !is_active && blur_others && !frosted {
+            let base_color = if !is_focus && blur_others && !frosted {
                 theme::mix(custom_base, on_media, 0.35)
             } else {
                 custom_base
             };
             let color = theme::with_alpha(base_color, alpha);
 
-            // 只有真正可见的歌词行才接收点击。上下淡出的行（edge≈0）过去仍有
-            // 透明命中区，会盖住曲目信息和底部控制栏，点空白也能触发歌词跳转。
-            let hit = Rect::from_center_size(
-                pos2(rect.center().x, y),
-                vec2(rect.width() - 6.0, line_h - 6.0),
-            )
-            .intersect(rect);
-            if edge > 0.05 && fade > 0.05 && hit.is_positive() {
-                let response = ui
-                    .interact(hit, ui.scope_id().with(("lyric", i)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                // 非当前行不再画悬停底板；只有当前播放行保留强调框，
-                // 避免鼠标扫过时每一行都闪出一个上色框。
-                // 拖拽结束这一帧的 clicked 不算点歌；再次点击某一行才从该行播放。
-                if response.clicked() && !self.lyric_drag_moved {
-                    seek = Some(lines[i].time);
-                }
-            }
-
-            if is_active {
-                let region = Rect::from_center_size(
-                    pos2(rect.center().x, y),
-                    vec2(rect.width() - 10.0, line_h),
-                );
-                let base = theme::with_alpha(custom_base, 235);
-                // 当前行背后一层极淡的光晕：在极光背景上把「正在唱哪一句」一眼标出来，
-                // 透明度很低，不会盖住背景颜色，也不会影响文字对比度。
-                let glow_alpha = if self.dark() { 22 } else { 14 };
-                painter.rect_filled(
+            let region =
+                Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 10.0, line_h));
+            // 背景框：只在鼠标悬停某一句时出现，当前播放/焦点行平时不带任何底板。
+            if hovered_line == Some(i) && edge > 0.05 {
+                let wash = theme::with_alpha(sing_color, if self.dark() { 26 } else { 18 });
+                painter.rect_filled(region, theme::RADIUS_SM, wash);
+                painter.rect_stroke(
                     region,
                     theme::RADIUS_SM,
-                    theme::with_alpha(sing_color, glow_alpha),
+                    egui::Stroke::new(1.0, theme::with_alpha(sing_color, 90)),
+                    egui::StrokeKind::Inside,
                 );
-                // 有逐字时间轴走 KTV 逐字染色；普通 LRC 没有逐字轴时，
-                // 用行内进度做「从左到右逐渐染色」的扫光，而不是整行一下变红。
-                if let Some(progress) = lyrics::word_progress(&lines[i], now) {
-                    theme::karaoke_words(
-                        &painter,
-                        ui,
-                        region,
-                        &lines[i].text,
-                        size,
-                        base,
-                        sing_color,
-                        progress,
-                        true,
-                        lyric_bold,
-                    );
+            }
+
+            if is_focus {
+                let base = theme::with_alpha(custom_base, 235);
+                // 有逐字时间轴且这一行正是播放句：走 KTV 逐字染色。
+                // 拖拽预览时中心行不是播放句，用完整大字体显示（不扫色）。
+                let line_end = lines
+                    .get(i + 1)
+                    .map(|next| next.time)
+                    .unwrap_or(lines[i].time + Duration::from_secs(6));
+                let word = lyrics::word_progress(&lines[i], now, line_end);
+                if i == active_line && !self.lyric_previewing && !self.lyric_rebounding {
+                    if let Some(progress) = word {
+                        theme::karaoke_words(
+                            &painter,
+                            ui,
+                            region,
+                            &lines[i].text,
+                            size,
+                            base,
+                            sing_color,
+                            progress,
+                            0.0,
+                            true,
+                            lyric_bold,
+                        );
+                    } else {
+                        let end = lines
+                            .get(i + 1)
+                            .map(|next| next.time)
+                            .unwrap_or(lines[i].time + Duration::from_secs(4));
+                        let span = end.saturating_sub(lines[i].time).as_secs_f32().max(0.4);
+                        let sweep = (now.saturating_sub(lines[i].time).as_secs_f32() / span)
+                            .clamp(0.0, 1.0);
+                        theme::karaoke(
+                            &painter,
+                            ui,
+                            region,
+                            &lines[i].text,
+                            size,
+                            base,
+                            sing_color,
+                            sweep,
+                            0.0,
+                            lyric_bold,
+                        );
+                    }
                 } else {
-                    let end = lines
-                        .get(i + 1)
-                        .map(|next| next.time)
-                        .unwrap_or(lines[i].time + Duration::from_secs(4));
-                    let span = end.saturating_sub(lines[i].time).as_secs_f32().max(0.4);
-                    let sweep =
-                        (now.saturating_sub(lines[i].time).as_secs_f32() / span).clamp(0.0, 1.0);
-                    theme::karaoke(
-                        &painter,
+                    // 焦点行但非播放句：完整清晰显示（预览态不扫色）。
+                    let galley = theme::single_line(
                         ui,
-                        region,
                         &lines[i].text,
-                        size,
+                        crate::fonts::font(size, lyric_bold),
                         base,
-                        sing_color,
-                        sweep,
-                        0.0,
-                        lyric_bold,
                     );
+                    let y0 = y - galley.size().y / 2.0 + size * 0.045;
+                    painter.galley(pos2(rect.left(), y0), galley, base);
                 }
             } else {
                 // 完整显示，不再用省略号截断；字号已在上面按可用宽度自适应缩小。
-                // 非当前行开启虚化时走整行毛玻璃绘制（高斯偏移叠加 + 磨砂底板）。
                 if frosted {
                     let line_rect = Rect::from_center_size(
                         pos2(rect.center().x, y),
@@ -644,7 +689,7 @@ impl MusicApp {
                         ui,
                         line_rect,
                         &lines[i].text,
-                        crate::fonts::font(size, lyric_bold && is_active),
+                        crate::fonts::font(size, false),
                         color,
                         row_blur,
                     );
@@ -652,7 +697,7 @@ impl MusicApp {
                     let galley = theme::single_line(
                         ui,
                         &lines[i].text,
-                        crate::fonts::font(size, lyric_bold && is_active),
+                        crate::fonts::font(size, false),
                         color,
                     );
                     let y0 = y - galley.size().y / 2.0 + size * 0.045;

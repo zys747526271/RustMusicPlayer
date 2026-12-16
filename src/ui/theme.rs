@@ -907,14 +907,19 @@ pub fn edge_glow(
         return;
     }
     let intensity = intensity.clamp(0.0, 1.0);
-    // 有音频脉冲时按响度/频段呼吸；否则回退到原来的时间正弦。
+    // 呼吸曲线：正常模式用更慢的时间正弦（约 20s 一个周期），并做一次
+    // smoothstep 让波峰波谷停留更久，观感优雅不急促；音频模式用 UI 层已平滑的脉冲。
     let breathe = match audio_pulse {
         Some(pulse) => pulse.clamp(0.0, 1.0),
-        None => 0.5 + 0.5 * (t * 0.45).sin(),
+        None => {
+            let raw = 0.5 + 0.5 * (t * 0.31).sin();
+            raw * raw * (3.0 - 2.0 * raw)
+        }
     };
-    let reach = cover.width() * (0.66 + 0.24 * breathe) * (0.70 + 0.30 * intensity);
+    // 幅度明显：外扩从 0.52 到 0.92 倍封面宽，亮度也随之起伏。
+    let reach = cover.width() * (0.52 + 0.40 * breathe) * (0.70 + 0.30 * intensity);
     let alpha =
-        ((if dark { 168.0 } else { 186.0 }) * intensity * (0.82 + 0.18 * breathe)).min(255.0) as u8;
+        ((if dark { 172.0 } else { 190.0 }) * intensity * (0.60 + 0.40 * breathe)).min(255.0) as u8;
     if alpha < 2 {
         return;
     }
@@ -1354,6 +1359,7 @@ pub fn karaoke_words(
     base: Color32,
     active: Color32,
     progress: f32,
+    offset: f32,
     left_align: bool,
     bold: bool,
 ) {
@@ -1369,10 +1375,11 @@ pub fn karaoke_words(
         crate::fonts::font(size, bold),
         Color32::PLACEHOLDER,
     );
+    // offset 用于播放栏跑马灯：文字整体左移，但 clip 仍是 rect，溢出部分被裁掉。
     let x = if left_align {
-        rect.left()
+        rect.left() - offset
     } else {
-        rect.center().x - galley.size().x / 2.0
+        rect.center().x - galley.size().x / 2.0 - offset
     };
     let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
     let clip = painter.with_clip_rect(rect);

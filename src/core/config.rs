@@ -109,9 +109,12 @@ pub struct Config {
     /// 非当前行毛玻璃模糊强度（0~1），越大越虚；0 时即便开启也不模糊
     #[serde(default = "default_half")]
     pub lyric_blur_strength: f32,
-    /// 封面呼吸光圈驱动：off（关闭）/ rms（能量探针）/ fft（频段驱动）
+    /// 封面呼吸光圈驱动：off（正常呼吸）/ none（整圈关闭）/ rms（能量探针）/ fft（频段驱动）
     #[serde(default = "default_glow_driver")]
     pub glow_driver: String,
+    /// 背景极光模式：normal（正常）/ reduced（减弱）/ off（完全关闭）
+    #[serde(default = "default_aurora_mode")]
+    pub aurora_mode: String,
     /// 写入这份配置时的应用根目录。整个应用文件夹搬走后，用它把曲库等路径一起迁过去。
     #[serde(default)]
     pub saved_root: Option<PathBuf>,
@@ -127,6 +130,10 @@ fn default_one() -> f32 {
 
 fn default_glow_driver() -> String {
     "off".to_string()
+}
+
+fn default_aurora_mode() -> String {
+    "normal".to_string()
 }
 
 fn default_accent() -> String {
@@ -214,6 +221,7 @@ impl Default for Config {
             lyric_blur_others: false,
             lyric_blur_strength: 0.5,
             glow_driver: default_glow_driver(),
+            aurora_mode: default_aurora_mode(),
             saved_root: Some(paths::app_root()),
         }
     }
@@ -336,7 +344,8 @@ mode = "one"
         assert!(!cfg.lyric_blur_others);
         assert_eq!(cfg.lyric_blur_strength, 0.5);
         assert!(cfg.lyric_base_color.is_empty());
-        assert_eq!(cfg.glow_driver, "off", "旧配置默认关闭音频驱动光圈");
+        assert_eq!(cfg.glow_driver, "off", "旧配置的 off 现在表示正常呼吸");
+        assert_eq!(cfg.aurora_mode, "normal", "旧配置默认正常极光");
     }
 
     #[test]
@@ -363,6 +372,7 @@ mode = "one"
         cfg.lyric_blur_others = true;
         cfg.lyric_blur_strength = 0.8;
         cfg.glow_driver = "fft".to_string();
+        cfg.aurora_mode = "reduced".to_string();
         let text = toml::to_string_pretty(&cfg).unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded.accent, "blue");
@@ -385,6 +395,7 @@ mode = "one"
         assert!(loaded.lyric_blur_others);
         assert_eq!(loaded.lyric_blur_strength, 0.8);
         assert_eq!(loaded.glow_driver, "fft");
+        assert_eq!(loaded.aurora_mode, "reduced");
     }
 
     #[test]

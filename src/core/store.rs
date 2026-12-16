@@ -227,6 +227,11 @@ impl Store {
         }
     }
 
+    /// 清空所有曲目的单独歌词偏移（设置页「全局重置」用）。
+    pub fn clear_all_lyric_offsets(&mut self) {
+        self.lyric_offsets.clear();
+    }
+
     /// 切换喜欢状态，返回切换后的状态。
     pub fn toggle_like(&mut self, path: &str) -> bool {
         if let Some(index) = self.likes.iter().position(|entry| entry == path) {

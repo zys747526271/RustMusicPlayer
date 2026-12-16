@@ -147,10 +147,22 @@ impl AudioEngine {
                 e
             })?))
         } else {
-            let decoder = Decoder::try_from(BufReader::new(file)).map_err(|e| {
-                tracing::error!(path = %path.display(), error = %e, "音频解码失败（格式不支持或文件损坏）");
-                e.to_string()
-            })?;
+            // 关键：显式给出 byte_len + coarse seek + seekable。
+            // `Decoder::try_from` 默认走 Accurate seek，MP3/Vorbis 这类没有 time base 的文件
+            // 在向后跳转（拖回已播放位置、点歌词跳回）时会报
+            // "Symphonia decoder returned an error: AccurateSeekNotSupported"，且不知道字节长度时
+            // 无法向后 seek。给出文件长度并改用粗粒度 seek 后，绝大多数格式可双向跳转。
+            let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let decoder = rodio::Decoder::builder()
+                .with_data(BufReader::new(file))
+                .with_byte_len(byte_len)
+                .with_coarse_seek(true)
+                .with_seekable(true)
+                .build()
+                .map_err(|e| {
+                    tracing::error!(path = %path.display(), error = %e, "音频解码失败（格式不支持或文件损坏）");
+                    e.to_string()
+                })?;
             AudioSource::Native(decoder)
         };
         // 统一音效链：均衡 → 低音 → 混响 → 立体声展宽，阶段顺序与直通规则

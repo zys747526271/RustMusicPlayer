@@ -122,8 +122,10 @@ pub fn active_index(lines: &[LyricLine], pos: Duration) -> Option<usize> {
 }
 
 /// 逐字 KTV 进度：返回 `[0,1]` 表示当前行已唱到第几个字符。
-/// 没有逐字轴时返回 `None`（调用方应退化为整行高亮，不用 KTV）。
-pub fn word_progress(line: &LyricLine, pos: Duration) -> Option<f32> {
+/// `line_end` 是本行结束时间（通常是下一行时间戳），用来给「最后一个字」一个
+/// 真实的演唱区间——否则一旦越过末字起点就会瞬间跳到满色（用户反馈的
+/// 「扫到最后一个字瞬间满色再切下一句」）。没有逐字轴时返回 `None`。
+pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Option<f32> {
     if line.char_times.is_empty() || line.text.is_empty() {
         return None;
     }
@@ -138,20 +140,22 @@ pub fn word_progress(line: &LyricLine, pos: Duration) -> Option<f32> {
     if sung == 0 {
         return Some(0.0);
     }
-    if sung >= count {
-        return Some(1.0);
-    }
-    // 当前字的起止区间内做线性插值： Karaoke 是横向刷过当前字，
-    // 而不是等到下一个字的时间点才整字跳色。
-    let start = line.char_times[sung - 1];
-    let end = line.char_times[sung];
+    // 当前正在唱的字下标：越过所有字时停在最后一个字，继续用 [末字起点, 行尾] 插值。
+    let index = (sung - 1).min(count - 1);
+    let start = line.char_times[index];
+    let end = if sung < count {
+        line.char_times[sung]
+    } else {
+        // 末字没有下一个字的时间戳，用下一行时间（至少比起点长一点）。
+        line_end.max(start + Duration::from_millis(60))
+    };
     let span = end.saturating_sub(start).as_secs_f32();
     let within = if span > 0.0 {
         pos.saturating_sub(start).as_secs_f32() / span
     } else {
         1.0
     };
-    Some(((sung - 1) as f32 + within.clamp(0.0, 1.0)) / count as f32)
+    Some((index as f32 + within.clamp(0.0, 1.0)) / count as f32)
 }
 
 /// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
@@ -245,17 +249,27 @@ mod tests {
         assert_eq!(line.char_times[0], Duration::from_millis(10_000));
         assert_eq!(line.char_times[1], Duration::from_millis(10_500));
         assert_eq!(line.char_times[2], Duration::from_millis(11_000));
+        let line_end = Duration::from_secs(12);
         // 10.25 处于「我」(10.00) 与「爱」(10.50) 的中点，应刷到半个字，
         // 而不是等 10.50 才整字跳色。
         assert!(
-            (word_progress(line, Duration::from_millis(10_250)).unwrap() - 1.0 / 6.0).abs() < 0.001
+            (word_progress(line, Duration::from_millis(10_250), line_end).unwrap() - 1.0 / 6.0)
+                .abs()
+                < 0.001
         );
         assert_eq!(
-            word_progress(line, Duration::from_millis(10_500)),
+            word_progress(line, Duration::from_millis(10_500), line_end),
             Some(1.0 / 3.0)
         );
+        // 末字「你」(11.00) 在 [11.00, 12.00] 区间内平滑扫过：11.50 只到 5/6，
+        // 不再一越过末字起点就瞬间满色。
+        assert!(
+            (word_progress(line, Duration::from_millis(11_500), line_end).unwrap() - 5.0 / 6.0)
+                .abs()
+                < 0.001
+        );
         assert_eq!(
-            word_progress(line, Duration::from_millis(11_500)),
+            word_progress(line, Duration::from_secs(12), line_end),
             Some(1.0)
         );
     }
@@ -264,7 +278,10 @@ mod tests {
     fn plain_lrc_has_no_word_timeline() {
         let parsed = parse_lrc("[00:10.00]普通歌词");
         assert!(parsed[0].char_times.is_empty());
-        assert_eq!(word_progress(&parsed[0], Duration::from_secs(11)), None);
+        assert_eq!(
+            word_progress(&parsed[0], Duration::from_secs(11), Duration::from_secs(15)),
+            None
+        );
     }
 
     #[test]

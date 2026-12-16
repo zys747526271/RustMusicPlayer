@@ -23,7 +23,13 @@ mod imp {
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows::core::HSTRING;
+
+    /// 进程级 AppUserModelID + SMTC 卡片上显示的应用名。
+    /// 未打包的 Win32 程序不设置 AUMID 时，Win+A 媒体卡片会显示「未知应用」。
+    const APP_USER_MODEL_ID: &str = "Yunlv.Music.Player";
+    const APP_DISPLAY_NAME: &str = "韵律Music";
 
     /// 系统媒体键动作（回传 UI 线程执行）。
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +89,13 @@ mod imp {
         if let Err(reason) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
             tracing::warn!(error = %reason, "SMTC COM 初始化失败，跳过系统媒体控制");
             return;
+        }
+        // 未打包的 Win32 程序若不设置 AppUserModelID，Win+A 媒体卡片会把应用名显示成
+        // 「未知应用」。这里在进程级设置一次稳定的 AUMID（整个进程只需一次，重复调用无害）。
+        if let Err(reason) =
+            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID)) }
+        {
+            tracing::warn!(error = %reason, "SMTC 设置 AppUserModelID 失败，卡片可能显示「未知应用」");
         }
         let state = match init_controls(button_tx) {
             Some(state) => state,
@@ -220,6 +233,10 @@ mod imp {
         };
         if let Err(reason) = updater.SetType(MediaPlaybackType::Music) {
             tracing::warn!(error = %reason, "SMTC 设置音乐类型失败");
+        }
+        // 卡片左上角的应用显示名：未设置时系统回退成「未知应用」。
+        if let Err(reason) = updater.SetAppMediaId(&HSTRING::from(APP_DISPLAY_NAME)) {
+            tracing::warn!(error = %reason, "SMTC 设置应用显示名失败");
         }
         if let Ok(music) = updater.MusicProperties() {
             let _ = music.SetTitle(&HSTRING::from(update.title.as_str()));
