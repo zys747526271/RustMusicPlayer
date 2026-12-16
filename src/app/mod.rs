@@ -207,8 +207,6 @@ pub struct MusicApp {
     zoom_from: Rect,
     /// 播放条上一次布局位置（作为缩放入场起点）
     player_rect: Rect,
-    /// 播放栏左下角歌词矩形（歌词飞入/飞回的起点与终点）
-    bar_lyric_rect: Rect,
     /// 歌词滚动位置（小数行号，用于平滑过渡）
     lyric_pos: f32,
     /// 歌词滚动速度：弹簧动画用，切歌时必须清零
@@ -477,7 +475,6 @@ impl MusicApp {
             zoom: 0.0,
             zoom_target: 0.0,
             zoom_from: Rect::NOTHING,
-            bar_lyric_rect: Rect::NOTHING,
             player_rect: Rect::NOTHING,
             lyric_pos: 0.0,
             lyric_velocity: 0.0,
