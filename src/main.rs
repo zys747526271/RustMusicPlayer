@@ -15,7 +15,7 @@ mod ui;
 #[allow(unused_imports)]
 pub(crate) use core::{config, library, lyrics, paths, persist, shuffle, sort, store, text};
 #[allow(unused_imports)]
-pub(crate) use media::{artifacts, audio, cover, effects, embed, md5};
+pub(crate) use media::{artifacts, audio, cover, effects, embed, md5, smtc};
 #[allow(unused_imports)]
 pub(crate) use net::online;
 #[allow(unused_imports)]

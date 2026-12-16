@@ -38,6 +38,7 @@ use crate::lyrics;
 use crate::online;
 use crate::paths;
 use crate::shuffle;
+use crate::smtc;
 use crate::sort::{Sort, SortKey};
 use crate::store::Store;
 use crate::theme::{self, AccentTheme, Palette, ThemeMode};
@@ -236,6 +237,11 @@ pub struct MusicApp {
     /// 匹配确认 / 整库匹配后的后台内嵌写入结果通道
     embed_rx: std::sync::mpsc::Receiver<EmbedApplyDone>,
     embed_tx: std::sync::mpsc::Sender<EmbedApplyDone>,
+    /// Windows 系统媒体控制：媒体键事件通道 + 元数据更新句柄。
+    smtc_button_rx: Receiver<smtc::SmtcButton>,
+    smtc: Option<smtc::SmtcHandle>,
+    /// 上次推送给 SMTC 的状态键，避免每帧重复更新元数据。
+    smtc_state_key: Option<(PathBuf, bool, u64)>,
     /// 歌词样式设置窗口是否打开
     lyric_settings_open: bool,
     /// 歌词设置窗口实际矩形（点击外部关闭用）
@@ -385,6 +391,11 @@ impl MusicApp {
         }
         let sort = sorts.get(&Collection::All.key()).copied();
         let (embed_tx, embed_rx) = channel();
+        let (smtc_button_tx, smtc_button_rx) = channel();
+        let smtc = smtc::SmtcHandle::start(smtc_button_tx);
+        if smtc.is_none() {
+            tracing::info!("SMTC 不可用（非 Windows 或 WinRT 初始化失败），跳过系统媒体控制");
+        }
         let mut app = Self {
             tracks: Vec::new(),
             startup_scanning: true,
@@ -468,6 +479,9 @@ impl MusicApp {
             cover_apply: None,
             embed_rx,
             embed_tx,
+            smtc_button_rx,
+            smtc,
+            smtc_state_key: None,
             lyric_settings_open: false,
             lyric_settings_rect: None,
             lyric_settings_guard: false,
@@ -1885,7 +1899,72 @@ impl MusicApp {
         }
     }
 
+    /// 收取系统媒体键事件，在 UI 线程执行对应操作。
+    fn poll_smtc_buttons(&mut self) {
+        while let Ok(button) = self.smtc_button_rx.try_recv() {
+            match button {
+                smtc::SmtcButton::Play => {
+                    if !self.playing() {
+                        self.toggle_play();
+                    }
+                }
+                smtc::SmtcButton::Pause => {
+                    if self.playing() {
+                        self.toggle_play();
+                    }
+                }
+                smtc::SmtcButton::Next => self.request_skip(1),
+                smtc::SmtcButton::Previous => self.request_skip(-1),
+                smtc::SmtcButton::Stop => self.stop_playback(),
+            }
+        }
+    }
+
+    /// 把当前曲目与播放状态推送到系统媒体浮层。状态键未变时不重复发送，
+    /// 封面只取一次并压缩到 256px，避免每帧编码大图。
+    fn sync_smtc(&mut self) {
+        let Some(smtc) = self.smtc.as_ref() else {
+            return;
+        };
+        let Some(index) = self.current else {
+            if self.smtc_state_key.take().is_some() {
+                smtc.update(smtc::SmtcUpdate {
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                    playing: false,
+                    cover: Some(Vec::new()),
+                });
+            }
+            return;
+        };
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        let playing = self.playing();
+        // 封面字节长度参与键，换封面（匹配后写入）时自动刷新系统缩略图。
+        let cover_len = track.cover_bytes.as_ref().map(Vec::len).unwrap_or(0) as u64;
+        let key = (track.path.clone(), playing, cover_len);
+        if self.smtc_state_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.smtc_state_key = Some(key);
+        let cover = track
+            .cover_bytes
+            .clone()
+            .map(|bytes| crate::cover::downscale_bytes(bytes, 256));
+        smtc.update(smtc::SmtcUpdate {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            playing,
+            cover,
+        });
+    }
+
     fn tick(&mut self, dt: f32) {
+        self.poll_smtc_buttons();
+        self.sync_smtc();
         self.dt = dt;
         // 曲库后台任务完成后在 UI 线程统一应用，避免工作线程碰 egui / 播放状态。
         self.poll_bg_library();

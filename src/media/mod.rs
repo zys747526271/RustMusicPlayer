@@ -8,3 +8,4 @@ pub(crate) mod cover;
 pub(crate) mod effects;
 pub(crate) mod embed;
 pub(crate) mod md5;
+pub(crate) mod smtc;
