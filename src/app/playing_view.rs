@@ -269,16 +269,49 @@ impl MusicApp {
         let artist = self.track_artist(index);
         let album = self.tracks[index].album.clone();
 
-        // 信息头飞入/飞出：t=0 时整块收拢在播放栏锚点（播放中是歌词行、暂停中是歌曲信息行），
-        // t=1 时展开到封面上方的最终位置。字号与透明度一起插值，全程连续绘制，没有切换感。
-        let opacity = t.clamp(0.0, 1.0);
+        // 歌词区几何要先算出来：播放态的锚点是当前播放行，需要 active_y。
+        let body = lyrics_body_rect(cover_rect, info_rect, wide);
+        let line_h = (body.height() / 8.2).clamp(34.0, 84.0);
+        let cover_center = if wide {
+            Some(cover_rect.center().y)
+        } else {
+            None
+        };
+        let active_y = lyric_active_center_y(body, cover_center);
+
+        // 锚点取决于播放状态：播放中=当前播放行，暂停=歌曲信息行。二者在播放栏的
+        // 起点都是 info_anchor，在播放页的终点分别是 active_y 处的行 / 信息头标题。
+        let anchor_final = if self.playing() {
+            Rect::from_center_size(
+                pos2(body.center().x, active_y),
+                vec2(body.width() - 10.0, line_h),
+            )
+        } else {
+            Rect::from_min_size(
+                pos2(info_rect.left(), info_top),
+                vec2(info_rect.width(), 34.0),
+            )
+        };
+        let motion = FlightMotion {
+            t,
+            spread: lyric_spread(t),
+            anchor_from: info_anchor,
+            anchor_final,
+            line_h,
+        };
+
+        // 歌曲信息整块（标题 / 歌手 / 专辑）作为一体收放：两者的锚点不同——
+        // 暂停时信息头本身就是锚点（progress 返回 t，自己带头飞）；播放时它是
+        // 相对「当前播放行」的其它内容，按距离错峰收放。标题/歌手/专辑用同一进度，
+        // 不被拆散。字号与透明度随进度插值，全程连续。
         let title_final = Rect::from_min_size(
             pos2(info_rect.left(), info_top),
             vec2(info_rect.width(), 34.0),
         );
-        let title_rect = lerp_rect(info_anchor, title_final, t);
+        let header_p = motion.progress_for(title_final);
+        let title_rect = motion.place_with(title_final, header_p);
         // 从播放栏的字号平滑长到播放页的大标题。
-        let title_size = 13.2 + (25.0 - 13.2) * t;
+        let title_size = 13.2 + (25.0 - 13.2) * header_p;
 
         // 副标题的排版度量按最终字号 13.0 计算，展开完成后与旧版布局完全一致。
         let meta_top = info_top + 36.0;
@@ -324,7 +357,7 @@ impl MusicApp {
         // 点击只记录意图，scope 结束后再切换集合，避免绘制中重建列表。
         let mut detail_request: Option<(DetailKind, String)> = None;
         ui.scope(|ui| {
-            ui.set_opacity(opacity);
+            ui.set_opacity(header_p);
             theme::text_aligned(
                 ui.painter(),
                 ui,
@@ -336,7 +369,7 @@ impl MusicApp {
                 egui::Align2::LEFT_CENTER,
             );
 
-            let artist_rect = lerp_rect(info_anchor, artist_final, t);
+            let artist_rect = motion.place_with(artist_final, header_p);
             let artist_hover = interactive
                 && ui
                     .interact(
@@ -376,9 +409,9 @@ impl MusicApp {
             }
 
             if !album.trim().is_empty() {
-                let sep_rect = lerp_rect(info_anchor, sep_final, t);
+                let sep_rect = motion.place_with(sep_final, header_p);
                 theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
-                let album_rect = lerp_rect(info_anchor, album_final, t);
+                let album_rect = motion.place_with(album_final, header_p);
                 if album_rect.width() > 8.0 {
                     let album_hover = interactive
                         && ui
@@ -425,46 +458,27 @@ impl MusicApp {
         }
 
         // 歌词区：宽屏严格限制在专辑封面的上下边之间，当前播放行落在封面正中；
-        // 窄屏封面在上、歌词在下，仍占满歌词区剩余高度。
-        let body = lyrics_body_rect(cover_rect, info_rect, wide);
+        // 窄屏封面在上、歌词在下，仍占满歌词区剩余高度。几何已在前面算出。
         if body.height() > 60.0 {
-            // 宽屏：当前播放行对齐专辑封面中心线；窄屏：封面在上、歌词在下，保持歌词区中心。
-            let cover_center = if wide {
-                Some(cover_rect.center().y)
-            } else {
-                None
-            };
-            let active_y = lyric_active_center_y(body, cover_center);
-            // 歌词复用封面的展开/收起缓动：展开早段从播放栏方向（下方）滑入并淡入，
-            // 收起时滑回淡出，交接帧位置与主页播放条同一套 t，观感像歌词跟着封面一起飞。
-            let flight = t.clamp(0.0, 1.0);
-            // 起点取播放栏左下角歌词的真实矩形；没有歌词时用同一行的标题位置兜底。
-            let from_rect = if self.bar_lyric_rect.is_positive() {
-                self.bar_lyric_rect
-            } else {
-                Rect::from_min_size(
-                    pos2(body.left(), body.bottom() - 21.0),
-                    vec2((body.width() * 0.5).min(280.0), 21.0),
-                )
-            };
+            // 每行歌词按 FlightMotion 相对锚点错峰收放：暂停时从歌曲信息往下滑出，
+            // 播放时相对当前行展开；收起先收拢到锚点再贴着它飞回，终点严格对齐。
             ui.scope(|ui| {
-                ui.set_opacity(flight.max(0.04));
-                self.draw_lyrics_page(ui, body, index, active_y, flight, from_rect);
+                ui.set_opacity(motion.t.max(0.04));
+                self.draw_lyrics_page(ui, body, index, active_y, &motion);
             });
         }
     }
 
     /// 播放页歌词：当前行居中放大并逐字染色，上下渐隐。
     /// `active_y`：当前播放行的垂直锚点（宽屏为专辑封面中心线）。
-    #[allow(clippy::too_many_arguments)]
+    /// `motion`：飞入/飞回的统一锚点收放参数。
     fn draw_lyrics_page(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
         index: usize,
         active_y: f32,
-        flight: f32,
-        from_rect: Rect,
+        motion: &FlightMotion,
     ) {
         // 歌词颜色 / 字号 / 字重可在右键设置窗口调整，配置为空时用默认值。
         // 扫色走统一解析，与播放条完全一致（见 MusicApp::sing_color）。
@@ -670,40 +684,25 @@ impl MusicApp {
             } else {
                 custom_base
             };
-            let color = theme::with_alpha(base_color, alpha);
-
-            let mut region =
+            // 相对锚点的收放：每行的最终矩形先按静止布局算好，再交给 motion 放到
+            // 动画中的位置。锚点自身（暂停=歌曲信息行、播放=当前行）走主进度 t；
+            // 其余行按到锚点的距离错峰——展开缓启动、收起提前收拢。目标尺寸也随
+            // 进度从播放栏行插值，字号与透明度同步渐变，实现「没显示的内容逐渐显示」。
+            let final_region =
                 Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 10.0, line_h));
-            // 展开 / 收起时，所有歌词行一起从播放栏锚点飞入、飞回，并在过程中收拢成
-            // 当前行：t=0 时全部叠到锚点那一行，t=1 时各归其位。字号同步从播放栏
-            // 的 13.4 长到目标字号，避免收起末段出现「大字突然缩回」的切换感。
-            if flight < 0.999 {
-                let anchor_y = from_rect.center().y;
-                // 纵向：每行目标位置向锚点收拢；离中心越远的行收得越快，形成向当前行汇聚。
-                y = anchor_y + (y - anchor_y) * flight;
-                region = Rect::from_center_size(
-                    pos2(
-                        from_rect.center().x + (rect.center().x - from_rect.center().x) * flight,
-                        y,
-                    ),
-                    vec2(
-                        from_rect.width() + (region.width() - from_rect.width()) * flight,
-                        line_h,
-                    ),
-                );
-                size = 13.4 + (size - 13.4) * flight;
-                // 非焦点行在收拢过程中比焦点行更快淡出，落位后只留当前行在锚点。
-                if !is_focus {
-                    let gather = (flight - (1.0 - fade) * 0.35).clamp(0.0, 1.0);
-                    region = lerp_rect(from_rect, region, gather);
-                }
-            }
+            let p = motion.progress_for(final_region);
+            let region = motion.place_with(final_region, p);
+            y = region.center().y;
+            size = 13.4 + (size - 13.4) * p;
+            // 距离锚点越远的行展开越慢：透明度乘进度，收起时先淡出、展开时后淡入。
+            let color = theme::with_alpha(base_color, (alpha as f32 * p).clamp(0.0, 255.0) as u8);
+
             // 正在播放的行无论是否处于视觉焦点、是否在拖拽预览，都保留逐字扫色。
             // 拖拽只是把中心句移开，播放句的扫色进度不应随之消失；被拖离中心后
             // 它会自然变小变淡，但扫色始终跟随音频进度。
             if i == active_line {
                 let base = if is_focus {
-                    theme::with_alpha(custom_base, 235)
+                    theme::with_alpha(custom_base, (235.0 * p).clamp(0.0, 255.0) as u8)
                 } else {
                     color
                 };
@@ -756,7 +755,7 @@ impl MusicApp {
                 }
             } else if is_focus {
                 // 中心焦点行但不是正在播放的一句：完整清晰显示，不扫色。
-                let base = theme::with_alpha(custom_base, 235);
+                let base = theme::with_alpha(custom_base, (235.0 * p).clamp(0.0, 255.0) as u8);
                 let galley = theme::single_line(
                     ui,
                     &lines[i].text,
@@ -809,11 +808,82 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     )
 }
 
+/// 歌词相对锚点的展开基准：始终 ≤ 主进度 t，两端严格锚定 0 / 1。
+///
+/// - 展开时主进度递增，展开度落后于锚点飞行 → 缓启动；
+/// - 收起时主进度递减，展开度更早归零 → 歌词提前收拢到锚点，再贴着锚点飞回。
+///
+/// 两个方向共用同一条曲线，天然保证「飞入到位歌词到位、飞回到位歌词归位」。
+fn lyric_spread(t: f32) -> f32 {
+    t.clamp(0.0, 1.0).powi(2)
+}
+
+/// 单行相对锚点的展开度：按到锚点的距离错峰，距离越远开始展开越晚，
+/// 但 s=1 时恒为 1、s=0 时恒为 0，保证所有行最终都完全显示 / 收拢。
+fn line_spread(spread: f32, distance: f32) -> f32 {
+    let s = spread.clamp(0.0, 1.0);
+    let delay = (distance * 0.16).clamp(0.0, 0.6);
+    ((s - delay) / (1.0 - delay)).clamp(0.0, 1.0)
+}
+
+/// 飞入 / 飞回的统一动画参数。
+///
+/// 锚点元素（播放时=当前行，暂停时=歌曲信息）按主进度 `t` 从播放栏飞到最终位置；
+/// 其它内容相对锚点的偏移按 `spread` 展开 / 收拢。于是收起时歌词先收拢到锚点、
+/// 再贴着锚点一起飞回，展开时缓启动后从锚点滑出，且所有元素终点严格对齐。
+struct FlightMotion {
+    /// 主进度（锚点飞行用），0=播放栏、1=播放页落位。
+    t: f32,
+    /// 歌词展开基准（= lyric_spread(t)，始终 ≤ t）。
+    spread: f32,
+    /// 锚点在播放栏的起点矩形（= 播放栏歌词行 / 歌曲信息行）。
+    anchor_from: Rect,
+    /// 锚点在播放页的最终矩形（计算相对偏移的基准）。
+    anchor_final: Rect,
+    /// 当前行高，用于把相对位移换算成行距错峰。
+    line_h: f32,
+}
+
+impl FlightMotion {
+    /// 锚点自身的当前矩形（按主进度从播放栏飞到最终位置）。
+    fn anchor_now(&self) -> Rect {
+        lerp_rect(self.anchor_from, self.anchor_final, self.t)
+    }
+
+    /// 某元素相对锚点的展开进度（按距离错峰）。
+    /// 锚点元素自身（距离 < 0.5 行）直接用主进度 t，保证它按飞行时钟到位；
+    /// 其余元素按 spread 错峰，距离越远展开越慢、收拢越早。
+    fn progress_for(&self, final_rect: Rect) -> f32 {
+        let offset = final_rect.center() - self.anchor_final.center();
+        let distance = offset.length() / self.line_h.max(1.0);
+        if distance < 0.5 {
+            self.t
+        } else {
+            line_spread(self.spread, distance)
+        }
+    }
+
+    /// 把某元素的最终矩形放到动画中的当前位置：从正在飞行的锚点出发，
+    /// 按展开进度走向最终偏移，尺寸同步从播放栏行插值到最终尺寸。
+    /// p=0 贴合锚点（收成一行），p=1 落到最终位置与尺寸。
+    /// 把元素放到动画中的位置，进度按其到锚点的距离错峰得出。
+    /// 歌曲信息（标题/歌手/专辑）作为一体用同一进度，保证整块一起飞、不被拆散。
+    fn place_with(&self, final_rect: Rect, p: f32) -> Rect {
+        let offset = final_rect.center() - self.anchor_final.center();
+        let center = self.anchor_now().center() + offset * p;
+        let size = vec2(
+            self.anchor_from.width() + (final_rect.width() - self.anchor_from.width()) * p,
+            self.anchor_from.height() + (final_rect.height() - self.anchor_from.height()) * p,
+        );
+        Rect::from_center_size(center, size)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y,
-        lyrics_body_rect,
+        FlightMotion, INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, line_spread,
+        lyric_active_center_y, lyric_spread, lyrics_body_rect,
     };
     use crate::egui::{Rect, pos2};
 
@@ -877,6 +947,72 @@ mod tests {
         let y = lyric_active_center_y(body, Some(-500.0));
         assert!(y >= body.top(), "当前行不得越出歌词区顶部，实际 {y}");
         assert!(y <= body.bottom(), "当前行不得越出歌词区底部，实际 {y}");
+    }
+
+    #[test]
+    fn lyric_spread_is_bounded_lags_main_progress_and_anchors_endpoints() {
+        // 两端严格锚定：飞入到位=1、飞回到位=0，保证内容/歌词同时到位。
+        assert_eq!(lyric_spread(0.0), 0.0);
+        assert_eq!(lyric_spread(1.0), 1.0);
+        assert_eq!(lyric_spread(-1.0), 0.0);
+        assert_eq!(lyric_spread(2.0), 1.0);
+        // 全程落后于主进度：展开时缓启动、收起时提前收拢。
+        for s in [0.1_f32, 0.25, 0.5, 0.75, 0.9] {
+            assert!(lyric_spread(s) < s, "展开度应落后于主进度，s={s}");
+            assert!(lyric_spread(s) > 0.0 || s <= 0.0);
+        }
+    }
+
+    #[test]
+    fn line_spread_fades_by_distance_but_keeps_endpoints() {
+        // 终点恒为 1 / 起点恒为 0：所有行最终都完全显示 / 完全收拢。
+        for distance in [0.0_f32, 1.0, 3.0, 8.0, 40.0] {
+            assert_eq!(line_spread(1.0, distance), 1.0);
+            assert_eq!(line_spread(0.0, distance), 0.0);
+        }
+        // 同一进度下离锚点越远展开越慢。
+        let mid = 0.5;
+        let near = line_spread(mid, 0.0);
+        let far = line_spread(mid, 3.0);
+        let farther = line_spread(mid, 6.0);
+        assert!(near > far && far > farther, "距离越远展开应越慢");
+    }
+
+    #[test]
+    fn flight_motion_places_anchor_by_main_progress_and_rows_by_spread() {
+        let from = Rect::from_center_size(pos2(40.0, 700.0), crate::egui::vec2(120.0, 20.0));
+        let anchor_final =
+            Rect::from_center_size(pos2(600.0, 300.0), crate::egui::vec2(300.0, 34.0));
+        let line_h = 50.0;
+        let mid_t = 0.4;
+        let motion = FlightMotion {
+            t: mid_t,
+            spread: lyric_spread(mid_t),
+            anchor_from: from,
+            anchor_final,
+            line_h,
+        };
+        // 锚点自身按主进度：中点正好在 from→final 的中途。
+        let anchor_now = motion.anchor_now();
+        assert!((anchor_now.center().x - (40.0 + 560.0 * mid_t)).abs() < 0.001);
+        // t=0 全部贴合播放栏锚点，t=1 全部落到最终位置。
+        let row_final = Rect::from_center_size(pos2(600.0, 450.0), crate::egui::vec2(300.0, 50.0));
+        let start = FlightMotion {
+            t: 0.0,
+            spread: 0.0,
+            anchor_from: from,
+            anchor_final,
+            line_h,
+        };
+        assert!((start.place_with(row_final, 0.0).center().x - from.center().x).abs() < 0.001);
+        let end = FlightMotion {
+            t: 1.0,
+            spread: 1.0,
+            anchor_from: from,
+            anchor_final,
+            line_h,
+        };
+        assert!((end.place_with(row_final, 1.0).center().y - row_final.center().y).abs() < 0.001);
     }
 
     #[test]
