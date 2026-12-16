@@ -1318,13 +1318,12 @@ pub fn karaoke_words(
     bold: bool,
 ) {
     karaoke_words_ex(
-        painter, ui, rect, text, size, base, active, progress, offset, left_align, bold, 0.0, 0.0,
+        painter, ui, rect, text, size, base, active, progress, offset, left_align, bold, 0.0,
     );
 }
 
-/// 增强扫字：在共用字形/裁剪逻辑上叠加两项播放页专属细节。
-/// `float` 让未唱到的字轻微下沉、唱到时上浮归位（BetterLyrics 的行高 10% 规则）；
-/// `glow` 在扫光头部画一小段柔和光晕，用于长音拖尾。播放栏传 0 走原效果。
+/// 增强扫字：在共用字形/裁剪逻辑上叠加播放页专属的长音拖尾。
+/// `glow` 在扫光头部画一小段柔和光晕，用于长音拖尾；播放栏传 0 走基础效果。
 #[allow(clippy::too_many_arguments)]
 pub fn karaoke_words_ex(
     painter: &egui::Painter,
@@ -1338,7 +1337,6 @@ pub fn karaoke_words_ex(
     offset: f32,
     left_align: bool,
     bold: bool,
-    float: f32,
     glow: f32,
 ) {
     let chars: Vec<char> = text.chars().collect();
@@ -1361,8 +1359,7 @@ pub fn karaoke_words_ex(
     };
     let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
     let clip = painter.with_clip_rect(rect);
-    // 未唱部分下沉，唱到时由上层 active 在 y 位置覆盖，形成上浮归位。
-    clip.galley(pos2(x, y + float.max(0.0)), galley.clone(), base);
+    clip.galley(pos2(x, y), galley.clone(), base);
 
     // 按真实字形宽度求每个字的右边界；不做均匀切分，避免中英混排时刷色错位。
     let glyphs = galley

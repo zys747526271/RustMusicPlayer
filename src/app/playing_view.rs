@@ -123,17 +123,14 @@ impl MusicApp {
             return;
         };
 
-        // 内容用矩形插值缩放（1-zoom 时四周多留 40px），形成放大镜头的观感
-        let content = rect.shrink((1.0 - t) * 42.0);
+        // 舞台布局按「完全展开后的全屏」计算，得到稳定的目标落点。动画期间封面、
+        // 信息头、每一行歌词都从播放栏锚点插值到这些落点，全程连续绘制；不再因为
+        // 动画早期矩形过小而整块 return，消除内容突然出现 / 消失的割裂感。
+        let content = full.shrink(8.0);
         let safe = Rect::from_min_max(
             pos2(content.left() + 52.0, content.top() + TITLEBAR_H + 14.0),
             pos2(content.right() - 52.0, content.bottom() - 22.0),
         );
-        // 动画早期舞台还没成型，但封面必须已经在飞：放宽到极小尺寸才放弃，
-        // 否则会出现「小封面消失一拍、大封面才出现」的闪断。
-        if safe.width() < 40.0 || safe.height() < 40.0 {
-            return;
-        }
         // 底部控制区必须与主页播放条使用完全相同的矩形：从窗口内缩 GAP、高 PLAYER_H。
         // 不能再用 safe 内缩推导（左右各多缩 42px、顶部抬高 18px），那样切到播放页
         // 时进度条 / 音量 / 按钮会整体错位，产生明显视觉跳变。
@@ -149,18 +146,19 @@ impl MusicApp {
             pos2(bar.left() + 14.0 + 29.0, bar.center().y),
             Vec2::splat(56.0),
         );
-        self.draw_stage(ui, stage, index, t, player_cover);
+        // 信息头与歌词的飞入/飞出锚点：播放时是播放栏歌词行，暂停时是歌曲信息行，
+        // 与需求里「收拢成当前行 / 收拢到歌曲信息」完全对应。
+        let info_anchor = if self.bar_lyric_rect.is_positive() {
+            self.bar_lyric_rect
+        } else {
+            player_cover
+        };
+        self.draw_stage(ui, stage, index, t, player_cover, info_anchor);
         // 底栏由 draw_playing_bar 在最外层统一绘制一次，
         // 不与主页播放条重复叠绘，避免按钮在展开/收起时闪烁或消失。
 
-        // 收起末段不再压暗，否则封面缩回小图的最后一瞬会先变暗、切回主页再突然变亮。
-        if t > 0.12 && t < 0.99 {
-            painter.rect_filled(
-                rect,
-                ((1.0 - t) * theme::RADIUS_BAR) as u8,
-                theme::with_alpha(base, ((1.0 - t) * 120.0) as u8),
-            );
-        }
+        // 不再叠加随 zoom 变化的压暗层：它在 t 跌破阈值时会突然消失，产生「刷新一下」
+        // 的割裂感。展开/收起完全交给矩形插值与内容插值，全程颜色连续。
     }
 
     /// 舞台：左侧大封面 + 四周呼吸光晕，右侧曲目信息与歌词
@@ -171,6 +169,7 @@ impl MusicApp {
         index: usize,
         t: f32,
         from_cover: Rect,
+        info_anchor: Rect,
     ) {
         let p = self.p();
         let accent = self.accent();
@@ -270,24 +269,18 @@ impl MusicApp {
         let artist = self.track_artist(index);
         let album = self.tracks[index].album.clone();
 
-        // 信息头（歌名 + 歌手）用独立顶边：宽屏下整体位于封面上方、底边对齐封面顶边。
-        // 歌词仍用 info_rect.top() 起排，位置与改动前一致。
-        let title_rect = Rect::from_min_size(
+        // 信息头飞入/飞出：t=0 时整块收拢在播放栏锚点（播放中是歌词行、暂停中是歌曲信息行），
+        // t=1 时展开到封面上方的最终位置。字号与透明度一起插值，全程连续绘制，没有切换感。
+        let opacity = t.clamp(0.0, 1.0);
+        let title_final = Rect::from_min_size(
             pos2(info_rect.left(), info_top),
             vec2(info_rect.width(), 34.0),
         );
-        theme::text_aligned(
-            ui.painter(),
-            ui,
-            title_rect,
-            &title,
-            25.0,
-            true,
-            self.on_media(),
-            egui::Align2::LEFT_CENTER,
-        );
-        // 副标题拆成两个独立链接：播放页里也能点歌手 / 专辑跳到对应分类页。
-        // 点击只记录意图（queue_detail），下一帧再切换集合，避免绘制中重建列表。
+        let title_rect = lerp_rect(info_anchor, title_final, t);
+        // 从播放栏的字号平滑长到播放页的大标题。
+        let title_size = 13.2 + (25.0 - 13.2) * t;
+
+        // 副标题的排版度量按最终字号 13.0 计算，展开完成后与旧版布局完全一致。
         let meta_top = info_top + 36.0;
         let meta_color = theme::with_alpha(self.on_media_muted(), 240);
         let artist_text = if artist.trim().is_empty() {
@@ -313,76 +306,122 @@ impl MusicApp {
                 .size()
                 .x
         };
-        let artist_rect = Rect::from_min_size(
+        let artist_final = Rect::from_min_size(
             pos2(info_rect.left(), meta_top),
             vec2((artist_w + 6.0).min(info_rect.width()), 20.0),
         );
-        let artist_link = ui
-            .interact(
-                artist_rect,
-                ui.scope_id().with(("playing_artist", index)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("查看该歌手的全部歌曲");
-        if artist_link.hovered() {
-            ui.painter()
-                .rect_filled(artist_rect, theme::RADIUS_SM, p.hover_wash());
-        }
-        theme::text_in(
-            ui.painter(),
-            ui,
-            artist_rect.shrink2(vec2(3.0, 0.0)),
-            artist_text,
-            13.0,
-            if artist_link.hovered() {
-                self.on_media()
-            } else {
-                meta_color
-            },
+        let sep_final = Rect::from_min_size(
+            pos2(info_rect.left() + artist_w, meta_top),
+            vec2(sep_w, 20.0),
         );
-        if !album.trim().is_empty() {
-            let sep_rect = Rect::from_min_size(
-                pos2(info_rect.left() + artist_w, meta_top),
-                vec2(sep_w, 20.0),
+        let album_final = Rect::from_min_size(
+            pos2(info_rect.left() + artist_w + sep_w, meta_top),
+            vec2((info_rect.width() - artist_w - sep_w).max(0.0), 20.0),
+        );
+
+        // 收起末段（t 很小）不接收点击，避免信息叠在锚点时被误触。
+        let interactive = t > 0.85;
+        // 点击只记录意图，scope 结束后再切换集合，避免绘制中重建列表。
+        let mut detail_request: Option<(DetailKind, String)> = None;
+        ui.scope(|ui| {
+            ui.set_opacity(opacity);
+            theme::text_aligned(
+                ui.painter(),
+                ui,
+                title_rect,
+                &title,
+                title_size,
+                true,
+                self.on_media(),
+                egui::Align2::LEFT_CENTER,
             );
-            theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
-            let album_rect = Rect::from_min_size(
-                pos2(info_rect.left() + artist_w + sep_w, meta_top),
-                vec2((info_rect.width() - artist_w - sep_w).max(0.0), 20.0),
-            );
-            if album_rect.width() > 8.0 {
-                let album_link = ui
+
+            let artist_rect = lerp_rect(info_anchor, artist_final, t);
+            let artist_hover = interactive
+                && ui
                     .interact(
-                        album_rect,
-                        ui.scope_id().with(("playing_album", index)),
+                        artist_rect,
+                        ui.scope_id().with(("playing_artist", index)),
                         Sense::click(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("查看该专辑");
-                if album_link.hovered() {
-                    ui.painter()
-                        .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
-                }
-                theme::text_in(
-                    ui.painter(),
-                    ui,
-                    album_rect.shrink2(vec2(3.0, 0.0)),
-                    album_text,
-                    13.0,
-                    if album_link.hovered() {
-                        self.on_media()
-                    } else {
-                        meta_color
-                    },
-                );
-                if album_link.clicked() {
-                    self.queue_detail(DetailKind::Album, album_text);
+                    .on_hover_text("查看该歌手的全部歌曲")
+                    .hovered();
+            if artist_hover {
+                ui.painter()
+                    .rect_filled(artist_rect, theme::RADIUS_SM, p.hover_wash());
+            }
+            theme::text_in(
+                ui.painter(),
+                ui,
+                artist_rect.shrink2(vec2(3.0, 0.0)),
+                artist_text,
+                13.0,
+                if artist_hover {
+                    self.on_media()
+                } else {
+                    meta_color
+                },
+            );
+            if interactive
+                && ui
+                    .interact(
+                        artist_rect,
+                        ui.scope_id().with(("playing_artist_click", index)),
+                        Sense::click(),
+                    )
+                    .clicked()
+            {
+                detail_request = Some((DetailKind::Artist, artist_text.to_string()));
+            }
+
+            if !album.trim().is_empty() {
+                let sep_rect = lerp_rect(info_anchor, sep_final, t);
+                theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
+                let album_rect = lerp_rect(info_anchor, album_final, t);
+                if album_rect.width() > 8.0 {
+                    let album_hover = interactive
+                        && ui
+                            .interact(
+                                album_rect,
+                                ui.scope_id().with(("playing_album", index)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("查看该专辑")
+                            .hovered();
+                    if album_hover {
+                        ui.painter()
+                            .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
+                    }
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        album_rect.shrink2(vec2(3.0, 0.0)),
+                        album_text,
+                        13.0,
+                        if album_hover {
+                            self.on_media()
+                        } else {
+                            meta_color
+                        },
+                    );
+                    if interactive
+                        && ui
+                            .interact(
+                                album_rect,
+                                ui.scope_id().with(("playing_album_click", index)),
+                                Sense::click(),
+                            )
+                            .clicked()
+                    {
+                        detail_request = Some((DetailKind::Album, album_text.to_string()));
+                    }
                 }
             }
-        }
-        if artist_link.clicked() {
-            self.queue_detail(DetailKind::Artist, artist_text);
+        });
+        if let Some((kind, value)) = detail_request {
+            self.queue_detail(kind, &value);
         }
 
         // 歌词区：宽屏严格限制在专辑封面的上下边之间，当前播放行落在封面正中；
@@ -551,9 +590,7 @@ impl MusicApp {
         // 只保留中心行放大，所有行保持清晰，松手回弹后再恢复景深。
         let drag_preview = self.lyric_previewing;
 
-        // 收集本帧真正悬停的行：背景框只在鼠标碰到某一句时才出现（需求 2）。
-        // 先跑一遍命中检测拿到 hovered，再在绘制时据此画框，避免边画边抢交互。
-        let mut hovered_line: Option<usize> = None;
+        // 逐行命中检测：只用于 hover 手型与「点击该行跳转播放」，不绘制任何背景框。
         for (i, line) in lines.iter().enumerate().take(last).skip(first) {
             let delta = i as f32 - pos;
             let y = center_y
@@ -577,7 +614,6 @@ impl MusicApp {
             }
             let response = ui.interact(hit, ui.scope_id().with(("lyric", i)), Sense::click());
             if response.hovered() {
-                hovered_line = Some(i);
                 response.clone().on_hover_cursor(CursorIcon::PointingHand);
             }
             // 拖拽结束这一帧的 clicked 不算点歌；再次点击某一行才从该行播放。
@@ -638,91 +674,97 @@ impl MusicApp {
 
             let mut region =
                 Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 10.0, line_h));
-            // 展开/收起时只让中心句从播放栏歌词位置飞入飞回：位置与字号一起插值，
-            // 其余行随整页透明度淡入淡出，不再只是整体上移 26px。
-            if is_focus && flight < 0.999 {
-                region = lerp_rect(from_rect, region, flight);
-                y = region.center().y;
-                size = 13.4 + (size - 13.4) * flight;
-            }
-            // 背景框：只在鼠标悬停某一句时出现，当前播放/焦点行平时不带任何底板。
-            if hovered_line == Some(i) && edge > 0.05 {
-                let wash = theme::with_alpha(sing_color, if self.dark() { 26 } else { 18 });
-                painter.rect_filled(region, theme::RADIUS_SM, wash);
-                painter.rect_stroke(
-                    region,
-                    theme::RADIUS_SM,
-                    egui::Stroke::new(1.0, theme::with_alpha(sing_color, 90)),
-                    egui::StrokeKind::Inside,
+            // 展开 / 收起时，所有歌词行一起从播放栏锚点飞入、飞回，并在过程中收拢成
+            // 当前行：t=0 时全部叠到锚点那一行，t=1 时各归其位。字号同步从播放栏
+            // 的 13.4 长到目标字号，避免收起末段出现「大字突然缩回」的切换感。
+            if flight < 0.999 {
+                let anchor_y = from_rect.center().y;
+                // 纵向：每行目标位置向锚点收拢；离中心越远的行收得越快，形成向当前行汇聚。
+                y = anchor_y + (y - anchor_y) * flight;
+                region = Rect::from_center_size(
+                    pos2(
+                        from_rect.center().x + (rect.center().x - from_rect.center().x) * flight,
+                        y,
+                    ),
+                    vec2(
+                        from_rect.width() + (region.width() - from_rect.width()) * flight,
+                        line_h,
+                    ),
                 );
+                size = 13.4 + (size - 13.4) * flight;
+                // 非焦点行在收拢过程中比焦点行更快淡出，落位后只留当前行在锚点。
+                if !is_focus {
+                    let gather = (flight - (1.0 - fade) * 0.35).clamp(0.0, 1.0);
+                    region = lerp_rect(from_rect, region, gather);
+                }
             }
-
-            if is_focus {
-                let base = theme::with_alpha(custom_base, 235);
-                // 有逐字时间轴且这一行正是播放句：走 KTV 逐字染色。
-                // 拖拽预览时中心行不是播放句，用完整大字体显示（不扫色）。
+            // 正在播放的行无论是否处于视觉焦点、是否在拖拽预览，都保留逐字扫色。
+            // 拖拽只是把中心句移开，播放句的扫色进度不应随之消失；被拖离中心后
+            // 它会自然变小变淡，但扫色始终跟随音频进度。
+            if i == active_line {
+                let base = if is_focus {
+                    theme::with_alpha(custom_base, 235)
+                } else {
+                    color
+                };
                 let line_end = lines
                     .get(i + 1)
                     .map(|next| next.time)
                     .unwrap_or(lines[i].time + Duration::from_secs(6));
                 let word = lyrics::word_progress(&lines[i], now, line_end);
-                if i == active_line && !self.lyric_previewing && !self.lyric_rebounding {
-                    if let Some(progress) = word {
-                        // BetterLyrics 增强渐进：未唱字下沉行高 10%，唱到时上浮归位；
-                        // 长音（>=0.3s）按剩余时长给扫光头部加柔和拖尾。
-                        let (float, glow) = lyrics::word_span(&lines[i], now, line_end)
-                            .map(|(_, start, end)| {
-                                let duration = end.saturating_sub(start).as_secs_f32();
-                                (line_h * 0.10, ((duration - 0.30) / 1.20).clamp(0.0, 1.0))
-                            })
-                            .unwrap_or((0.0, 0.0));
-                        theme::karaoke_words_ex(
-                            &painter,
-                            ui,
-                            region,
-                            &lines[i].text,
-                            size,
-                            base,
-                            sing_color,
-                            progress,
-                            0.0,
-                            true,
-                            lyric_bold,
-                            float,
-                            glow,
-                        );
-                    } else {
-                        let end = lines
-                            .get(i + 1)
-                            .map(|next| next.time)
-                            .unwrap_or(lines[i].time + Duration::from_secs(4));
-                        let span = end.saturating_sub(lines[i].time).as_secs_f32().max(0.4);
-                        let sweep = (now.saturating_sub(lines[i].time).as_secs_f32() / span)
-                            .clamp(0.0, 1.0);
-                        theme::karaoke(
-                            &painter,
-                            ui,
-                            region,
-                            &lines[i].text,
-                            size,
-                            base,
-                            sing_color,
-                            sweep,
-                            0.0,
-                            lyric_bold,
-                        );
-                    }
-                } else {
-                    // 焦点行但非播放句：完整清晰显示（预览态不扫色）。
-                    let galley = theme::single_line(
+                if let Some(progress) = word {
+                    // 长音（>=0.3s）按剩余时长给扫光头部加柔和拖尾。
+                    let glow = lyrics::word_span(&lines[i], now, line_end)
+                        .map(|(_, start, end)| {
+                            let duration = end.saturating_sub(start).as_secs_f32();
+                            ((duration - 0.30) / 1.20).clamp(0.0, 1.0)
+                        })
+                        .unwrap_or(0.0);
+                    theme::karaoke_words_ex(
+                        &painter,
                         ui,
+                        region,
                         &lines[i].text,
-                        crate::fonts::font(size, lyric_bold),
+                        size,
                         base,
+                        sing_color,
+                        progress,
+                        0.0,
+                        true,
+                        lyric_bold,
+                        glow,
                     );
-                    let y0 = y - galley.size().y / 2.0 + size * 0.045;
-                    painter.galley(pos2(region.left(), y0), galley, base);
+                } else {
+                    let span = line_end
+                        .saturating_sub(lines[i].time)
+                        .as_secs_f32()
+                        .max(0.4);
+                    let sweep =
+                        (now.saturating_sub(lines[i].time).as_secs_f32() / span).clamp(0.0, 1.0);
+                    theme::karaoke(
+                        &painter,
+                        ui,
+                        region,
+                        &lines[i].text,
+                        size,
+                        base,
+                        sing_color,
+                        sweep,
+                        0.0,
+                        lyric_bold,
+                    );
                 }
+            } else if is_focus {
+                // 中心焦点行但不是正在播放的一句：完整清晰显示，不扫色。
+                let base = theme::with_alpha(custom_base, 235);
+                let galley = theme::single_line(
+                    ui,
+                    &lines[i].text,
+                    crate::fonts::font(size, lyric_bold),
+                    base,
+                );
+                let y0 = y - galley.size().y / 2.0 + size * 0.045;
+                painter.galley(pos2(region.left(), y0), galley, base);
             } else {
                 // 完整显示，不再用省略号截断；字号已在上面按可用宽度自适应缩小。
                 if frosted {

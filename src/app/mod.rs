@@ -145,6 +145,9 @@ pub struct MusicApp {
     /// 正在拖动进度条：dragging 期间 tick 不用播放位置覆盖显示值，也不 seek。
     seek_dragging: bool,
     pending_seek: Option<Duration>,
+    /// seek 后的本地稳定期（秒）：coarse seek 的音频线程会把 position 回填到关键帧落点，
+    /// 直接读它会让扫色先跳到目标再被拉回，出现「声音比扫色快」。锁定期内改用本地时钟推进。
+    seek_settle: f32,
     /// 配置待落盘时间：音量 / EQ / 歌词偏移等滑杆高频变动时只记时间，
     /// 停手 500ms 后才真正写盘，避免拖一次滑杆写几十次。
     config_dirty_at: Option<Instant>,
@@ -436,6 +439,7 @@ impl MusicApp {
             seek_secs: 0.0,
             seek_dragging: false,
             pending_seek: None,
+            seek_settle: 0.0,
             config_dirty_at: None,
             load_failures: 0,
             last_manual_skip: None,
@@ -2128,6 +2132,16 @@ impl MusicApp {
             }
             self.seek_secs = position.as_secs_f32();
             self.lyric_ready = false;
+            // 给音频线程一点时间真正落位。coarse seek 期间 get_pos() 会短暂回填到
+            // 关键帧落点，若这期间继续读它会让扫色先跳到目标再被拉回、追不上声音。
+            self.seek_settle = 0.45;
+        } else if self.seek_settle > 0.0 {
+            // 稳定期内用本地时钟推进：跳到目标位置后，扫色与声音都从这里同步起跑。
+            // 播放中才推进；暂停时停在目标帧。
+            self.seek_settle = (self.seek_settle - dt).max(0.0);
+            if self.playing() {
+                self.seek_secs += dt;
+            }
         } else if self.current.is_some() && !self.seek_dragging {
             // 只有音频真正载入后才用车载时钟；拖动期间保留用户拖到的位置。
             if let Some(engine) = self.audio.as_ref()
