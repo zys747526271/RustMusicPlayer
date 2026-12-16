@@ -143,7 +143,7 @@ impl Store {
     /// 旧版 favorites.txt：每行一个路径。
     fn migrate_favorites() -> Self {
         let legacy = paths::data_dir().join("favorites.txt");
-        let Ok(text) = std::fs::read_to_string(legacy) else {
+        let Some(text) = crate::text::read_file(&legacy) else {
             return Self::default();
         };
         let likes: Vec<String> = text

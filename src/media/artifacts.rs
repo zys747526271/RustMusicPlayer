@@ -165,7 +165,7 @@ pub fn read_lyrics(path: &Path) -> Option<String> {
     }
     candidates.push(dir(path).join("lyrics.lrc"));
     for candidate in candidates {
-        if let Ok(text) = std::fs::read_to_string(&candidate)
+        if let Some(text) = crate::text::read_file(&candidate)
             && !text.trim().is_empty()
         {
             return Some(text);

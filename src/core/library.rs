@@ -159,8 +159,13 @@ fn read_track(path: &Path) -> Option<Track> {
         Ok(tagged) => {
             let tag = tagged.primary_tag();
             let duration = tagged.properties().duration();
-            let non_empty =
-                |value: Option<&str>| value.map(str::to_string).filter(|value| !value.is_empty());
+            // ID3v2.3 老标签常把 GBK 字节标成 Latin-1，lofty 读出来是一串伪西欧字符，
+            // 这里先尝试还原成中文；正常 UTF-8 / 西欧文本不受影响。
+            let non_empty = |value: Option<&str>| {
+                value
+                    .map(crate::text::repair_latin1_cjk)
+                    .filter(|value| !value.is_empty())
+            };
             (
                 tag.and_then(|t| non_empty(t.title().as_deref()))
                     // 标签没有标题时，用去掉序号后的文件名，软件内部不显示序号
@@ -188,7 +193,7 @@ fn read_track(path: &Path) -> Option<Track> {
     // 歌词优先级：应用内存储 > 内嵌标签 > 音频同名 .lrc
     let lyric_lines = artifacts::read_lyrics(path)
         .or_else(|| embed::read_embedded_lyrics(path))
-        .or_else(|| fs::read_to_string(path.with_extension("lrc")).ok())
+        .or_else(|| crate::text::read_file(&path.with_extension("lrc")))
         .map(|text| lyrics::parse_lrc(&text))
         .unwrap_or_default();
 
@@ -579,10 +584,8 @@ pub fn import(sources: &[PathBuf], dest: &Path, mode: ImportMode) -> ImportRepor
             artifacts::write_source_hash(&target, &hash);
         }
 
-        let lyrics_text = sidecars
-            .lyrics
-            .as_deref()
-            .map(|b| String::from_utf8_lossy(b).into_owned());
+        // sidecar 可能是 GBK / UTF-16，先用编码嗅探解码再嵌入，避免乱码被永久写进标签。
+        let lyrics_text = sidecars.lyrics.as_deref().map(crate::text::decode);
         let outcome =
             embed::embed_assets(&target, lyrics_text.as_deref(), sidecars.cover.as_deref());
         match outcome {

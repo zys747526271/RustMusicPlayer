@@ -16,6 +16,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# 纯 Rust 编码检测/转换：GBK LRC、UTF-16 BOM、ID3v2.3 Latin-1 中文标签
+encoding_rs = "0.8"
 
 [profile.release]
 opt-level = 3

@@ -13,7 +13,7 @@ mod ui;
 // 兼容重导出：内部目录重组后，业务代码仍可用 crate::<module> 的短路径，
 // 避免几十处调用点因目录调整而改动。
 #[allow(unused_imports)]
-pub(crate) use core::{config, library, lyrics, paths, persist, shuffle, sort, store};
+pub(crate) use core::{config, library, lyrics, paths, persist, shuffle, sort, store, text};
 #[allow(unused_imports)]
 pub(crate) use media::{artifacts, audio, cover, effects, embed, md5};
 #[allow(unused_imports)]

@@ -113,7 +113,8 @@ pub(crate) fn get_json(
 
 /// 解析 JSON（兼容 JSONP 回调包裹：截取首尾花括号）。
 pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, MatchError> {
-    let text = String::from_utf8_lossy(bytes);
+    // 国内接口偶尔返回 GBK；先走统一编码嗅探，合法 UTF-8 不受影响。
+    let text = crate::text::decode(bytes);
     let start = text
         .find('{')
         .or_else(|| text.find('['))

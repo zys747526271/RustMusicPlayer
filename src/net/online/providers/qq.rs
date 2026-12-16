@@ -277,7 +277,7 @@ pub(crate) fn parse_lyric(bytes: &[u8]) -> Result<Option<String>, MatchError> {
     let decoded = if text.contains('[') {
         unescape_html(text)
     } else if let Some(bytes) = base64_decode(text) {
-        let candidate = String::from_utf8_lossy(&bytes).into_owned();
+        let candidate = crate::text::decode(&bytes);
         if candidate.contains('[') || !candidate.trim().is_empty() {
             candidate
         } else {

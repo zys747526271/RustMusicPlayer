@@ -170,7 +170,8 @@ pub(crate) fn parse_lyric_download(json: &Value) -> Result<Option<String>, Match
     let Some(bytes) = base64_decode(content) else {
         return Err(MatchError::InvalidResponse("歌词解码失败".to_string()));
     };
-    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    // 酷狗下载的歌词常是 GBK 编码的 base64，统一走编码嗅探。
+    let text = crate::text::decode(&bytes).trim().to_string();
     if text.is_empty() {
         Ok(None)
     } else {

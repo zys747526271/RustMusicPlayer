@@ -3146,6 +3146,7 @@ version = "0.9.0"
 dependencies = [
  "chrono",
  "eframe",
+ "encoding_rs",
  "image",
  "lofty",
  "rodio",
