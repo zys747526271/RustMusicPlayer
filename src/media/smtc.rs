@@ -20,7 +20,7 @@ mod imp {
     use windows::Storage::Streams::{
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
-    use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::core::HSTRING;
 
     /// 系统媒体键动作（回传 UI 线程执行）。
@@ -66,9 +66,10 @@ mod imp {
     }
 
     fn worker(rx: Receiver<SmtcUpdate>, button_tx: Sender<SmtcButton>) {
-        // SMTC 要求 COM STA。这是专用新线程，正常不会失败；失败则跳过 SMTC，
-        // 绝不让系统媒体控制的初始化问题影响播放器本身。
-        if let Err(reason) = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
+        // 用 MTA 初始化 COM：本线程阻塞在 recv() 上不会泵消息，STA 的媒体键回调
+        // 会因无消息循环而丢失；MTA 的事件派发走 COM 线程池，无需消息泵。
+        // 初始化失败则跳过 SMTC，绝不影响播放器本身。
+        if let Err(reason) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
             tracing::warn!(error = %reason, "SMTC COM 初始化失败，跳过系统媒体控制");
             return;
         }
