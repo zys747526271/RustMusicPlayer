@@ -3,8 +3,7 @@
 //! 进入方式：点击播放条左侧小封面，页面从播放条位置放大铺满整窗（小封面同时飞成
 //! 舞台大封面）；退出时点大封面或按 Esc，大封面沿原路缩回小封面。占满窗口后
 //! 左侧导航与底部播放条左段都不再出现，中段/右段控件继续复用播放栏的同一套。
-//! 歌曲信息与歌词作为一组从舞台底部垂直滑入，入场带一点阻尼回弹；收起时沿原路
-//! 直线滑出，不做回弹。
+//! 歌曲信息与歌词作为一组从舞台底部垂直滑入 / 滑出，与页面展开严格同步，不做回弹。
 //!
 //! 布局：左侧大封面（四周是取自封面四边的呼吸光晕），右侧歌名 + 歌词。
 //! 不再有「歌词 / 队列」切换——播放页本身就是歌词页，队列换成底部的小浮层。
@@ -166,14 +165,9 @@ impl MusicApp {
     ) {
         let p = self.p();
         let accent = self.accent();
-        // 信息与歌词整组沿垂直方向滑动，必须与页面矩形共用 t（ease_in_out(zoom)）：
-        // 否则展开时歌词先到位、收起时页面已缩回而歌词才走一半。展开在 t 基础上加
-        // 末段轻微越过再收回的阻尼；收起严格用 t 直线下滑，不回弹。
-        let slide = if self.zoom_target >= self.zoom {
-            slide_in(t)
-        } else {
-            t
-        };
+        // 信息与歌词整组沿垂直方向滑动，与页面矩形共用 t（ease_in_out(zoom)）：
+        // 展开 / 收起都严格按同一进度直线滑动，不做越过终点的阻尼回弹。
+        let slide = t;
         // QQ 音乐式布局：宽窗口左侧大封面 + 右侧「标题 / 歌词」竖排，
         // 两者作为一组在舞台内垂直居中；窄窗口退回上下排，保证缩放时都可用。
         let wide = stage.width() > stage.height() * 1.15;
@@ -281,7 +275,6 @@ impl MusicApp {
         let active_y = lyric_active_center_y(body, cover_center);
 
         // 整组顶部（宽窄屏都是信息头）继续下移一行高就完全离开舞台。
-        // 阻尼回弹时 slide > 1，位移为负，整组会轻轻越过终点再落回。
         let group_top = info_top.min(body.top());
         let travel = stage.bottom() - group_top + line_h;
         let slide_dy = travel * (1.0 - slide);
@@ -782,26 +775,11 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     )
 }
 
-/// 底部滑入的阻尼曲线。输入 t 与页面矩形用的是同一进度 `ease_in_out(zoom)`，
-/// 因此整组滑入与页面展开严格同步；只在中后段叠加一个末段归零的小凸起，
-/// 产生「稍微越过终点再落回」的阻尼感，t=0/1 严格锚定 0/1。
-/// 收起方向不走这里，直接用 t 直线下滑，与页面收起同一时刻结束。
-fn slide_in(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    t + 2.0 * t * t * t * t * (1.0 - t)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y,
-        lyrics_body_rect, slide_in,
+        lyrics_body_rect,
     };
     use crate::egui::{Rect, pos2};
 
@@ -865,23 +843,6 @@ mod tests {
         let y = lyric_active_center_y(body, Some(-500.0));
         assert!(y >= body.top(), "当前行不得越出歌词区顶部，实际 {y}");
         assert!(y <= body.bottom(), "当前行不得越出歌词区底部，实际 {y}");
-    }
-
-    #[test]
-    fn slide_in_stays_synced_and_bounces_gently() {
-        assert_eq!(slide_in(0.0), 0.0);
-        assert_eq!(slide_in(1.0), 1.0);
-        assert_eq!(slide_in(-1.0), 0.0);
-        assert_eq!(slide_in(2.0), 1.0);
-        // 与页面同进度：中段不能抢跑，页面展开一半时歌词只能走一半多一点。
-        assert!((slide_in(0.5) - 0.5).abs() < 0.1, "中段不应提前到位");
-        assert!(slide_in(0.2) < 0.4, "前段不应抢跑");
-        // 末段只留一点阻尼回弹，并与页面在同一 t=1 严格落位。
-        let peak = (0..=1000)
-            .map(|i| slide_in(i as f32 / 1000.0))
-            .fold(0.0_f32, f32::max);
-        assert!(peak > 1.01 && peak < 1.05, "回弹幅度应轻微，实际 {peak}");
-        // 收起方向直接走 t（ease_in_out(zoom)），由 draw_stage 选择，不走这条曲线。
     }
 
     #[test]

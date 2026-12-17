@@ -972,12 +972,18 @@ pub fn fitted_size(ui: &egui::Ui, text: &str, size: f32, max_width: f32, min_rat
     if text.is_empty() || max_width <= 8.0 {
         return size;
     }
+    // 测宽与最终字号都吸附到整数像素：连续浮点字号会让 egui 每行 shaping 缓存
+    // 每帧失效、中文字形反复栅格化填满图集进而整体重建，造成歌词滚动掉帧。
+    let size = size.round();
     let galley = single_line(ui, text, FontId::proportional(size), Color32::WHITE);
     let width = galley.size().x;
     if width <= max_width {
         return size;
     }
-    (size * (max_width / width)).max(size * min_ratio).max(8.0)
+    (size * (max_width / width))
+        .max(size * min_ratio)
+        .max(8.0)
+        .round()
 }
 
 /// 不换行、不省略的排版结果（跑马灯 / 卡拉 OK 逐字染色用）。

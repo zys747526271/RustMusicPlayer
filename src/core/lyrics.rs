@@ -189,15 +189,21 @@ pub fn strip_inline_tags(input: &str) -> String {
     out
 }
 
-/// 歌词视图模型：把「当前行显著大、上下行渐小渐虚」的规则做成纯函数，
+/// 歌词视图模型：把「中心行显著大、其余行统一大小并按距离渐虚」的规则做成纯函数，
 /// 播放页与设置预览共用，避免两处各写一套魔法数字。
 pub mod view {
-    /// 当前行的字号占比：明显大于普通行；普通行按距离轻微递增，
-    /// 保证上下移动时能看出层次，而不是一整列同样大小。
+    /// 字号占比：只有视觉中心行放大（0.68），其余行一律用固定字号（0.36）。
+    ///
+    /// 为什么不让普通行字号随距离渐变：字号一旦跟着平滑滚动的 `position` 连续变化，
+    /// egui 会为每个新字号重新 shaping、把中文栅格化进字体图集；图集很快撑到 80%
+    /// 触发整体清空重建，滚动时周期性「卡一下」。两档固定字号让字形/galley 缓存长期命中。
+    /// 上下行的层次感改由 `visibility` 的渐隐 + 虚化提供。
+    /// 若将来换用支持字形缩放的渲染引擎（如 SDF / 预烘焙字形），可恢复渐变字号方案，
+    /// 详见 docs/PERFORMANCE_REPORT.md 的「歌词字号方案取舍」。
     pub fn font_size(line_h: f32, distance: f32, active: bool, scale: f32) -> f32 {
-        let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
-        let ratio = if active { 0.68 } else { 0.30 + 0.12 * fade };
-        (line_h * ratio * scale.clamp(0.7, 1.6)).max(9.0)
+        let _ = distance; // 保留参数以兼容预览/调用方；字号不再依赖距离
+        let ratio = if active { 0.68 } else { 0.36 };
+        ((line_h * ratio * scale.clamp(0.7, 1.6)).max(9.0)).round()
     }
 
     /// 行的可见度与虚化强度：`edge` 是上下边缘淡出系数，`strength` 是用户设置的虚化量。
@@ -299,12 +305,13 @@ mod tests {
     }
 
     #[test]
-    fn active_line_is_noticeably_larger_than_others() {
+    fn active_line_is_larger_and_other_lines_share_one_size() {
         let active = view::font_size(80.0, 0.0, true, 1.0);
         let adjacent = view::font_size(80.0, 1.0, false, 1.0);
         let far = view::font_size(80.0, 3.0, false, 1.0);
         assert!(active > adjacent * 1.5, "{active} vs {adjacent}");
-        assert!(adjacent > far, "{adjacent} vs {far}");
+        // 非中心行统一字号，不随距离变化——只有中心行放大。
+        assert_eq!(adjacent, far, "非中心行应共用同一字号");
     }
 
     #[test]
@@ -333,6 +340,23 @@ mod tests {
             word_span(line, Duration::from_millis(11_800), end),
             Some((2, Duration::from_millis(11_000), end))
         );
+    }
+
+    #[test]
+    fn font_size_is_quantized_and_distance_independent() {
+        // 字号必须落在整数像素上且非中心行不随距离变化：连续/多档字号会让 egui
+        // 每帧重新 shaping 并栅格化中文，撑满字形图集后整体重建，造成滚动掉帧。
+        let first = view::font_size(70.0, 0.0, false, 1.0);
+        assert_eq!(first, first.round(), "字号未量化: {first}");
+        for step in 0..=600 {
+            let distance = step as f32 / 100.0; // 0.00 ..= 6.00，模拟平滑滚动
+            let size = view::font_size(70.0, distance, false, 1.0);
+            assert_eq!(size, size.round(), "distance={distance} 字号未量化: {size}");
+            assert_eq!(
+                size, first,
+                "distance={distance} 非中心行字号不应随距离变化"
+            );
+        }
     }
 
     #[test]

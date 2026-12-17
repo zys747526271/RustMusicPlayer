@@ -255,6 +255,9 @@ pub struct MusicApp {
     smtc: Option<smtc::SmtcHandle>,
     /// 上次推送给 SMTC 的状态键，避免每帧重复更新元数据。
     smtc_state_key: Option<(PathBuf, bool, u64, u64)>,
+    /// 缓存已缩放到 256px 的封面字节：进度每秒变化都会触发 SMTC 更新，
+    /// 同一首歌封面不变，不该每秒在 UI 线程重新解码+缩放+编码大图。
+    smtc_cover_scaled: Option<(PathBuf, u64, Vec<u8>)>,
     /// 歌词样式设置窗口是否打开
     lyric_settings_open: bool,
     /// 歌词设置窗口实际矩形（点击外部关闭用）
@@ -506,6 +509,7 @@ impl MusicApp {
             smtc_button_rx,
             smtc,
             smtc_state_key: None,
+            smtc_cover_scaled: None,
             lyric_settings_open: false,
             lyric_settings_rect: None,
             lyric_settings_guard: false,
@@ -2039,10 +2043,20 @@ impl MusicApp {
             return;
         }
         self.smtc_state_key = Some(key);
-        let cover = track
-            .cover_bytes
-            .clone()
-            .map(|bytes| crate::cover::downscale_bytes(bytes, 256));
+        // 封面缩放只在切歌/换封面时做一次，之后每秒的进度更新直接复用缓存。
+        let cover = track.cover_bytes.as_ref().map(|bytes| {
+            let cache_hit = self
+                .smtc_cover_scaled
+                .as_ref()
+                .is_some_and(|(path, len, _)| path == &track.path && *len == cover_len);
+            if cache_hit {
+                self.smtc_cover_scaled.as_ref().unwrap().2.clone()
+            } else {
+                let scaled = crate::cover::downscale_bytes(bytes.clone(), 256);
+                self.smtc_cover_scaled = Some((track.path.clone(), cover_len, scaled.clone()));
+                scaled
+            }
+        });
         smtc.update(smtc::SmtcUpdate {
             title: track.title.clone(),
             artist: track.artist.clone(),
