@@ -693,14 +693,8 @@ impl MusicApp {
                     .unwrap_or(lines[i].time + Duration::from_secs(6));
                 let word = lyrics::word_progress(&lines[i], now, line_end);
                 if let Some(progress) = word {
-                    // 长音（>=0.3s）按剩余时长给扫光头部加柔和拖尾。
-                    let glow = lyrics::word_span(&lines[i], now, line_end)
-                        .map(|(_, start, end)| {
-                            let duration = end.saturating_sub(start).as_secs_f32();
-                            ((duration - 0.30) / 1.20).clamp(0.0, 1.0)
-                        })
-                        .unwrap_or(0.0);
-                    theme::karaoke_words_ex(
+                    // 逐字扫色严格跟随时间轴，不叠加长音辉光/拖尾。
+                    theme::karaoke_words(
                         &painter,
                         ui,
                         region,
@@ -712,7 +706,6 @@ impl MusicApp {
                         0.0,
                         true,
                         lyric_bold,
-                        glow,
                     );
                 } else {
                     let span = line_end

@@ -138,7 +138,7 @@ pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Opt
 }
 
 /// 当前正在唱的字及其真实时间区间：`(字下标, 起点, 终点)`。
-/// 末字用下一行时间作为终点，所以长音能拿到完整的演唱区间；供长音辉光使用。
+/// 末字用下一行时间作为终点，保证最后一个字也有完整的演唱区间，扫色不会提前跳满。
 pub fn word_span(
     line: &LyricLine,
     pos: Duration,

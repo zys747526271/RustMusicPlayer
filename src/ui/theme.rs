@@ -1302,7 +1302,7 @@ pub fn karaoke(
 }
 
 /// 逐字 KTV：按每个字符的进度分别染色（已唱=强调色，未唱=底色），
-/// 当前唱到的字符做平滑渐变。没有逐字轴时不要调用本函数。
+/// 当前唱到的字符按播放进度精确扫色（硬边界，不叠加渐变拖尾）。没有逐字轴时不要调用本函数。
 #[allow(clippy::too_many_arguments)]
 pub fn karaoke_words(
     painter: &egui::Painter,
@@ -1316,28 +1316,6 @@ pub fn karaoke_words(
     offset: f32,
     left_align: bool,
     bold: bool,
-) {
-    karaoke_words_ex(
-        painter, ui, rect, text, size, base, active, progress, offset, left_align, bold, 0.0,
-    );
-}
-
-/// 增强扫字：在共用字形/裁剪逻辑上叠加播放页专属的长音拖尾。
-/// `glow` 在扫光头部画一小段柔和光晕，用于长音拖尾；播放栏传 0 走基础效果。
-#[allow(clippy::too_many_arguments)]
-pub fn karaoke_words_ex(
-    painter: &egui::Painter,
-    ui: &egui::Ui,
-    rect: Rect,
-    text: &str,
-    size: f32,
-    base: Color32,
-    active: Color32,
-    progress: f32,
-    offset: f32,
-    left_align: bool,
-    bold: bool,
-    glow: f32,
 ) {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
@@ -1389,31 +1367,8 @@ pub fn karaoke_words_ex(
         return;
     }
 
-    // 长音辉光：只在扫光头部一小段窗口内重绘强调色，避免整行发亮。
-    let glow = glow.clamp(0.0, 1.0);
-    if glow > 0.01 {
-        let half = (size * 1.35).min(rect.width() * 0.32);
-        let glow_clip = clip.with_clip_rect(Rect::from_min_max(
-            pos2((head - half).max(rect.left()), rect.top()),
-            pos2((head + half).min(rect.right()), rect.bottom()),
-        ));
-        glow_clip.galley(
-            pos2(x, y),
-            galley.clone(),
-            with_alpha(active, (glow * 72.0) as u8),
-        );
-        let inner = half * 0.42;
-        let inner_clip = clip.with_clip_rect(Rect::from_min_max(
-            pos2((head - inner).max(rect.left()), rect.top()),
-            pos2((head + inner).min(rect.right()), rect.bottom()),
-        ));
-        inner_clip.galley(
-            pos2(x, y),
-            galley.clone(),
-            with_alpha(active, (glow * 96.0) as u8),
-        );
-    }
-
+    // 已唱部分用强调色精确填充到扫光头部，不再叠加半透明辉光/拖尾，
+    // 保证扫色边界与时间轴严格一致。
     let active_clip = clip.with_clip_rect(Rect::from_min_max(
         pos2(rect.left(), rect.top()),
         pos2(head, rect.bottom()),
