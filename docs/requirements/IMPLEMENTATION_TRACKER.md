@@ -19,7 +19,7 @@
 | 2 | 推荐热度算法、scrobble、按日缓存 | ✅ 已交付 | `70bc250` | 226 passed / 2 ignored，release 29M，零警告 |
 | 3 | EQ/FX 双 Tab、DSP 预设、防爆音、APO 导入 | ✅ 已交付 | `b1ab15d` | 233 passed / 2 ignored，release 29M，零警告 |
 | 4 | 全局检索（拼音/英文/中文模糊/歌词命中） | ✅ 已交付 | `ff72fb8` | 243 passed / 2 ignored，release 29M |
-| 5 | 列表加载模块化、缓存治理、统计模块、命名统一、卡片转场 | ✅ 已交付 |（待提交） | 254 passed / 2 ignored，release 已编译，零警告 |
+| 5 | 列表加载模块化、缓存治理、统计模块、命名统一、卡片转场 | ✅ 已交付 | `5823a34` | 254 passed / 2 ignored，release 29M，零警告 |
 | 6 | 首页/歌手专辑页/右键菜单/极光/视觉/快捷键/设置 IA | ⬜ 待做 | — | — |
 
 **当前完成分数：5 / 6（83.3%）**
