@@ -25,28 +25,55 @@ impl MusicApp {
         }
 
         let buttons_w = 44.0 * 3.0;
-        // 顶部常驻全局搜索框（短），占据标题区中段；拖动区从其右侧开始，互不抢交互。
-        // 左侧为前进/后退预留 68px，避免与全局导航按钮重叠。
-        let search_left = bar.left() + 218.0;
-        let search_w = 220.0;
-        let drag_rect = Rect::from_min_max(
-            pos2(search_left + search_w + 8.0, bar.top()),
-            pos2(bar.right() - buttons_w, bar.bottom()),
-        );
-        let drag = ui.interact(
-            drag_rect,
-            Id::unique("titlebar_drag"),
-            Sense::click_and_drag(),
-        );
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        if drag.double_clicked() {
-            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-        }
-        if drag.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        // 标题栏分两组：
+        //   左组 = 应用标记 + 应用名（紧贴图标），占据侧栏宽度以内；
+        //   右组 = 后退 / 前进 / 全局搜索框，整体起点与主内容区左边缘对齐。
+        // 这样左上品牌与右侧「导航 + 搜索」各有明确归属，不再交错。
+        // 侧栏折叠时右组不能压到品牌区，故设 140px 下限。
+        let content_left = if playing {
+            bar.left() + 130.0
+        } else {
+            (bar.left() + GAP + self.nav_width() + GAP * 0.6).max(bar.left() + 140.0)
+        };
+        // 后退 / 前进各占 30px 命中区，紧跟搜索框左侧。
+        let nav_btn_w = 30.0;
+        let search_left = content_left + nav_btn_w * 2.0 + 4.0;
+        let search_w = 232.0;
+        // 可拖拽空白有两段：左组与主内容区之间、搜索框右侧到窗口按钮。
+        // 两段都响应拖拽 / 双击最大化，避免改版后中间出现「拖不动」的死区。
+        let drag_rects: Vec<Rect> = if playing {
+            vec![Rect::from_min_max(
+                pos2(content_left, bar.top()),
+                pos2(bar.right() - buttons_w, bar.bottom()),
+            )]
+        } else {
+            vec![
+                Rect::from_min_max(
+                    pos2(bar.left() + 116.0, bar.top()),
+                    pos2(content_left - 8.0, bar.bottom()),
+                ),
+                Rect::from_min_max(
+                    pos2(search_left + search_w + 8.0, bar.top()),
+                    pos2(bar.right() - buttons_w, bar.bottom()),
+                ),
+            ]
+        };
+        for (drag_index, drag_rect) in drag_rects.into_iter().enumerate() {
+            let drag = ui.interact(
+                drag_rect,
+                Id::unique(("titlebar_drag", drag_index)),
+                Sense::click_and_drag(),
+            );
+            if drag.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+            }
+            if drag.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+            }
         }
 
         // ---- 左侧：全局前进 / 后退（非播放页）
@@ -62,7 +89,10 @@ impl MusicApp {
             .into_iter()
             .enumerate()
             {
-                let center = pos2(bar.left() + 74.0 + index as f32 * 30.0, bar.center().y);
+                let center = pos2(
+                    content_left + 14.0 + index as f32 * nav_btn_w,
+                    bar.center().y,
+                );
                 let hit = Rect::from_center_size(center, Vec2::splat(28.0));
                 let response = ui
                     .interact(hit, Id::unique(("nav_hist", index)), Sense::click())
@@ -138,8 +168,8 @@ impl MusicApp {
         }
 
         let title = if playing { "正在播放" } else { APP_TITLE };
-        // 非播放页时标题放到导航按钮之后，避免与前进/后退重叠。
-        let title_x = if playing { x } else { bar.left() + 122.0 };
+        // 应用名紧跟图标（图标右边缘 x-14+26 = x+12，留 8px 间距）。
+        let title_x = x + 4.0;
         ui.painter().text(
             pos2(title_x, bar.center().y),
             egui::Align2::LEFT_CENTER,
@@ -242,7 +272,8 @@ impl MusicApp {
         }
     }
 
-    /// 顶部常驻全局搜索框：短输入，复用首页检索；有输入时切到首页展示结果。
+    /// 顶部常驻全局搜索框：输入为草稿，回车 / 点右侧放大镜才提交搜索。
+    /// 对齐 QQ 音乐交互——放大镜在框内右侧且可点击，避免边输入边跳页。
     fn draw_global_search(
         &mut self,
         ui: &mut egui::Ui,
@@ -252,7 +283,7 @@ impl MusicApp {
         p: Palette,
         accent: Color32,
     ) {
-        let h = 27.0;
+        let h = 28.0;
         let frame = Rect::from_min_size(pos2(left, bar.center().y - h / 2.0), vec2(width, h));
         ui.painter().rect_filled(frame, h / 2.0, p.card);
         ui.painter().rect_stroke(
@@ -267,16 +298,23 @@ impl MusicApp {
         );
         icons::paint(ui.painter(), icon, Icon::Search, p.text_dim);
 
-        let clear_w = if self.home_search.is_empty() {
-            0.0
-        } else {
-            20.0
-        };
+        // 右侧：放大镜（提交，始终可点）+ 有输入时的清空 ×
+        let submit_hit = Rect::from_center_size(
+            pos2(frame.right() - 16.0, frame.center().y),
+            Vec2::splat(18.0),
+        );
+        let has_draft = !self.home_search_draft.is_empty();
         let field = Rect::from_min_max(
             pos2(frame.left() + 28.0, frame.top()),
-            pos2(frame.right() - 6.0 - clear_w, frame.bottom()),
+            pos2(
+                frame.right() - 24.0 - if has_draft { 18.0 } else { 0.0 },
+                frame.bottom(),
+            ),
         );
-        let mut buffer = std::mem::take(&mut self.home_search);
+        // 必须在 TextEdit::singleline 之前读取 Enter：singleline 内部会 consume 回车键，
+        // 放到 put 之后就永远读不到，导致「回车搜索」失效。
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut buffer = std::mem::take(&mut self.home_search_draft);
         let response = ui.put(
             field,
             egui::TextEdit::singleline(&mut buffer)
@@ -286,44 +324,48 @@ impl MusicApp {
                 .text_color(p.text)
                 .align(egui::Align2::LEFT_CENTER),
         );
-        let changed = buffer != self.home_search;
-        self.home_search = buffer;
+        self.home_search_draft = buffer;
         if self.home_focus_search {
             response.request_focus();
             self.home_focus_search = false;
         }
-        if changed {
-            self.rebuild_home_results();
-            // 搜索时进入独立结果页；清空时若正在结果页则退回首页。
-            if !self.home_search.trim().is_empty() {
-                self.view = View::Search;
-                self.zoom_target = 0.0;
-            } else if self.view == View::Search {
-                self.view = View::Home;
-            }
+        // 回车提交：egui 的 singleline TextEdit 把 Enter 设为 return_key，
+        // 按下时会主动 surrender_focus，所以这一帧 has_focus() 已为 false，
+        // 必须用 lost_focus() 判断（egui 官方文档的回车提交写法）。
+        // enter_pressed 在 put 之前已读取，避免被 TextEdit 内部消费。
+        if enter_pressed && response.lost_focus() {
+            self.commit_search();
+        } else if ui
+            .interact(
+                submit_hit,
+                ui.scope_id().with("top_search_submit"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("搜索 (回车)")
+            .clicked()
+        {
+            self.commit_search();
+        } else {
+            icons::paint(ui.painter(), submit_hit, Icon::Search, accent);
         }
-        if !self.home_search.is_empty() {
+
+        if has_draft {
             let hit = Rect::from_center_size(
-                pos2(frame.right() - 14.0, frame.center().y),
+                pos2(frame.right() - 34.0, frame.center().y),
                 Vec2::splat(16.0),
             );
             if ui
                 .interact(hit, ui.scope_id().with("top_search_clear"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("清空搜索")
                 .clicked()
             {
-                self.home_search.clear();
-                self.home_results.clear();
-                // 点 × 清空不经过 TextEdit 的 changed 分支，这里要显式退回首页，
-                // 否则会停在空结果的搜索页。
-                if self.view == View::Search {
-                    self.view = View::Home;
-                }
+                self.clear_search();
             } else {
                 icons::paint(ui.painter(), hit, Icon::Close, p.text_dim);
             }
         }
-        let _ = accent;
     }
 
     /// 无边框窗口的缩放热区。放在最后绘制，保证位于最上层。

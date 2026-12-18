@@ -414,8 +414,10 @@ pub struct MusicApp {
     cache_limit_edit: String,
     /// 缓存治理：超限 LRU 清理二次确认
     cache_lru_confirm: bool,
-    /// 首页全局大搜索输入（UI-121）
+    /// 已提交的全局搜索词（驱动结果与 Search 页；仅回车 / 点放大镜时更新）
     home_search: String,
+    /// 搜索框输入草稿（实时文本，与已提交查询分离，避免边输入边跳页）
+    home_search_draft: String,
     /// 首页搜索命中曲目索引（与 home_search 同步重算）
     home_results: Vec<usize>,
     /// 全局搜索结果页当前 Tab：0=歌曲 1=专辑 2=歌手 3=歌单
@@ -698,6 +700,7 @@ impl MusicApp {
             cache_limit_edit: initial_cache_limit,
             cache_lru_confirm: false,
             home_search: String::new(),
+            home_search_draft: String::new(),
             home_results: Vec::new(),
             search_tab: 0,
             home_focus_search: false,
@@ -934,24 +937,45 @@ impl MusicApp {
     /// 确保首页推荐缓存是「今天」的：同一自然日直接复用，跨天重算一次。
     /// 装配曲目内容标签 + 近 30 天收听统计，交给 recommend 编排层生成各功能列表。
     fn ensure_recommendations(&mut self) {
+        self.recompute_recommendations(false);
+    }
+
+    /// 重算推荐。`force=true` 时忽略「当天已缓存」短路，供「大家都在听」刷新按钮使用。
+    fn recompute_recommendations(&mut self, force: bool) {
         let today = crate::store::today_key();
-        if self.store.recommend_cache.day == today {
+        if !force && self.store.recommend_cache.day == today {
+            // 即便命中当天缓存，也把常听榜收敛到 TOP_COUNT，兼容旧缓存里多存的首数。
+            if self.store.recommend_cache.most_played.len() > recommend::TOP_COUNT {
+                self.store
+                    .recommend_cache
+                    .most_played
+                    .truncate(recommend::TOP_COUNT);
+            }
             return;
         }
         // 先查派生缓存里的结果快照：同一天直接复用，省掉标签装配与全库排序。
-        let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
-        if let Some(snapshot) =
-            crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
-            && snapshot.day == today
-            && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
-        {
-            self.store.recommend_cache = snapshot.cache;
-            self.store.save();
-            tracing::info!(
-                daily = self.store.recommend_cache.daily.len(),
-                "命中每日推荐缓存快照"
-            );
-            return;
+        // 刷新（force）时跳过快照，强制按当前统计重算。
+        if !force {
+            let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
+            if let Some(snapshot) =
+                crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
+                && snapshot.day == today
+                && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
+            {
+                self.store.recommend_cache = snapshot.cache;
+                if self.store.recommend_cache.most_played.len() > recommend::TOP_COUNT {
+                    self.store
+                        .recommend_cache
+                        .most_played
+                        .truncate(recommend::TOP_COUNT);
+                }
+                self.store.save();
+                tracing::info!(
+                    daily = self.store.recommend_cache.daily.len(),
+                    "命中每日推荐缓存快照"
+                );
+                return;
+            }
         }
         let now = Store::now_secs();
         let stats = self.store.stats_within_window(now);
@@ -1334,6 +1358,32 @@ impl MusicApp {
         results.sort_by_key(|&index| self.track_title(index).to_lowercase());
         results.truncate(60);
         self.home_results = results;
+    }
+
+    /// 提交全局搜索：把输入草稿提升为已提交查询，重算结果并进入 Search 页。
+    /// 只有回车 / 点放大镜 / 快捷键触发；单纯输入不切页。
+    fn commit_search(&mut self) {
+        let query = self.home_search_draft.trim().to_string();
+        if query.is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.home_search = query;
+        self.search_tab = 0;
+        self.rebuild_home_results();
+        self.view = View::Search;
+        self.zoom_target = 0.0;
+    }
+
+    /// 清空搜索：草稿、已提交词、结果一并清掉，并退回首页。
+    fn clear_search(&mut self) {
+        self.home_search.clear();
+        self.home_search_draft.clear();
+        self.home_results.clear();
+        self.search_tab = 0;
+        if self.view == View::Search {
+            self.view = View::Home;
+        }
     }
 
     /// 按专辑聚合当前可见曲目（网格视图）
@@ -1841,6 +1891,24 @@ impl MusicApp {
     ///
     /// 与 `play_next` 的区别：这里是「注入 + 立即转场」，用于双击播放；
     /// `play_next` 只排队、不打断当前播放，用于右键菜单 / 搜索框的入队动作。
+    /// 把给定的曲目索引整份作为队列播放（搜索结果「播放全部」用），不改写曲库集合。
+    fn play_indices_all(&mut self, order: &[usize]) {
+        if order.is_empty() {
+            self.notify("没有可播放的曲目");
+            return;
+        }
+        let first = order[0];
+        self.play_queue = order.to_vec();
+        self.queue_source = order.to_vec();
+        self.queue_scope = None;
+        self.queue_removed.clear();
+        self.play_cursor = 0;
+        self.play_next_override = None;
+        self.guess_flow = None;
+        self.recalc_jump_weights();
+        self.start_track(first);
+    }
+
     pub(crate) fn play_single_immediate(&mut self, index: usize) {
         if index >= self.tracks.len() {
             return;

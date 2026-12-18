@@ -47,7 +47,13 @@ impl MusicApp {
                         {
                             let top = theme::mix(colors.colors[0], Color32::WHITE, 0.4);
                             let bottom = theme::mix(colors.colors[2], p.card, 0.55);
-                            theme::horizontal_gradient(ui.painter(), head, top, bottom);
+                            theme::horizontal_gradient_rounded(
+                                ui.painter(),
+                                head,
+                                theme::RADIUS_CARD,
+                                top,
+                                bottom,
+                            );
                         }
                     }
                     self.draw_cover(ui, cover, index, 8);

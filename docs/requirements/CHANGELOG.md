@@ -2,6 +2,14 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v2.9.4 — 2026-12-19
+
+五轮｜标题栏 / 圆角 / 常听榜 / 全局搜索整改（GUI 检测后整改 + 修复回车提交 bug）。
+
+- 变更：标题栏应用名与图标归组、前进/后退紧邻全局搜索框并与主内容区左对齐；猜你喜欢大卡补齐圆角（渐变改圆角裁剪 `horizontal_gradient_rounded`）、窗口圆角 `DWMWCP_ROUNDLARGE=3` 与卡片/播放栏/搜索栏统一；「大家都在听」加刷新按钮并锁定 9 首（渲染 `.take(9)` + 刷新重算 `recompute_recommendations(true)` 双保障，修复旧缓存导致显示 10 首）；全局搜索改为回车/点放大镜才提交（草稿 `home_search_draft` 与已提交 `home_search` 分离，输入不跳页），二级页对照 QQ 音乐重做（搜索词渐变横幅 + 播放全部 + 下划线 Tab + 表头 + 结果子卡片）。原因：用户 GUI 实测反馈 4 块问题，检测后确认属实。
+- bug 修复：回车提交失效——egui 0.38 `TextEdit::singleline` 将 Enter 设为 `return_key`，按下即 `surrender_focus`，原 `has_focus()` 判定恒为 false；改用 `lost_focus()` 后实测生效。
+- 验证：`cargo fmt` + `cargo check` + `cargo build --release` 零警告，`cargo test` 284 passed；release 上逐项 GUI 复验全部通过（详见 `GUI-ACCEPTANCE.md` 第四节）。
+
 ## v2.9.3 — 2026-12-19
 
 GUI 实测验收（非代码变更，仅记录测试结果）。

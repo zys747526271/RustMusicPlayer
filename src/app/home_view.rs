@@ -242,7 +242,8 @@ impl MusicApp {
                 theme::mix(accent, p.bg, 0.25),
             ));
         ui.painter().rect_filled(rect, theme::RADIUS_CARD, top);
-        theme::horizontal_gradient(ui.painter(), rect, top, bottom);
+        // 渐变必须贴合圆角轮廓，否则直角网格会盖掉先画的圆角底，出现「一张卡没圆角」。
+        theme::horizontal_gradient_rounded(ui.painter(), rect, theme::RADIUS_CARD, top, bottom);
         ui.painter().rect_stroke(
             rect,
             theme::RADIUS_CARD,
@@ -476,10 +477,30 @@ impl MusicApp {
             icons::paint(ui.painter(), icon_rect, Icon::Sparkle, accent);
             ui.add_space(4.0);
             ui.label(theme::bold_text("大家都在听", 17.0, p.text));
+            ui.add_space(6.0);
+            ui.label(theme::rich("按你的收听统计更新", 10.5, p.text_dim));
+            // 刷新：按当前统计强制重算推荐缓存（常听榜 / 每日 / 新歌一并更新）。
+            ui.add_space(4.0);
+            if widgets::icon_button(
+                ui,
+                Icon::Refresh,
+                26.0,
+                14.0,
+                p.text_dim,
+                p.card_hover,
+                "按最新收听统计刷新推荐",
+            ) {
+                self.recompute_recommendations(true);
+            }
         });
         ui.add_space(8.0);
 
-        let indices = self.keys_to_indices(keys);
+        // 常听榜固定 9 首（3×3 铺满）；旧缓存若多存了首数也在此截断。
+        let indices: Vec<usize> = self
+            .keys_to_indices(keys)
+            .into_iter()
+            .take(crate::core::recommend::TOP_COUNT)
+            .collect();
         if indices.is_empty() {
             ui.label(theme::rich(
                 "还没有足够的收听数据，多听几首试试",

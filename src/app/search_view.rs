@@ -13,53 +13,144 @@ impl MusicApp {
         let accent = self.accent();
         let width = ui.available_width().max(320.0);
 
-        ui.horizontal(|ui| {
-            ui.label(theme::heading("搜索结果", 21.0, p.text));
-            ui.add_space(8.0);
-            ui.label(theme::rich(
-                format!("“{}”", self.home_search),
-                12.0,
-                p.text_dim,
-            ));
-        });
-        ui.add_space(8.0);
-
-        // Tab 分面
-        let tabs = ["歌曲", "专辑", "歌手", "歌单"];
-        if self.search_tab >= tabs.len() {
-            self.search_tab = 0;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (i, label) in tabs.iter().enumerate() {
-                if widgets::button(
-                    ui,
-                    label,
-                    if self.search_tab == i {
-                        widgets::ButtonKind::Primary
-                    } else {
-                        widgets::ButtonKind::Ghost
-                    },
-                    p,
-                    accent,
-                ) {
-                    self.search_tab = i;
-                }
-            }
-        });
-        ui.add_space(10.0);
-
         if self.home_search.trim().is_empty() {
             widgets::empty_state(
                 ui,
                 Icon::Search,
                 "输入关键词开始搜索",
-                "顶部搜索框输入歌曲 / 歌手 / 歌词",
+                "顶部搜索框输入后按回车或点放大镜",
                 p,
                 accent,
             );
             return;
         }
+
+        // ---- 搜索概览头（QQ 音乐式）：搜索词大字 + 命中统计 + 播放全部 ----
+        let header_h = 96.0;
+        let (head, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
+        ui.painter().rect_filled(head, theme::RADIUS_CARD, p.card);
+        let (top, bottom) = (
+            theme::mix(accent, Color32::WHITE, 0.72),
+            theme::mix(accent, p.card, 0.78),
+        );
+        theme::horizontal_gradient_rounded(ui.painter(), head, theme::RADIUS_CARD, top, bottom);
+        let badge =
+            Rect::from_center_size(pos2(head.left() + 34.0, head.center().y), Vec2::splat(52.0));
+        ui.painter()
+            .circle_filled(badge.center(), 26.0, theme::with_alpha(Color32::WHITE, 210));
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(badge.center(), Vec2::splat(24.0)),
+            Icon::Search,
+            accent,
+        );
+        let tx = badge.right() + 18.0;
+        ui.painter().text(
+            pos2(tx, head.top() + 30.0),
+            egui::Align2::LEFT_CENTER,
+            format!("搜索 “{}”", self.home_search),
+            FontId::proportional(18.0),
+            p.text,
+        );
+        ui.painter().text(
+            pos2(tx, head.top() + 58.0),
+            egui::Align2::LEFT_CENTER,
+            format!("“{}” 的搜索结果", self.home_search),
+            FontId::proportional(11.5),
+            p.text_dim,
+        );
+        // 播放全部：把命中的歌曲按结果顺序整份入队播放。
+        let play_btn = Rect::from_min_size(
+            pos2(head.right() - 116.0, head.center().y - 16.0),
+            vec2(100.0, 32.0),
+        );
+        let play_hover = ui
+            .interact(
+                play_btn,
+                ui.scope_id().with("search_play_all"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            play_btn,
+            theme::RADIUS_CTRL,
+            if play_hover.hovered() {
+                accent.gamma_multiply(0.85)
+            } else {
+                accent
+            },
+        );
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(
+                pos2(play_btn.left() + 20.0, play_btn.center().y),
+                Vec2::splat(14.0),
+            ),
+            Icon::Play,
+            Color32::WHITE,
+        );
+        ui.painter().text(
+            pos2(play_btn.left() + 32.0, play_btn.center().y),
+            egui::Align2::LEFT_CENTER,
+            "播放全部",
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+        if play_hover.clicked() {
+            let order: Vec<usize> = self.home_results.clone();
+            self.play_indices_all(&order);
+        }
+        ui.add_space(12.0);
+
+        // ---- 下划线风格 Tab（QQ 音乐式），右侧显示命中数 ----
+        let tabs = ["歌曲", "专辑", "歌手", "歌单"];
+        if self.search_tab >= tabs.len() {
+            self.search_tab = 0;
+        }
+        let (tab_row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+        let tab_w = 64.0;
+        for (i, label) in tabs.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                pos2(tab_row.left() + i as f32 * tab_w, tab_row.top()),
+                vec2(tab_w, tab_row.height()),
+            );
+            let active = self.search_tab == i;
+            let hit = ui
+                .interact(rect, ui.scope_id().with(("search_tab", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().text(
+                pos2(rect.center().x, rect.center().y - 2.0),
+                egui::Align2::CENTER_CENTER,
+                *label,
+                FontId::proportional(if active { 13.5 } else { 12.5 }),
+                if active { accent } else { p.text_dim },
+            );
+            if active {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        pos2(rect.left() + 12.0, rect.bottom() - 4.0),
+                        vec2(rect.width() - 24.0, 2.0),
+                    ),
+                    1.0,
+                    accent,
+                );
+            }
+            if hit.clicked() {
+                self.search_tab = i;
+            }
+        }
+        theme::text_right(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(tab_row.right() - 90.0, tab_row.center().y - 8.0),
+                vec2(90.0, 16.0),
+            ),
+            &format!("找到 {} 首", self.home_results.len()),
+            11.0,
+            p.text_dim,
+        );
+        ui.add_space(8.0);
 
         match self.search_tab {
             0 => self.draw_search_songs(ui, width, p, accent),
@@ -81,12 +172,22 @@ impl MusicApp {
 
     /// 歌曲 Tab：命中曲目列表，显示歌词命中摘要，双击播放，歌手/专辑可点进详情。
     fn draw_search_songs(&mut self, ui: &mut egui::Ui, width: f32, p: Palette, accent: Color32) {
-        ui.label(theme::rich(
-            format!("找到 {} 首", self.home_results.len()),
-            12.0,
+        // 结果表头（QQ 音乐式：歌名/歌手 · 专辑 · 时长）
+        ui.painter().text(
+            pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 6.0),
+            egui::Align2::LEFT_TOP,
+            "歌名 / 歌手",
+            FontId::proportional(10.5),
             p.text_dim,
-        ));
-        ui.add_space(6.0);
+        );
+        ui.painter().text(
+            pos2(ui.cursor().min.x + width - 4.0, ui.cursor().min.y + 6.0),
+            egui::Align2::RIGHT_TOP,
+            "专辑 · 时长",
+            FontId::proportional(10.5),
+            p.text_dim,
+        );
+        ui.add_space(18.0);
         let results = self.home_results.clone();
         let terms = search_terms(&self.home_search);
         // 搜索意图判定：元数据命中说明是在找歌名 / 歌手 / 专辑，不联想歌词；

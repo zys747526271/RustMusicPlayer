@@ -597,6 +597,59 @@ pub fn horizontal_gradient(painter: &egui::Painter, rect: Rect, left: Color32, r
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// 带圆角的水平渐变填充：渐变本身严格贴合圆角轮廓。
+/// 用于推荐大卡这类「渐变即卡片底色」的场景——若用 [`horizontal_gradient`]
+/// 直接铺矩形，四个直角会盖掉先画的圆角底，导致一张卡没有圆角。
+///
+/// 实现：以矩形中心为扇心，沿圆角矩形轮廓按每角 4 段采样生成轮廓顶点，
+/// 顶点色按 x 在 left→right 间线性插值，再用三角扇填充。
+pub fn horizontal_gradient_rounded(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    left: Color32,
+    right: Color32,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let center = rect.center();
+    let mut mesh = egui::epaint::Mesh::default();
+    // 扇心（色取中点）
+    mesh.colored_vertex(center, mix(left, right, 0.5));
+    let color_at = |x: f32| -> Color32 {
+        let t = if rect.width() > 0.0 {
+            ((x - rect.left()) / rect.width()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        mix(left, right, t)
+    };
+    // 圆角矩形轮廓：每个角以中心为圆心按 0→90° 采样 5 个点。
+    // 顺序：右上 → 右下 → 左下 → 左上（顺时针）。
+    let corners = [
+        (rect.right() - r, rect.top() + r, -90.0_f32, 0.0_f32),
+        (rect.right() - r, rect.bottom() - r, 0.0, 90.0),
+        (rect.left() + r, rect.bottom() - r, 90.0, 180.0),
+        (rect.left() + r, rect.top() + r, 180.0, 270.0),
+    ];
+    const SEG: usize = 5;
+    let mut rim: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(corners.len() * SEG);
+    for (cx, cy, a0, a1) in corners {
+        for s in 0..SEG {
+            let a = (a0 + (a1 - a0) * (s as f32 / (SEG - 1) as f32)).to_radians();
+            let pt = pos2(cx + r * a.cos(), cy + r * a.sin());
+            rim.push((pt, color_at(pt.x)));
+        }
+    }
+    let n = rim.len();
+    for (pt, color) in rim {
+        mesh.colored_vertex(pt, color);
+    }
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// 平滑的径向渐变（三角扇 + 顶点色插值）。
 /// 单位圆方向表（cos, sin），按段数缓存。极光与光晕每帧都要建网格，
 /// 角度是固定的，预计算后省掉每帧几百次 sin/cos 调用。
