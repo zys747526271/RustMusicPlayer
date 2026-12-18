@@ -2520,11 +2520,13 @@ impl MusicApp {
                 self.seek_secs += dt;
             }
         } else if self.current.is_some() && !self.seek_dragging {
-            // 只有音频真正载入后才用车载时钟；拖动期间保留用户拖到的位置。
-            if let Some(engine) = self.audio.as_ref()
-                && !engine.empty()
-            {
-                self.seek_secs = engine.position().as_secs_f32();
+            // 播放期用本地单调时钟推进，而非 rodio get_pos()：后者读的是送入
+            // 解码缓冲的采样位置，领先实际听感一个缓冲期且会随缓冲回填跳变，
+            // 正是「扫色整体偏快 + 个别字刷一下全上色」的根因。本地时钟与音频
+            // 同为实时速率，seek / 切歌 / 续播时会校准起点，长期漂移可忽略。
+            let engine_loaded = self.audio.as_ref().is_some_and(|engine| !engine.empty());
+            if engine_loaded {
+                self.seek_secs = advance_play_clock(self.seek_secs, dt, self.playing());
             }
         }
 

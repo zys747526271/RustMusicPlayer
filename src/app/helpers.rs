@@ -75,3 +75,43 @@ impl MusicApp {
         self.bar_colors.map(|colors| colors.for_theme(self.dark()))
     }
 }
+
+/// 播放位置的本地单调时钟推进（扫色 / 进度条 / SMTC 共用）。
+///
+/// 不用 rodio `get_pos()` 作为播放期时钟：它读的是送入解码缓冲的采样位置，
+/// 领先实际听感一个缓冲期，并在 coarse seek 后回填关键帧时跳变，会让逐字
+/// 扫色「整体偏快」且「个别字刷一下就全上色」。本地时钟与音频同为实时速率，
+/// 只在 seek / 切歌时校准起点，播放期用 dt 平滑推进、暂停时冻结。
+pub(crate) fn advance_play_clock(current: f32, dt: f32, playing: bool) -> f32 {
+    if playing {
+        (current + dt).max(0.0)
+    } else {
+        current.max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_clock_advances_only_while_playing() {
+        assert_eq!(advance_play_clock(10.0, 0.25, true), 10.25);
+        assert_eq!(advance_play_clock(10.0, 0.25, false), 10.0);
+        assert_eq!(advance_play_clock(-1.0, 0.25, true), 0.0, "时钟不为负");
+    }
+
+    #[test]
+    fn play_clock_is_monotonic_and_step_matches_frame_delta() {
+        // 模拟引擎位置在缓冲回填时的跳变；本地时钟必须恒定步进、不回退、不跳字。
+        let frame_deltas = [0.016_f32, 0.017, 0.016, 0.015, 0.018];
+        let mut clock = 0.0_f32;
+        let mut prev = 0.0_f32;
+        for dt in frame_deltas {
+            clock = advance_play_clock(clock, dt, true);
+            assert!(clock >= prev, "时钟不得回退");
+            assert!((clock - prev - dt).abs() < 1e-6, "步进必须等于真实帧时长");
+            prev = clock;
+        }
+    }
+}
