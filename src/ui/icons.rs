@@ -77,7 +77,7 @@ pub enum Icon {
     Palette,
     Copy,
     Link,
-    /// 列表 + 加号（新建列表）
+    /// 列表 + 加号（新建歌单）
     PlaylistAdd,
     Globe,
     /// 循环外圈带箭头，用于「重排」

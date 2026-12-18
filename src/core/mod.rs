@@ -2,16 +2,19 @@
 //!
 //! 该层不依赖任何 UI / 网络代码，可独立测试与复用。
 
+pub(crate) mod cache;
 pub(crate) mod config;
 pub(crate) mod heat;
 pub(crate) mod library;
 pub(crate) mod lyrics;
+pub(crate) mod paging;
 pub(crate) mod paths;
 pub(crate) mod persist;
 pub(crate) mod recommend;
 pub(crate) mod search;
 pub(crate) mod shuffle;
 pub(crate) mod sort;
+pub(crate) mod stats;
 pub(crate) mod store;
 pub(crate) mod text;
 pub(crate) mod word_lyrics;

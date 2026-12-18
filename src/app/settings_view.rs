@@ -16,7 +16,7 @@ impl MusicApp {
         ui.label(theme::heading("设置", 23.0, p.text));
         ui.add_space(3.0);
         ui.label(theme::rich(
-            "改动即时生效：偏好写入 data/config.toml，收藏与列表写入 data/library.toml",
+            "改动即时生效：偏好写入 data/config.toml，收藏与歌单写入 data/library.toml",
             11.4,
             p.text_dim,
         ));
@@ -25,13 +25,14 @@ impl MusicApp {
         let width = ui.max_rect().width().min(820.0);
         // 分类导航：一次只呈现一类设置，避免一整页七张卡片把人淹没。
         // 分类状态只在内存里，退出设置再回来仍是上次那一类。
-        const TABS: [&str; 7] = [
+        const TABS: [&str; 8] = [
             "音乐库",
             "外观与动效",
             "播放与队列",
             "音效",
             "歌词",
             "在线匹配",
+            "存储与缓存",
             "关于",
         ];
         if self.settings_tab >= TABS.len() {
@@ -72,6 +73,7 @@ impl MusicApp {
                             3 => self.section_effect(ui, width),
                             4 => self.section_lyric(ui, width),
                             5 => self.section_online(ui, width),
+                            6 => self.section_cache(ui, width),
                             _ => self.section_about(ui, width),
                         }
                         ui.add_space(20.0);
@@ -346,6 +348,62 @@ impl MusicApp {
                         }
                     }
                 });
+            }
+
+            // 列表加载方式（UI-116）：无限滚动 / 分页，分页页大小可固定或自适应
+            ui.add_space(14.0);
+            ui.label(theme::rich("列表加载方式", 11.6, p.text_muted));
+            ui.add_space(6.0);
+            let mode = crate::paging::ListMode::parse(&self.config.list_mode);
+            let selected = if mode == crate::paging::ListMode::Infinite {
+                0
+            } else {
+                1
+            };
+            if let Some(index) = widgets::segmented(
+                ui,
+                &[(Icon::List, "无限滚动"), (Icon::Grid, "分页显示")],
+                selected,
+                120.0,
+                p,
+                accent,
+            ) {
+                self.config.list_mode =
+                    crate::paging::ListMode::from_index(index).key().to_string();
+                self.page_index = 0;
+                self.config.save();
+            }
+            if mode == crate::paging::ListMode::Paged {
+                ui.add_space(8.0);
+                ui.label(theme::rich("每页条数", 11.2, p.text_dim));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (value, text) in [(0usize, "自适应"), (20, "20"), (25, "25"), (30, "30")]
+                    {
+                        let is_on = self.config.page_size == value;
+                        if widgets::button(
+                            ui,
+                            text,
+                            if is_on {
+                                widgets::ButtonKind::Primary
+                            } else {
+                                widgets::ButtonKind::Ghost
+                            },
+                            p,
+                            accent,
+                        ) {
+                            self.config.page_size = value;
+                            self.page_index = 0;
+                            self.config.save();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(theme::rich(
+                    "自适应会按窗口高度在 20~30 首之间自动选择每页条数",
+                    10.0,
+                    p.text_dim,
+                ));
             }
         });
     }
@@ -1169,7 +1227,262 @@ impl MusicApp {
         });
     }
 
-    // ---------------------------------------------------------------- 关于
+    // ---------------------------------------------------------------- 存储与缓存（UI-117）
+
+    fn section_cache(&mut self, ui: &mut egui::Ui, width: f32) {
+        use crate::cache::{self, CacheKind, CacheUsage};
+        let p = self.p();
+        let accent = self.accent();
+
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "缓存治理",
+                "所有衍生数据统一放在应用根目录的 data/ 下；逐类查看内容与占用，按需清理（不影响曲库与原始音乐文件）",
+            );
+            ui.add_space(12.0);
+
+            let root = paths::data_dir();
+            let artwork = root.join("artwork");
+            let match_cache = root.join("match_cache.toml");
+            let disk = cache::scan_disk(&artwork, &match_cache);
+            let usage = |kind: CacheKind| -> CacheUsage {
+                disk.iter()
+                    .find(|u| u.kind == kind)
+                    .cloned()
+                    .unwrap_or(CacheUsage {
+                        kind,
+                        files: 0,
+                        bytes: 0,
+                    })
+            };
+
+            // 过期最近播放 / 无效数据：按资料库内存统计条目数
+            let now = Store::now_secs();
+            let stale_cutoff = crate::heat::window_start(now);
+            let stale_recent = self
+                .store
+                .recent
+                .iter()
+                .filter(|entry| {
+                    let exists = std::path::Path::new(entry.as_str()).is_file();
+                    let old = self
+                        .store
+                        .history
+                        .get(entry.as_str())
+                        .and_then(|events| events.last())
+                        .is_some_and(|event| event.at < stale_cutoff);
+                    !exists || old
+                })
+                .count();
+            let dead_links = self
+                .store
+                .linked
+                .iter()
+                .filter(|entry| !std::path::Path::new(entry.as_str()).is_file())
+                .count();
+            let meta_usage = usage(CacheKind::Metadata);
+            let meta_total = meta_usage.files + self.store.overrides.len();
+
+            let rows: Vec<(CacheKind, usize, u64)> = vec![
+                (CacheKind::StaleRecent, stale_recent, 0),
+                (CacheKind::Metadata, meta_total, meta_usage.bytes),
+                (
+                    CacheKind::CoverArt,
+                    usage(CacheKind::CoverArt).files,
+                    usage(CacheKind::CoverArt).bytes,
+                ),
+                (
+                    CacheKind::MatchedLyrics,
+                    usage(CacheKind::MatchedLyrics).files,
+                    usage(CacheKind::MatchedLyrics).bytes,
+                ),
+                (CacheKind::InvalidData, dead_links, 0),
+            ];
+            // 防御：新增缓存分类时必须同时补上展示行，避免静默漏显。
+            assert!(
+                CacheKind::ALL
+                    .iter()
+                    .all(|kind| rows.iter().any(|r| r.0 == *kind))
+            );
+
+            ui.label(theme::rich("缓存目录", 11.2, p.text_muted));
+            egui::Frame::new()
+                .fill(p.bg)
+                .corner_radius(theme::RADIUS_SM)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.label(theme::rich(
+                        root.to_string_lossy().into_owned(),
+                        10.4,
+                        p.text,
+                    ));
+                });
+            ui.add_space(10.0);
+
+            for (kind, files, bytes) in rows {
+                let confirming = self.cache_confirm == Some(kind);
+                let row_h = 62.0;
+                let (row, _) = ui.allocate_exact_size(vec2(width - 24.0, row_h), Sense::hover());
+                ui.painter()
+                    .rect_filled(row, theme::RADIUS_CTRL, p.card_active);
+                let text_w = row.width() - 108.0;
+                theme::text_in_bold(
+                    ui.painter(),
+                    ui,
+                    Rect::from_min_size(
+                        pos2(row.left() + 12.0, row.top() + 8.0),
+                        vec2(text_w, 18.0),
+                    ),
+                    kind.label(),
+                    12.0,
+                    p.text,
+                );
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    Rect::from_min_size(
+                        pos2(row.left() + 12.0, row.top() + 27.0),
+                        vec2(text_w, 30.0),
+                    ),
+                    kind.description(),
+                    9.6,
+                    p.text_dim,
+                );
+                let size_text = if bytes > 0 {
+                    format!(
+                        "{} · {} 项 · {}",
+                        kind.impact(),
+                        files,
+                        cache::human_bytes(bytes)
+                    )
+                } else {
+                    format!("{} · {} 项", kind.impact(), files)
+                };
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    Rect::from_min_size(
+                        pos2(row.left() + 12.0, row.top() + 43.0),
+                        vec2(text_w, 16.0),
+                    ),
+                    &size_text,
+                    9.2,
+                    p.text_muted,
+                );
+                // 清理按钮：手动矩形 + 交互，二次点击确认
+                let btn_rect = Rect::from_center_size(
+                    pos2(row.right() - 52.0, row.center().y),
+                    vec2(84.0, 28.0),
+                );
+                let btn = ui
+                    .interact(
+                        btn_rect,
+                        ui.scope_id().with(("cache_clean", kind as usize)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    btn_rect,
+                    theme::RADIUS_CTRL,
+                    if confirming {
+                        theme::with_opacity(accent, 0.22)
+                    } else {
+                        p.card
+                    },
+                );
+                if confirming {
+                    ui.painter().rect_stroke(
+                        btn_rect,
+                        theme::RADIUS_CTRL,
+                        egui::Stroke::new(1.0, accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let label = if confirming {
+                    "确认清理?"
+                } else {
+                    "清理"
+                };
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    btn_rect,
+                    label,
+                    10.8,
+                    if confirming || files == 0 {
+                        accent
+                    } else {
+                        p.text
+                    },
+                );
+                if btn.clicked() {
+                    if confirming {
+                        self.execute_cache_clean(kind);
+                        self.cache_confirm = None;
+                    } else if files > 0 {
+                        self.cache_confirm = Some(kind);
+                    }
+                }
+            }
+        });
+    }
+
+    /// 执行一类缓存清理，完成后落盘资料并提示回收量。
+    fn execute_cache_clean(&mut self, kind: crate::cache::CacheKind) {
+        use crate::cache;
+        let root = paths::data_dir();
+        let artwork = root.join("artwork");
+        let match_cache = root.join("match_cache.toml");
+        let (count, bytes): (usize, u64) = match kind {
+            cache::CacheKind::StaleRecent => {
+                let now = Store::now_secs();
+                let cutoff = crate::heat::window_start(now);
+                let before = self.store.recent.len();
+                self.store.recent.retain(|entry| {
+                    let exists = std::path::Path::new(entry.as_str()).is_file();
+                    let old = self
+                        .store
+                        .history
+                        .get(entry.as_str())
+                        .and_then(|events| events.last())
+                        .is_some_and(|event| event.at < cutoff);
+                    exists && !old
+                });
+                (before - self.store.recent.len(), 0)
+            }
+            cache::CacheKind::Metadata => {
+                let (n, b) = cache::clean_metadata_files(&artwork);
+                let overrides = self.store.overrides.len();
+                self.store.overrides.clear();
+                (n + overrides, b)
+            }
+            cache::CacheKind::CoverArt => {
+                let (n, b) = cache::clean_cover_art(&artwork);
+                self.covers = crate::cover::CoverCache::new();
+                (n, b)
+            }
+            cache::CacheKind::MatchedLyrics => {
+                let (n, b) = cache::clean_matched_lyrics(&artwork, &match_cache);
+                online::clear_cache();
+                (n, b)
+            }
+            cache::CacheKind::InvalidData => {
+                let dead = self.store.prune_dead_links();
+                let orphans = cache::prune_empty_dirs(&artwork);
+                (dead + orphans, 0)
+            }
+        };
+        self.store.save();
+        let reclaimed = if bytes > 0 {
+            format!("，回收 {}", cache::human_bytes(bytes))
+        } else {
+            String::new()
+        };
+        self.notify(format!("已清理{}：{count} 项{reclaimed}", kind.label()));
+        tracing::info!(kind = kind.label(), count, bytes, "缓存清理完成");
+    }
 
     fn section_about(&mut self, ui: &mut egui::Ui, width: f32) {
         let p = self.p();
@@ -1229,7 +1542,7 @@ impl MusicApp {
 }
 
 /// 设置卡片小标题
-fn card_heading(ui: &mut egui::Ui, p: Palette, title: &str, desc: &str) {
+pub(super) fn card_heading(ui: &mut egui::Ui, p: Palette, title: &str, desc: &str) {
     ui.label(theme::bold_text(title, 13.5, p.text));
     if !desc.is_empty() {
         ui.add_space(2.0);

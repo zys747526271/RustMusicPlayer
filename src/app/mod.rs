@@ -18,6 +18,7 @@ mod playing_view;
 mod queue;
 mod settings_view;
 mod state;
+mod stats_view;
 mod titlebar;
 
 pub(crate) use helpers::*;
@@ -239,7 +240,7 @@ pub struct MusicApp {
     detail_from: Collection,
     /// 曲目信息编辑对话框
     edit_meta: Option<MetaEdit>,
-    /// 自建列表重命名对话框：(列表下标, 缓冲名称)
+    /// 歌单重命名对话框：(歌单下标, 缓冲名称)
     playlist_rename: Option<(usize, String)>,
     /// 主视图切换淡入进度
     view_fade: f32,
@@ -296,7 +297,7 @@ pub struct MusicApp {
     /// 导入面板
     import_open: bool,
     import_path: String,
-    /// 新建列表输入
+    /// 新建歌单输入
     playlist_open: bool,
     playlist_name: String,
     /// 搜索框请求聚焦（Ctrl+F）
@@ -340,7 +341,7 @@ pub struct MusicApp {
     /// 当前集合的排序（None = 保持集合天然顺序）
     sort: Option<Sort>,
     /// 每个集合各自记住用户点过的表头排序；没点过则用天然顺序。
-    /// 喜欢 / 自建列表的天然顺序就是添加时间倒序（新加入在最顶）。
+    /// 喜欢 / 歌单的天然顺序就是添加时间倒序（新加入在最顶）。
     sorts: HashMap<String, Sort>,
     /// 唯一播放队列：无论哪种播放模式，实际顺序都在这里（QQ 音乐式固定队列）
     play_queue: Vec<usize>,
@@ -368,7 +369,7 @@ pub struct MusicApp {
     eq_toggle_guard: bool,
     /// 队列浮层里的勾选
     queue_selection: BTreeSet<usize>,
-    /// 批量「加入列表」浮层
+    /// 批量「加入歌单」浮层
     batch_playlist_picker: bool,
     /// 整库匹配：一键匹配前的「选择匹配源」弹窗
     match_source_picker: bool,
@@ -378,11 +379,17 @@ pub struct MusicApp {
     queue_removed: HashSet<usize>,
     /// 侧栏列表拖动排序
     playlist_drag: Option<usize>,
-    /// 自建列表批量管理（多选列表后批量删除）
+    /// 歌单批量管理（多选列表后批量删除）
     playlist_batch: bool,
     playlist_selection: BTreeSet<usize>,
     /// 设置页当前分类（音乐库 / 外观 / 播放 / 音效 / 歌词 / 在线 / 关于）
     settings_tab: usize,
+    /// 分页模式下的当前页（切换集合 / 搜索时归零）
+    page_index: usize,
+    /// 统计页当前维度（概览 / 歌曲 / 歌手 / 专辑 / 歌单）
+    stats_tab: usize,
+    /// 缓存治理：待二次确认的清理分类
+    cache_confirm: Option<crate::cache::CacheKind>,
     /// 均衡器 / 音效参数
     eq: EqSettings,
     /// 音效面板当前 Tab：false=音效预设，true=均衡器
@@ -623,6 +630,9 @@ impl MusicApp {
             playlist_batch: false,
             playlist_selection: BTreeSet::new(),
             settings_tab: 0,
+            page_index: 0,
+            stats_tab: 0,
+            cache_confirm: None,
             eq_tab_eq: eq.dsp_mode == DspMode::Eq,
             eq,
             confirm: None,
@@ -867,7 +877,7 @@ impl MusicApp {
                 .playlists
                 .get(index)
                 .map(|list| list.name.clone())
-                .unwrap_or_else(|| "列表".to_string()),
+                .unwrap_or_else(|| "歌单".to_string()),
         }
     }
 
@@ -1137,13 +1147,14 @@ impl MusicApp {
         self.detail = None;
         self.collection = collection;
         // 切到该集合时恢复用户上次在这个集合点过的表头排序；
-        // 没点过就是 None → 保持天然顺序（喜欢/自建列表按添加时间倒序）。
+        // 没点过就是 None → 保持天然顺序（喜欢/歌单按添加时间倒序）。
         self.sort = self.sorts.get(&collection.key()).copied();
         self.search.clear();
         self.view = View::Library;
         self.select_mode = false;
         self.selection.clear();
         self.selected = None;
+        self.page_index = 0;
         self.rebuild_visible();
     }
 
@@ -1955,7 +1966,7 @@ impl MusicApp {
         });
     }
 
-    /// 把曲目加入自建列表
+    /// 把曲目加入歌单
     fn add_to_playlist(&mut self, index: usize, playlist: usize) {
         let Some(path) = self
             .tracks
@@ -1968,7 +1979,7 @@ impl MusicApp {
             return;
         };
         if list.tracks.iter().any(|entry| entry == &path) {
-            self.notify("这首已经在列表里了");
+            self.notify("这首已经在歌单里了");
             return;
         }
         // 新加入的曲目置顶（与「我的喜欢」一致：默认按添加时间倒序）
@@ -2712,7 +2723,7 @@ impl MusicApp {
             self.confirm = None;
             if self.view == View::Playing {
                 self.close_playing();
-            } else if self.view == View::Settings {
+            } else if self.view == View::Settings || self.view == View::Stats {
                 self.view = View::Library;
             }
         }
@@ -2988,7 +2999,7 @@ impl MusicApp {
             note.push_str(&format!("已取消链接 {unlinked} 首"));
         }
         if from_playlist.is_some() {
-            note.push_str(&format!("已从列表移除 {} 首", removed_paths.len()));
+            note.push_str(&format!("已从歌单移除 {} 首", removed_paths.len()));
         }
         if note.is_empty() {
             note.push_str("已处理");
@@ -2996,7 +3007,7 @@ impl MusicApp {
         self.notify(note);
     }
 
-    /// 批量删除自建列表（按下标降序删，避免索引塌陷）。
+    /// 批量删除歌单（按下标降序删，避免索引塌陷）。
     fn delete_playlists(&mut self, indices: &[usize]) {
         if indices.is_empty() {
             return;
@@ -3021,13 +3032,13 @@ impl MusicApp {
             }
         }
         self.rebuild_visible();
-        self.notify(format!("已删除 {} 个自建列表", sorted.len()));
+        self.notify(format!("已删除 {} 个歌单", sorted.len()));
     }
 
     fn delete_playlist(&mut self, index: usize) {
         if let Some(removed) = self.store.delete_playlist(index) {
             self.store.save();
-            tracing::info!(name = %removed.name, "删除收藏列表");
+            tracing::info!(name = %removed.name, "删除收藏歌单");
             if self.collection == Collection::Playlist(index) {
                 self.set_collection(Collection::All);
             } else if let Collection::Playlist(current) = self.collection
@@ -3035,7 +3046,7 @@ impl MusicApp {
             {
                 self.collection = Collection::Playlist(current - 1);
             }
-            self.notify(format!("已删除列表「{}」", removed.name));
+            self.notify(format!("已删除歌单「{}」", removed.name));
         }
     }
 
@@ -3600,8 +3611,8 @@ impl MusicApp {
             } => {
                 if from_playlist.is_some() {
                     (
-                        "从列表移除".to_string(),
-                        "只从当前自建列表里移除，音频文件不受影响。".to_string(),
+                        "从歌单移除".to_string(),
+                        "只从当前歌单里移除，音频文件不受影响。".to_string(),
                         indices.len(),
                         "首",
                     )
@@ -3615,18 +3626,18 @@ impl MusicApp {
                 }
             }
             Confirm::DeletePlaylist(index) => (
-                "删除列表".to_string(),
+                "删除歌单".to_string(),
                 self.store
                     .playlists
                     .get(*index)
-                    .map(|list| format!("「{}」会被删除，列表里的歌曲不会动。", list.name))
+                    .map(|list| format!("「{}」会被删除，歌单里的歌曲不会动。", list.name))
                     .unwrap_or_default(),
                 1,
                 "个",
             ),
             Confirm::DeletePlaylists(indices) => (
-                "批量删除列表".to_string(),
-                "选中的自建列表会被删除，列表里的歌曲不会动。".to_string(),
+                "批量删除歌单".to_string(),
+                "选中的歌单会被删除，歌单里的歌曲不会动。".to_string(),
                 indices.len(),
                 "个",
             ),
@@ -3799,6 +3810,10 @@ impl MusicApp {
             pos2(main_rect.right() - 26.0, main_rect.bottom() - 16.0),
         );
         let view_opacity = theme::ease_in_out(self.view_fade.clamp(0.0, 1.0));
+        // 页面切换：淡入的同时做轻微水平滑入，强化转场感（UI-120）。
+        // 只变换视觉、不变换输入，避免动画期间点击坐标错位。
+        let slide = (1.0 - view_opacity) * 12.0;
+        let transform = egui::emath::TSTransform::from_translation(vec2(slide, 0.0));
         let _ = ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt("scope_main")
@@ -3806,16 +3821,19 @@ impl MusicApp {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_opacity(view_opacity);
-                if self.startup_scanning {
-                    // 冷启动首扫：先用骨架屏占位，扫描完成自动切回真实曲库。
-                    self.draw_startup_skeleton(ui);
-                    return;
-                }
-                match self.body_view() {
-                    View::Library => self.draw_library(ui),
-                    View::Settings => self.draw_settings(ui),
-                    View::Playing => {}
-                }
+                ui.with_visual_transform(transform, |ui| {
+                    if self.startup_scanning {
+                        // 冷启动首扫：先用骨架屏占位，扫描完成自动切回真实曲库。
+                        self.draw_startup_skeleton(ui);
+                        return;
+                    }
+                    match self.body_view() {
+                        View::Library => self.draw_library(ui),
+                        View::Settings => self.draw_settings(ui),
+                        View::Stats => self.draw_stats(ui),
+                        View::Playing => {}
+                    }
+                });
             },
         );
 
@@ -4267,7 +4285,7 @@ mod tests {
         let mut liked = vec![1usize, 2, 0];
         apply_list_order(&tracks, &mut liked, Collection::Liked, None);
         assert_eq!(liked, vec![1, 2, 0]);
-        // 只有用户点过表头才按显式排序；自建列表同样默认保持添加顺序。
+        // 只有用户点过表头才按显式排序；歌单同样默认保持添加顺序。
         let mut liked_sorted = vec![2usize, 1, 0]; // C, a, B
         apply_list_order(
             &tracks,
@@ -4278,7 +4296,7 @@ mod tests {
         assert_eq!(liked_sorted, vec![1, 2, 0], "点过表头后按标题升序");
         let mut playlist = vec![2usize, 1, 0];
         apply_list_order(&tracks, &mut playlist, Collection::Playlist(0), None);
-        assert_eq!(playlist, vec![2, 1, 0], "自建列表默认按添加时间倒序");
+        assert_eq!(playlist, vec![2, 1, 0], "歌单默认按添加时间倒序");
     }
 
     #[test]

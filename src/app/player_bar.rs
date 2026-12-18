@@ -281,7 +281,7 @@ impl MusicApp {
                     pos2(cover.right() + 12.0, cy + 2.0),
                     vec2(rect.width() - 100.0, 16.0),
                 ),
-                "双击列表中的曲目开始",
+                "双击歌单中的曲目开始",
                 10.8,
                 p.text_dim,
             );

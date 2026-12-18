@@ -1,7 +1,7 @@
-//! 用户资料持久化：喜欢、最近播放、播放热度、自建列表、链接曲目、元数据覆盖。
+//! 用户资料持久化：喜欢、最近播放、播放热度、歌单、链接曲目、元数据覆盖。
 //!
 //! 全部落在 `data/library.toml`，与 `config.toml`（界面偏好）分开，
-//! 避免频繁写偏好时把收藏列表一起重写。首次运行会把旧版 `data/favorites.txt` 迁移进来。
+//! 避免频繁写偏好时把收藏歌单一起重写。首次运行会把旧版 `data/favorites.txt` 迁移进来。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,7 +37,7 @@ pub struct RecommendCache {
     pub most_played: Vec<String>,
 }
 
-/// 自建收藏列表
+/// 自建收藏歌单
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Playlist {
     pub name: String,
@@ -155,7 +155,7 @@ impl Store {
                     return store;
                 }
                 Err(reason) => {
-                    // 先隔离损坏原文，避免下次 save 直接覆盖掉可恢复的收藏 / 自建列表。
+                    // 先隔离损坏原文，避免下次 save 直接覆盖掉可恢复的收藏 / 歌单。
                     tracing::error!(error = %reason, "library.toml 解析失败，使用空资料");
                     crate::persist::quarantine(&path);
                 }
@@ -223,7 +223,7 @@ impl Store {
         if likes.is_empty() {
             return Self::default();
         }
-        tracing::info!(count = likes.len(), "迁移旧版收藏列表");
+        tracing::info!(count = likes.len(), "迁移旧版收藏歌单");
         Self {
             likes,
             ..Default::default()
@@ -369,10 +369,10 @@ impl Store {
         self.likes.iter().any(|entry| entry == path)
     }
 
-    /// 新建自建列表，名称重复时自动追加序号。
+    /// 新建歌单，名称重复时自动追加序号。
     pub fn create_playlist(&mut self, name: &str) -> usize {
         let base = if name.trim().is_empty() {
-            "新建列表"
+            "新建歌单"
         } else {
             name.trim()
         };
@@ -390,7 +390,7 @@ impl Store {
         self.playlists.len() - 1
     }
 
-    /// 删除列表，返回被删除的列表。
+    /// 删除歌单，返回被删除的列表。
     pub fn delete_playlist(&mut self, index: usize) -> Option<Playlist> {
         if index >= self.playlists.len() {
             return None;
@@ -528,10 +528,10 @@ mod tests {
         assert_eq!(store.playlists[first].name, "通勤");
         assert_eq!(store.playlists[second].name, "通勤 2");
         let blank = store.create_playlist("  ");
-        assert_eq!(store.playlists[blank].name, "新建列表");
+        assert_eq!(store.playlists[blank].name, "新建歌单");
         assert!(
             store.playlists[blank].icon.is_empty(),
-            "新列表默认用封面图标"
+            "新歌单默认用封面图标"
         );
     }
 
@@ -622,7 +622,7 @@ mod tests {
         store.recent = vec![inside.clone()];
         store.linked = vec![outside.clone()];
         store.playlists = vec![Playlist {
-            name: "列表".into(),
+            name: "歌单".into(),
             tracks: vec![inside.clone()],
             icon: String::new(),
         }];

@@ -3,7 +3,7 @@
 //! 交互约定（REQ-001 UI-025~UI-031）：
 //! - 单击选中，双击播放（不再单击即播）；
 //! - 点表头按 标题 / 艺术家 / 专辑 排序，再点一次切换升降序，不提供按时长排序；
-//! - 行右键：喜欢、加入自建列表（悬停展开子面板）、在线匹配、移除；
+//! - 行右键：喜欢、加入歌单（悬停展开子面板）、在线匹配、移除；
 //! - 批量模式：行首变勾选框，顶部出现批量操作条。
 
 use super::*;
@@ -27,7 +27,7 @@ impl MusicApp {
                                 egui::Button::new(theme::rich("‹ 返回", 11.5, accent)).frame(false),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("返回之前的列表");
+                            .on_hover_text("返回之前的歌单");
                         if back.clicked() {
                             self.close_detail();
                         }
@@ -92,9 +92,9 @@ impl MusicApp {
                 };
                 if let Some(index) = widgets::segmented(
                     ui,
-                    &[(Icon::List, ""), (Icon::Grid, "")],
+                    &[(Icon::List, "列表"), (Icon::Grid, "卡片")],
                     selected,
-                    34.0,
+                    62.0,
                     p,
                     accent,
                 ) {
@@ -152,8 +152,8 @@ impl MusicApp {
                     ),
                     Collection::Playlist(_) => (
                         Icon::PlaylistAdd,
-                        "这个列表还是空的",
-                        "在曲库中右键曲目，选择加入此列表",
+                        "这个歌单还是空的",
+                        "在曲库中右键曲目，选择加入此歌单",
                     ),
                 }
             };
@@ -260,7 +260,7 @@ impl MusicApp {
         );
         let actions: [(&str, Icon); 3] = [
             ("全选", Icon::CheckSquare),
-            ("加入列表", Icon::PlaylistAdd),
+            ("加入歌单", Icon::PlaylistAdd),
             ("删除", Icon::Trash),
         ];
         let mut clicked: Option<usize> = None;
@@ -342,10 +342,10 @@ impl MusicApp {
         }
     }
 
-    /// 批量「加入列表」：把所有自建列表按钮排在一条弹层里。
+    /// 批量「加入歌单」：把所有歌单按钮排在一条弹层里。
     fn open_playlist_picker_for_selection(&mut self) {
         if self.store.playlists.is_empty() {
-            self.notify("先在左侧新建一个列表");
+            self.notify("先在左侧新建一个歌单");
             return;
         }
         // 追加到一个临时列表里最简单直接：批量加入第一个列表并不合理，这里逐个问
@@ -535,18 +535,94 @@ impl MusicApp {
         // 快照行 -> 曲目映射：某些交互（喜欢 / 列表变更）会在绘制中途重建 visible，
         // 继续用新的 visible 配旧的行号会越界。绘制只读这份快照，下一帧再反映新顺序。
         let rows = self.visible.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("track_table")
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, total, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row in range {
-                    let Some(&index) = rows.get(row) else {
-                        continue;
-                    };
-                    self.draw_track_row(ui, row, index, &cols, width);
-                }
-            });
+        let mode = crate::paging::ListMode::parse(&self.config.list_mode);
+        if mode == crate::paging::ListMode::Paged {
+            let page_size = crate::paging::page_size_for_height(
+                ui.available_height(),
+                ROW_HEIGHT,
+                self.config.page_size,
+            );
+            let view = crate::paging::page_view(total, page_size, self.page_index);
+            self.page_index = view.page;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for offset in view.start..view.end {
+                let Some(&index) = rows.get(offset) else {
+                    continue;
+                };
+                self.draw_track_row(ui, offset, index, &cols, width);
+            }
+            ui.add_space(8.0);
+            self.draw_pagination_bar(ui, width, view);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("track_table")
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_HEIGHT, total, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in range {
+                        let Some(&index) = rows.get(row) else {
+                            continue;
+                        };
+                        self.draw_track_row(ui, row, index, &cols, width);
+                    }
+                });
+        }
+    }
+
+    /// 分页控件：上一页 / 第 X/Y 页 / 下一页，页码即使只有一页也显示（UI-120）。
+    fn draw_pagination_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        view: crate::paging::PageView,
+    ) {
+        let p = self.p();
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+        ui.painter().rect_filled(rect, theme::RADIUS_CTRL, p.card);
+        let cy = rect.center().y;
+        // 上一页按钮
+        let prev_rect = Rect::from_center_size(pos2(rect.left() + 24.0, cy), Vec2::splat(24.0));
+        let prev = ui
+            .interact(prev_rect, ui.scope_id().with("page_prev"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("上一页");
+        icons::paint(
+            ui.painter(),
+            prev_rect.shrink(4.0),
+            Icon::ChevronLeft,
+            if view.page > 0 { p.text } else { p.text_muted },
+        );
+        if prev.clicked() && self.page_index > 0 {
+            self.page_index -= 1;
+        }
+        // 页码居中
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_center_size(rect.center(), vec2(120.0, 22.0)),
+            &format!("第 {} / {} 页", view.page + 1, view.pages),
+            11.4,
+            p.text,
+        );
+        // 下一页按钮
+        let next_rect = Rect::from_center_size(pos2(rect.right() - 24.0, cy), Vec2::splat(24.0));
+        let next = ui
+            .interact(next_rect, ui.scope_id().with("page_next"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("下一页");
+        icons::paint(
+            ui.painter(),
+            next_rect.shrink(4.0),
+            Icon::ChevronRight,
+            if view.page + 1 < view.pages {
+                p.text
+            } else {
+                p.text_muted
+            },
+        );
+        if next.clicked() && self.page_index + 1 < view.pages {
+            self.page_index += 1;
+        }
     }
 
     fn draw_track_row(
@@ -878,10 +954,10 @@ impl MusicApp {
             }
             ui.separator();
 
-            // 「加入自建列表」：悬停展开子面板，列表多时内部可滚动
-            ui.menu_button("加入自建列表", |ui| {
+            // 「加入歌单」：悬停展开子面板，歌单多时内部可滚动
+            ui.menu_button("加入歌单", |ui| {
                 ui.set_min_width(170.0);
-                if ui.button("＋ 新建列表并加入").clicked() {
+                if ui.button("＋ 新建歌单并加入").clicked() {
                     new_playlist = true;
                     ui.close();
                 }
@@ -891,7 +967,7 @@ impl MusicApp {
                     .max_height(260.0)
                     .show(ui, |ui| {
                         if playlists.is_empty() {
-                            ui.label(theme::rich("还没有自建列表", 10.5, p.text_dim));
+                            ui.label(theme::rich("还没有歌单", 10.5, p.text_dim));
                         }
                         for (playlist, name, count) in &playlists {
                             let label = format!("{name}   ({count})");
@@ -913,7 +989,7 @@ impl MusicApp {
             }
             ui.separator();
             if in_playlist {
-                if ui.button("从此列表移除").clicked() {
+                if ui.button("从此歌单移除").clicked() {
                     remove_here = true;
                     ui.close();
                 }
@@ -1013,14 +1089,14 @@ impl MusicApp {
         }
     }
 
-    /// 右键「新建列表并加入」：建完立即加入
+    /// 右键「新建歌单并加入」：建完立即加入
     fn create_playlist_from_track(&mut self, index: usize) {
-        let index_of_list = self.store.create_playlist("新建列表");
+        let index_of_list = self.store.create_playlist("新建歌单");
         self.store.save();
         self.add_to_playlist(index, index_of_list);
     }
 
-    /// 批量「加入列表」浮层
+    /// 批量「加入歌单」浮层
     pub(super) fn draw_batch_playlist_picker(&mut self, ctx: &egui::Context) {
         let p = self.p();
         let accent = self.accent();
@@ -1055,7 +1131,7 @@ impl MusicApp {
                         ui.set_width(300.0);
                         ui.horizontal(|ui| {
                             ui.label(theme::bold_text(
-                                format!("加入列表（{} 首）", selected.len()),
+                                format!("加入歌单（{} 首）", selected.len()),
                                 14.0,
                                 p.text,
                             ));
@@ -1075,7 +1151,7 @@ impl MusicApp {
                         ui.add_space(10.0);
                         if widgets::button(
                             ui,
-                            "＋ 新建列表并加入",
+                            "＋ 新建歌单并加入",
                             widgets::ButtonKind::Secondary,
                             p,
                             accent,
@@ -1088,7 +1164,7 @@ impl MusicApp {
                             .max_height(300.0)
                             .show(ui, |ui| {
                                 if playlists.is_empty() {
-                                    ui.label(theme::rich("还没有自建列表", 11.0, p.text_dim));
+                                    ui.label(theme::rich("还没有歌单", 11.0, p.text_dim));
                                 }
                                 for (index, name, count) in &playlists {
                                     let hit = ui.add_sized(
@@ -1113,7 +1189,7 @@ impl MusicApp {
             self.batch_playlist_picker = false;
         }
         if create {
-            let index = self.store.create_playlist("新建列表");
+            let index = self.store.create_playlist("新建歌单");
             self.store.save();
             chosen = Some(index);
         }
@@ -1161,32 +1237,70 @@ impl MusicApp {
         let cols = (((width + gap) / 176.0).floor() as usize).clamp(2, 7);
         let card_w = ((width - gap * (cols - 1) as f32) / cols as f32).floor();
         let card_h = card_w + 48.0;
-        let total_rows = self.grid.len().div_ceil(cols);
+        let total_cards = self.grid.len();
+        let mode = crate::paging::ListMode::parse(&self.config.list_mode);
 
-        egui::ScrollArea::vertical()
-            .id_salt("album_grid")
-            .auto_shrink([false, false])
-            .show_rows(ui, card_h + gap, total_rows, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row in range {
-                    let (row_rect, _) =
-                        ui.allocate_exact_size(vec2(width, card_h + gap), Sense::hover());
-                    for col in 0..cols {
-                        let slot = row * cols + col;
-                        if slot >= self.grid.len() {
-                            break;
-                        }
-                        let rect = Rect::from_min_size(
-                            pos2(
-                                row_rect.left() + col as f32 * (card_w + gap),
-                                row_rect.top(),
-                            ),
-                            vec2(card_w, card_h),
-                        );
-                        self.draw_album_card(ui, rect, slot, card_w);
+        if mode == crate::paging::ListMode::Paged {
+            // 网格分页以「卡片」为单位，页大小按可用高度自适应后向下对齐到整行。
+            let raw = crate::paging::page_size_for_height(
+                ui.available_height(),
+                card_h + gap,
+                self.config.page_size,
+            );
+            let per_page = raw.max(cols) / cols * cols;
+            let view = crate::paging::page_view(total_cards, per_page, self.page_index);
+            self.page_index = view.page;
+            let rows_per_page = per_page / cols;
+            let first_row = view.page * rows_per_page;
+            let page_rows = (view.end - view.start).div_ceil(cols);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for local_row in 0..page_rows {
+                let (row_rect, _) =
+                    ui.allocate_exact_size(vec2(width, card_h + gap), Sense::hover());
+                for col in 0..cols {
+                    let slot = (first_row + local_row) * cols + col;
+                    if slot >= view.end {
+                        break;
                     }
+                    let rect = Rect::from_min_size(
+                        pos2(
+                            row_rect.left() + col as f32 * (card_w + gap),
+                            row_rect.top(),
+                        ),
+                        vec2(card_w, card_h),
+                    );
+                    self.draw_album_card(ui, rect, slot, card_w);
                 }
-            });
+            }
+            ui.add_space(8.0);
+            self.draw_pagination_bar(ui, width, view);
+        } else {
+            let total_rows = total_cards.div_ceil(cols);
+            egui::ScrollArea::vertical()
+                .id_salt("album_grid")
+                .auto_shrink([false, false])
+                .show_rows(ui, card_h + gap, total_rows, |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in range {
+                        let (row_rect, _) =
+                            ui.allocate_exact_size(vec2(width, card_h + gap), Sense::hover());
+                        for col in 0..cols {
+                            let slot = row * cols + col;
+                            if slot >= self.grid.len() {
+                                break;
+                            }
+                            let rect = Rect::from_min_size(
+                                pos2(
+                                    row_rect.left() + col as f32 * (card_w + gap),
+                                    row_rect.top(),
+                                ),
+                                vec2(card_w, card_h),
+                            );
+                            self.draw_album_card(ui, rect, slot, card_w);
+                        }
+                    }
+                });
+        }
     }
 
     fn draw_album_card(&mut self, ui: &mut egui::Ui, rect: Rect, slot: usize, card_w: f32) {

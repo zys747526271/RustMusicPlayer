@@ -1,14 +1,14 @@
-//! 左侧导航：音乐库 / 最近播放 / 我的喜欢 / 自建列表 / 设置。
+//! 左侧导航：音乐库 / 最近播放 / 我的喜欢 / 歌单 / 设置。
 //!
-//! - 自建列表区独立滚动，底部「设置」固定在导航底部，列表再多也不会把设置挤走；
-//! - 列表行支持悬停动效、拖动排序、右键（自定义图标 / 批量管理 / 删除）；
+//! - 歌单区独立滚动，底部「设置」固定在导航底部，歌单再多也不会把设置挤走；
+//! - 歌单行支持悬停动效、拖动排序、右键（自定义图标 / 批量管理 / 删除）；
 //! - 收起状态宽度 74px，只显示图标（悬停有说明），状态写入 config.toml。
 
 use super::*;
 
-/// 列表行高
+/// 歌单行高
 const ROW_H: f32 = 40.0;
-/// 列表行间距
+/// 歌单行间距
 const ROW_GAP: f32 = 2.0;
 /// 行距（行 + 间距）
 const ROW_STEP: f32 = ROW_H + ROW_GAP;
@@ -18,7 +18,7 @@ enum NavAction {
     Open(usize),
     Rename(usize, String),
     SetIcon(usize, String),
-    /// 进入「批量管理自建列表」并用该行作为首个选中项
+    /// 进入「批量管理歌单」并用该行作为首个选中项
     BatchLists(usize),
     Delete(usize),
 }
@@ -60,7 +60,7 @@ impl MusicApp {
             y += ROW_STEP;
         }
 
-        // ---------------- 自建列表标题
+        // ---------------- 歌单标题
         y += 8.0;
         let section = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, 26.0));
         self.draw_playlist_header(ui, section, collapsed);
@@ -74,8 +74,8 @@ impl MusicApp {
             }
         }
 
-        // ---------------- 列表区（独立滚动，底部留给设置）
-        let bottom_reserved = 64.0 + if collapsed { 4.0 } else { 18.0 };
+        // ---------------- 歌单区（独立滚动，底部留给统计 + 设置）
+        let bottom_reserved = 64.0 + ROW_STEP + if collapsed { 4.0 } else { 18.0 };
         let list_top = y;
         let list_bottom = (rect.bottom() - bottom_reserved).max(list_top + ROW_STEP);
         let list_rect = Rect::from_min_max(
@@ -84,11 +84,27 @@ impl MusicApp {
         );
         self.draw_playlist_list(ui, list_rect, collapsed);
 
-        // ---------------- 底部：设置 + 版本
+        // ---------------- 底部：统计 + 设置 + 版本
         let settings_row = Rect::from_min_size(
             pos2(rect.left() + pad, rect.bottom() - pad - ROW_H - 16.0),
             vec2(width, ROW_H),
         );
+        let stats_row = Rect::from_min_size(
+            pos2(rect.left() + pad, settings_row.top() - ROW_STEP),
+            vec2(width, ROW_H),
+        );
+        let stats_selected = self.body_view() == View::Stats;
+        if self.nav_row(
+            ui,
+            stats_row,
+            Icon::Equalizer,
+            "听歌统计",
+            None,
+            stats_selected,
+            collapsed,
+        ) {
+            self.view = View::Stats;
+        }
         let selected = self.body_view() == View::Settings;
         if self.nav_row(
             ui,
@@ -117,7 +133,7 @@ impl MusicApp {
         let _ = accent;
     }
 
-    /// 「自建列表」小标题 + 新建按钮
+    /// 「歌单」小标题 + 新建按钮
     fn draw_playlist_header(&mut self, ui: &mut egui::Ui, rect: Rect, collapsed: bool) {
         let p = self.p();
         let accent = self.accent();
@@ -126,7 +142,7 @@ impl MusicApp {
             let response = ui
                 .interact(hit, Id::unique("nav_new_playlist"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("新建列表");
+                .on_hover_text("新建歌单");
             if response.hovered() {
                 ui.painter()
                     .rect_filled(hit, theme::RADIUS_SM, p.hover_wash());
@@ -151,7 +167,7 @@ impl MusicApp {
         }
 
         if self.playlist_batch {
-            // 批量管理自建列表：全选 / 删除所选 / 退出
+            // 批量管理歌单：全选 / 删除所选 / 退出
             let label = format!("已选 {}", self.playlist_selection.len());
             theme::text_in(
                 ui.painter(),
@@ -165,7 +181,7 @@ impl MusicApp {
             let all = !self.playlist_selection.is_empty() && self.playlist_selection.len() == total;
             let icons = [
                 (Icon::CheckSquare, "全选 / 取消全选", 0u8),
-                (Icon::Trash, "删除所选列表", 1),
+                (Icon::Trash, "删除所选歌单", 1),
                 (Icon::Close, "退出批量管理", 2),
             ];
             for (glyph, tooltip, kind) in icons {
@@ -225,7 +241,7 @@ impl MusicApp {
             ui.painter(),
             ui,
             Rect::from_min_size(rect.min, vec2(width_minus(rect, 34.0), rect.height())),
-            "自建列表",
+            "我的歌单",
             10.8,
             p.text_dim,
         );
@@ -236,7 +252,7 @@ impl MusicApp {
         let response = ui
             .interact(hit, Id::unique("nav_new_playlist"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("新建收藏列表");
+            .on_hover_text("新建收藏歌单");
         if response.hovered() {
             ui.painter()
                 .rect_filled(hit, theme::RADIUS_SM, p.hover_wash());
@@ -257,7 +273,7 @@ impl MusicApp {
         }
     }
 
-    /// 新建列表输入行。返回是否仍在显示。
+    /// 新建歌单输入行。返回是否仍在显示。
     fn draw_new_playlist(&mut self, ui: &mut egui::Ui, row: Rect) -> bool {
         let p = self.p();
         let accent = self.accent();
@@ -275,7 +291,7 @@ impl MusicApp {
             field.shrink2(vec2(10.0, 0.0)),
             egui::TextEdit::singleline(&mut buffer)
                 .frame(egui::Frame::NONE)
-                .hint_text(theme::rich("列表名称", 11.5, p.text_dim))
+                .hint_text(theme::rich("歌单名称", 11.5, p.text_dim))
                 .desired_width(field.width() - 20.0)
                 .text_color(p.text)
                 .align(egui::Align2::LEFT_CENTER),
@@ -303,7 +319,7 @@ impl MusicApp {
         true
     }
 
-    /// 列表区：滚动 + 拖动排序 + 右键菜单
+    /// 歌单区：滚动 + 拖动排序 + 右键菜单
     fn draw_playlist_list(&mut self, ui: &mut egui::Ui, rect: Rect, collapsed: bool) {
         let p = self.p();
         let accent = self.accent();
@@ -342,7 +358,7 @@ impl MusicApp {
                     pos2(rect.left() + 6.0, rect.top() + 4.0),
                     vec2(rect.width() - 12.0, 18.0),
                 ),
-                "点上方 + 新建收藏列表",
+                "点上方 + 新建收藏歌单",
                 10.2,
                 p.text_dim,
             );
@@ -558,11 +574,11 @@ impl MusicApp {
                             let menu_index = row.index;
                             response.context_menu(|ui| {
                                 ui.set_min_width(160.0);
-                                if ui.button("打开列表").clicked() {
+                                if ui.button("打开歌单").clicked() {
                                     action = Some(NavAction::Open(menu_index));
                                     ui.close();
                                 }
-                                if ui.button("重命名列表").clicked() {
+                                if ui.button("重命名歌单").clicked() {
                                     action = Some(NavAction::Rename(menu_index, row.name.clone()));
                                     ui.close();
                                 }
@@ -583,12 +599,12 @@ impl MusicApp {
                                         }
                                     }
                                 });
-                                if ui.button("批量管理列表").clicked() {
+                                if ui.button("批量管理歌单").clicked() {
                                     action = Some(NavAction::BatchLists(menu_index));
                                     ui.close();
                                 }
                                 ui.separator();
-                                if ui.button("删除列表").clicked() {
+                                if ui.button("删除歌单").clicked() {
                                     action = Some(NavAction::Delete(menu_index));
                                     ui.close();
                                 }
@@ -641,7 +657,7 @@ impl MusicApp {
                 self.playlist_selection.clear();
                 self.playlist_selection.insert(index);
                 self.playlist_open = false;
-                self.notify("已选 1 个列表，点选更多后可批量删除");
+                self.notify("已选 1 个歌单，点选更多后可批量删除");
             }
             Some(NavAction::Delete(index)) => {
                 self.confirm = Some(Confirm::DeletePlaylist(index));
@@ -779,7 +795,7 @@ impl MusicApp {
         response.clicked()
     }
 
-    /// 自建列表重命名对话框。
+    /// 歌单重命名对话框。
     pub(super) fn draw_playlist_rename(&mut self, ctx: &egui::Context) {
         let Some((index, mut name)) = self.playlist_rename.take() else {
             return;
@@ -809,11 +825,11 @@ impl MusicApp {
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(width - 40.0);
-                        ui.label(theme::heading("重命名列表", 16.0, p.text));
+                        ui.label(theme::heading("重命名歌单", 16.0, p.text));
                         ui.add_space(12.0);
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut name)
-                                .hint_text("列表名称")
+                                .hint_text("歌单名称")
                                 .desired_width(ui.available_width())
                                 .text_color(p.text)
                                 .background_color(p.card_hover),
@@ -850,7 +866,7 @@ impl MusicApp {
         if save {
             let trimmed = name.trim();
             if trimmed.is_empty() {
-                self.notify("列表名称不能为空");
+                self.notify("歌单名称不能为空");
                 self.playlist_rename = Some((index, name));
             } else {
                 let name = trimmed.to_string();
@@ -858,7 +874,7 @@ impl MusicApp {
                     list.name = name.clone();
                 }
                 self.store.save();
-                self.notify(format!("列表已重命名为「{name}」"));
+                self.notify(format!("歌单已重命名为「{name}」"));
             }
         } else if !cancel {
             self.playlist_rename = Some((index, name));
@@ -872,9 +888,9 @@ impl MusicApp {
         let created = self.store.playlists[index].name.clone();
         self.playlist_open = false;
         self.playlist_name.clear();
-        tracing::info!(name = %created, "新建收藏列表");
+        tracing::info!(name = %created, "新建收藏歌单");
         self.set_collection(Collection::Playlist(index));
-        self.notify(format!("已创建列表「{created}」"));
+        self.notify(format!("已创建歌单「{created}」"));
     }
 }
 

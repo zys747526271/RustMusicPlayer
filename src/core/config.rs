@@ -121,6 +121,15 @@ pub struct Config {
     /// 背景极光模式：normal（正常）/ reduced（减弱）/ off（完全关闭）
     #[serde(default = "default_aurora_mode")]
     pub aurora_mode: String,
+    /// 列表加载方式：infinite（无限滚动）/ paged（分页）
+    #[serde(default = "default_list_mode")]
+    pub list_mode: String,
+    /// 分页模式下每页条数：0 = 按窗口高度在 20~30 自适应
+    #[serde(default)]
+    pub page_size: usize,
+    /// 统计页是否统计自建歌单的时长（关闭后只统计次数）
+    #[serde(default = "default_true")]
+    pub stats_playlist_duration: bool,
     /// 写入这份配置时的应用根目录。整个应用文件夹搬走后，用它把曲库等路径一起迁过去。
     #[serde(default)]
     pub saved_root: Option<PathBuf>,
@@ -198,6 +207,10 @@ fn default_auto_gain() -> bool {
     true
 }
 
+fn default_list_mode() -> String {
+    "infinite".to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -242,6 +255,9 @@ impl Default for Config {
             lyric_blur_strength: 0.5,
             glow_driver: default_glow_driver(),
             aurora_mode: default_aurora_mode(),
+            list_mode: default_list_mode(),
+            page_size: 0,
+            stats_playlist_duration: true,
             saved_root: Some(paths::app_root()),
         }
     }
@@ -366,6 +382,9 @@ mode = "one"
         assert!(cfg.lyric_base_color.is_empty());
         assert_eq!(cfg.glow_driver, "off", "旧配置的 off 现在表示正常呼吸");
         assert_eq!(cfg.aurora_mode, "normal", "旧配置默认正常极光");
+        assert_eq!(cfg.list_mode, "infinite", "旧配置默认无限滚动");
+        assert_eq!(cfg.page_size, 0, "旧配置页大小默认自适应");
+        assert!(cfg.stats_playlist_duration, "旧配置默认统计歌单时长");
     }
 
     #[test]
@@ -393,6 +412,9 @@ mode = "one"
         cfg.lyric_blur_strength = 0.8;
         cfg.glow_driver = "fft".to_string();
         cfg.aurora_mode = "reduced".to_string();
+        cfg.list_mode = "paged".to_string();
+        cfg.page_size = 26;
+        cfg.stats_playlist_duration = false;
         let text = toml::to_string_pretty(&cfg).unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded.accent, "blue");
@@ -416,6 +438,9 @@ mode = "one"
         assert_eq!(loaded.lyric_blur_strength, 0.8);
         assert_eq!(loaded.glow_driver, "fft");
         assert_eq!(loaded.aurora_mode, "reduced");
+        assert_eq!(loaded.list_mode, "paged");
+        assert_eq!(loaded.page_size, 26);
+        assert!(!loaded.stats_playlist_duration);
     }
 
     #[test]

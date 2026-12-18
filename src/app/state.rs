@@ -23,7 +23,7 @@ pub(crate) const PLAYER_H: f32 = 92.0;
 pub(crate) const PAGE_CONTROLS_H: f32 = 100.0;
 /// 卡片与窗口之间的留白
 pub(crate) const GAP: f32 = 10.0;
-/// 列表行高（含行间距）
+/// 歌单行高（含行间距）
 pub(crate) const ROW_HEIGHT: f32 = 54.0;
 /// 行本体高度
 pub(crate) const ROW_BODY: f32 = 52.0;
@@ -34,6 +34,8 @@ pub(crate) enum View {
     Library,
     Playing,
     Settings,
+    /// 收听统计（UI-118）
+    Stats,
 }
 
 /// 曲库呈现方式（UI-004）
@@ -104,8 +106,8 @@ impl Collection {
     }
 }
 
-/// 列表顺序规则：最近播放固定按播放时间倒序，不参与表头排序；
-/// 音乐库未显式排序时默认标题升序，喜欢与自建列表保持用户的自然顺序。
+/// 歌单顺序规则：最近播放固定按播放时间倒序，不参与表头排序；
+/// 音乐库未显式排序时默认标题升序，喜欢与歌单保持用户的自然顺序。
 pub(crate) fn apply_list_order(
     tracks: &[Track],
     indices: &mut [usize],
