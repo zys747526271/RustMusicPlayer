@@ -14,7 +14,7 @@ mod ui;
 // 避免几十处调用点因目录调整而改动。
 #[allow(unused_imports)]
 pub(crate) use core::{
-    config, heat, library, lyrics, paths, persist, recommend, shuffle, sort, store, text,
+    config, heat, library, lyrics, paths, persist, recommend, search, shuffle, sort, store, text,
     word_lyrics,
 };
 #[allow(unused_imports)]

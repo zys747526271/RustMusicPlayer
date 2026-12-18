@@ -1030,6 +1030,57 @@ pub fn text_aligned(
     painter.galley(pos2(x, y), galley, color);
 }
 
+/// 在给定矩形内绘制单行文本，把 `[start,end)` 字符范围用 `mark` 颜色高亮（其余用 `color`）。
+/// 用于搜索结果里歌词 / 标题的命中片段着色；超出宽度同样省略。
+pub fn text_highlighted(
+    painter: &egui::Painter,
+    ui: &egui::Ui,
+    rect: Rect,
+    text: &str,
+    size: f32,
+    color: Color32,
+    mark: Color32,
+    start: usize,
+    end: usize,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 || start >= end || start >= n {
+        text_in(painter, ui, rect, text, size, color);
+        return;
+    }
+    let end = end.min(n);
+    let font = fonts::font(size, false);
+    let plain = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let marked = egui::TextFormat {
+        font_id: font,
+        color: mark,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &chars[..start].iter().collect::<String>(),
+        0.0,
+        plain.clone(),
+    );
+    job.append(&chars[start..end].iter().collect::<String>(), 0.0, marked);
+    job.append(&chars[end..].iter().collect::<String>(), 0.0, plain);
+    job.wrap = egui::text::TextWrapping {
+        max_width: rect.width().max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+    let x = rect.left();
+    let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
+    painter.galley(pos2(x, y), galley, color);
+}
+
 /// 在给定矩形内左对齐、垂直居中绘制省略文本。
 pub fn text_in(
     painter: &egui::Painter,

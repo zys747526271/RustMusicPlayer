@@ -187,7 +187,11 @@ impl MusicApp {
             field.shrink2(vec2(0.0, 8.0)),
             egui::TextEdit::singleline(&mut buffer)
                 .frame(egui::Frame::NONE)
-                .hint_text(theme::rich("搜索标题、艺术家或专辑", 12.8, p.text_dim))
+                .hint_text(theme::rich(
+                    "搜索标题 / 歌手 / 拼音首字母 / 歌词",
+                    12.8,
+                    p.text_dim,
+                ))
                 .desired_width(field.width())
                 .text_color(p.text)
                 .align(egui::Align2::LEFT_CENTER),
@@ -712,41 +716,78 @@ impl MusicApp {
             pos2(rect.left() + cols.album_l, cy - 9.0),
             vec2((cols.heart_x - 36.0 - cols.album_l).max(40.0), 18.0),
         );
-        let album = self.tracks[index].album.clone();
-        let album_label = if album.is_empty() {
-            "未知专辑"
+        // 搜索态且曲目命中歌词时，用「命中歌词句」替换专辑列，命中字符按主题主色高亮，
+        // tooltip 带出命中句及后两句上下文（对应 UI-114）。
+        if let Some(&hit) = self.lyric_hit_map.get(&index) {
+            let lines = &self.tracks[index].lyrics;
+            if let Some(line) = lines.get(hit.line) {
+                let tip = lines
+                    .iter()
+                    .skip(hit.line)
+                    .take(3)
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.painter().rect_filled(
+                    album_rect,
+                    theme::RADIUS_SM,
+                    theme::with_opacity(accent, 0.08),
+                );
+                ui.interact(
+                    album_rect,
+                    ui.scope_id().with(("lyric_hit", index)),
+                    Sense::hover(),
+                )
+                .on_hover_text(format!("歌词命中：\n{tip}"));
+                theme::text_highlighted(
+                    ui.painter(),
+                    ui,
+                    album_rect.shrink2(vec2(4.0, 0.0)),
+                    &line.text,
+                    11.2,
+                    p.text_muted,
+                    accent,
+                    hit.start,
+                    hit.end,
+                );
+            }
         } else {
-            album.as_str()
-        };
-        let album_link = ui
-            .interact(
-                album_rect,
-                ui.scope_id().with(("album_link", index)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("查看该专辑");
-        if album_link.hovered() {
-            ui.painter()
-                .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
-        }
-        theme::text_in(
-            ui.painter(),
-            ui,
-            album_rect,
-            album_label,
-            11.6,
-            if album_link.hovered() {
-                p.text
+            let album = self.tracks[index].album.clone();
+            let album_label = if album.is_empty() {
+                "未知专辑"
             } else {
-                p.text_dim
-            },
-        );
-        if album_link.clicked() {
-            open_detail = Some(TrackDetail {
-                kind: DetailKind::Album,
-                name: album_label.to_string(),
-            });
+                album.as_str()
+            };
+            let album_link = ui
+                .interact(
+                    album_rect,
+                    ui.scope_id().with(("album_link", index)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("查看该专辑");
+            if album_link.hovered() {
+                ui.painter()
+                    .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
+            }
+            theme::text_in(
+                ui.painter(),
+                ui,
+                album_rect,
+                album_label,
+                11.6,
+                if album_link.hovered() {
+                    p.text
+                } else {
+                    p.text_dim
+                },
+            );
+            if album_link.clicked() {
+                open_detail = Some(TrackDetail {
+                    kind: DetailKind::Album,
+                    name: album_label.to_string(),
+                });
+            }
         }
 
         theme::text_right(

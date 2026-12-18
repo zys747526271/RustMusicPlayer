@@ -9,6 +9,7 @@ pub(crate) mod lyrics;
 pub(crate) mod paths;
 pub(crate) mod persist;
 pub(crate) mod recommend;
+pub(crate) mod search;
 pub(crate) mod shuffle;
 pub(crate) mod sort;
 pub(crate) mod store;

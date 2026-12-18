@@ -11,7 +11,8 @@ docs/
 ├── screenshots/                       # 版本界面截图
 └── requirements/
     ├── REQ-001-ui-improvement.md      # 界面改进需求计划（主文档）
-    └── CHANGELOG.md                   # 需求变更记录（按版本倒序，已记至 v2.5.0；v2.x 为播放页动画等迭代记录号）
+    ├── IMPLEMENTATION_TRACKER.md      # 本轮 12 大块/6 批次实施跟踪（状态/commit/完成分数）
+    └── CHANGELOG.md                   # 需求变更记录（按版本倒序，已记至 v2.6.0；v2.x 为迭代记录号）
 ```
 
 ## 其它文档

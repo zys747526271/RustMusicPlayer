@@ -24,6 +24,8 @@ chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 纯 Rust 编码检测/转换：GBK LRC、UTF-16 BOM、ID3v2.3 Latin-1 中文标签
 encoding_rs = "0.8"
+# 纯 Rust 汉字转拼音：全局检索的全拼 / 首字母缩写命中（只启用 plain，减小体积）
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 # KRC / QRC 逐字歌词解密后的 zlib 解压；flate2 已是依赖树成员，不引入新系统库。
 flate2 = "1"
 # 纯 Rust OGG-Opus 解码（symphonia 无 Opus 解码器），不引入 C 依赖。

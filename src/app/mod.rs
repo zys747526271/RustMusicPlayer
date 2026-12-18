@@ -40,6 +40,7 @@ use crate::lyrics;
 use crate::online;
 use crate::paths;
 use crate::recommend;
+use crate::search;
 use crate::shuffle;
 use crate::smtc;
 use crate::sort::{Sort, SortKey};
@@ -107,6 +108,23 @@ struct ListenSession {
     listened: f32,
 }
 
+/// 检索索引签名：曲目数或任一曲目的 标题/歌手/专辑 变化都会改变签名，
+/// 供 `ensure_search_index` 判断是否需要重建预计算索引。纯函数、可单测。
+fn search_signature(tracks: &[Track]) -> u64 {
+    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+    for track in tracks {
+        for field in [&track.title, &track.artist, &track.album] {
+            for byte in field.as_bytes() {
+                sig ^= *byte as u64;
+                sig = sig.wrapping_mul(0x100_0000_01b3);
+            }
+            sig ^= 0xff;
+            sig = sig.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    sig
+}
+
 /// 单曲注入：把目标曲移到「当前曲之后」的下一首位，返回新队列与插入位置。
 ///
 /// 已在队列中先摘除再插入 —— 是剪切（move-to-next）而非复制；
@@ -163,6 +181,11 @@ pub struct MusicApp {
     bg_library: Option<BgLibraryJob>,
     visible: Vec<usize>,
     grid: Vec<AlbumGroup>,
+    /// 预计算的检索索引（标题/歌手/专辑 → 全拼/首字母/英文 token），曲目变更时惰性重建。
+    search_docs: Vec<search::SearchDocument>,
+    search_docs_sig: u64,
+    /// 当前搜索下命中歌词的曲目 → 命中位置，用于结果条目显示命中句。
+    lyric_hit_map: HashMap<usize, search::LyricHit>,
     search: String,
     selected: Option<usize>,
     /// 批量勾选
@@ -473,6 +496,9 @@ impl MusicApp {
             }),
             visible: Vec::new(),
             grid: Vec::new(),
+            search_docs: Vec::new(),
+            search_docs_sig: 0,
+            lyric_hit_map: HashMap::new(),
             search: String::new(),
             selected: None,
             selection: BTreeSet::new(),
@@ -995,8 +1021,24 @@ impl MusicApp {
         }
     }
 
+    /// 惰性重建检索索引：曲目数或任一曲目的 标题/歌手/专辑 变化时重算。
+    /// `rebuild_visible` 只在搜索变化 / 集合切换 / 排序 / 曲目变更时调用，签名计算非每帧热路径。
+    fn ensure_search_index(&mut self) {
+        let sig = search_signature(&self.tracks);
+        if sig == self.search_docs_sig {
+            return;
+        }
+        self.search_docs = self
+            .tracks
+            .iter()
+            .map(|track| search::SearchDocument::new(&track.title, &track.artist, &track.album))
+            .collect();
+        self.search_docs_sig = sig;
+    }
+
     fn rebuild_visible(&mut self) {
         let terms = search_terms(&self.search);
+        self.ensure_search_index();
         let detail = self.detail.clone();
         let order: Vec<usize> = self.scope_indices(self.collection);
         let mut visible: Vec<usize> = order
@@ -1019,11 +1061,29 @@ impl MusicApp {
                         return false;
                     }
                 }
-                matches_search(&track.title, &track.artist, &track.album, &terms)
+                if self.search.trim().is_empty() {
+                    return true;
+                }
+                // 文本字段命中（走预计算索引，含拼音/模糊）；否则再试歌词命中。
+                let text_hit = self
+                    .search_docs
+                    .get(index)
+                    .map(|doc| doc.matches(&terms))
+                    .unwrap_or(false);
+                text_hit || search::lyric_match(&self.tracks[index].lyrics, &terms).is_some()
             })
             .collect();
         // 最近播放固定按 store.recent 的真实播放时间倒序；其它集合沿用表头排序规则。
         apply_list_order(&self.tracks, &mut visible, self.collection, self.sort);
+        // 计算歌词命中位置（仅可见项、仅搜索态），供结果条目显示命中句。
+        self.lyric_hit_map.clear();
+        if !self.search.trim().is_empty() {
+            for &index in &visible {
+                if let Some(hit) = search::lyric_match(&self.tracks[index].lyrics, &terms) {
+                    self.lyric_hit_map.insert(index, hit);
+                }
+            }
+        }
         self.visible = visible;
         self.selection.retain(|index| self.visible.contains(index));
         self.rebuild_grid();
@@ -4065,7 +4125,7 @@ impl eframe::App for MusicApp {
 mod tests {
     use super::{
         Collection, MusicApp, View, apply_list_order, in_overlay_rects, inject_next_in_queue,
-        remap_indices_by_path,
+        remap_indices_by_path, search_signature,
     };
     use crate::library::Track;
     use crate::sort::Sort;
@@ -4084,6 +4144,24 @@ mod tests {
             cover_bytes: None,
             linked: false,
         }
+    }
+
+    #[test]
+    fn search_signature_changes_when_track_metadata_changes() {
+        let mut tracks = vec![test_track("晴天")];
+        let base = search_signature(&tracks);
+        assert_eq!(base, search_signature(&tracks.clone()), "相同曲库签名稳定");
+
+        tracks[0].title = "七里香".to_string();
+        assert_ne!(base, search_signature(&tracks), "改标题必须触发索引重建");
+
+        let base2 = search_signature(&tracks);
+        tracks[0].artist = "周杰伦".to_string();
+        assert_ne!(base2, search_signature(&tracks), "改歌手必须触发索引重建");
+
+        let base3 = search_signature(&tracks);
+        tracks.push(test_track("稻香"));
+        assert_ne!(base3, search_signature(&tracks), "加曲目必须触发索引重建");
     }
 
     #[test]

@@ -253,21 +253,6 @@ pub(crate) fn search_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// 多关键词搜索：每个关键词都要能在标题 / 歌手 / 专辑任一字段命中。
-pub(crate) fn matches_search(title: &str, artist: &str, album: &str, terms: &[String]) -> bool {
-    if terms.is_empty() {
-        return true;
-    }
-    let title = title.to_lowercase();
-    let artist = artist.to_lowercase();
-    let album = album.to_lowercase();
-    terms.iter().all(|term| {
-        title.contains(term.as_str())
-            || artist.contains(term.as_str())
-            || album.contains(term.as_str())
-    })
-}
-
 /// 歌手 / 专辑分类页的筛选类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailKind {
@@ -629,19 +614,14 @@ mod tests {
     fn search_supports_multiple_terms_across_fields() {
         let terms = search_terms("周杰伦  晴天");
         assert_eq!(terms.len(), 2);
-        assert!(matches_search("晴天", "周杰伦", "叶惠美", &terms));
-        assert!(!matches_search("晴天", "孙燕姿", "叶惠美", &terms));
-        assert!(matches_search(
-            "Anything",
-            "Artist",
-            "Album",
-            &search_terms("  ")
-        ));
-        assert!(matches_search(
-            "七里香",
-            "周杰伦",
-            "七里香",
-            &search_terms("七里")
-        ));
+        let hit = |t: &str, a: &str, al: &str, q: &str| {
+            crate::search::matches_search_plain(t, a, al, &search_terms(q))
+        };
+        assert!(hit("晴天", "周杰伦", "叶惠美", "周杰伦  晴天"));
+        assert!(!hit("晴天", "孙燕姿", "叶惠美", "周杰伦  晴天"));
+        assert!(hit("Anything", "Artist", "Album", "  "));
+        assert!(hit("七里香", "周杰伦", "七里香", "七里"));
+        // 拼音首字母同样命中（批次4 新能力）
+        assert!(hit("晴天", "周杰伦", "叶惠美", "qt zjl"));
     }
 }
