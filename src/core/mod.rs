@@ -5,8 +5,10 @@
 pub(crate) mod cache;
 pub(crate) mod config;
 pub(crate) mod heat;
+pub(crate) mod keymap;
 pub(crate) mod library;
 pub(crate) mod lyrics;
+pub(crate) mod marquee;
 pub(crate) mod paging;
 pub(crate) mod paths;
 pub(crate) mod persist;

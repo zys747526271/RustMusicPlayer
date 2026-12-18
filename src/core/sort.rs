@@ -85,7 +85,8 @@ impl Sort {
         Self { key, dir }
     }
 
-    /// 点击同一列时切换方向，点击其它列时切到该列并回到升序。
+    /// 点击同一列时切换方向，点击其它列时切到该列并回到升序（两态，UI 现用三态 cycle）。
+    #[allow(dead_code)]
     pub fn toggled(self, key: SortKey) -> Self {
         if self.key == key {
             Self {
@@ -100,6 +101,41 @@ impl Sort {
                 key,
                 dir: SortDir::Asc,
             }
+        }
+    }
+
+    /// 三态排序（UI-123）：升序 → 降序 → 自然序（None）→ 升序。
+    /// 输入是当前列的排序状态，输出点击该列后的新状态；`None` 表示自然顺序。
+    /// 纯函数，便于单测；UI 只负责把结果写回并触发重排。
+    pub fn cycle_three_state(current: Option<Self>, key: SortKey) -> Option<Self> {
+        match current {
+            None => Some(Self {
+                key,
+                dir: SortDir::Asc,
+            }),
+            Some(sort) if sort.key != key => Some(Self {
+                key,
+                dir: SortDir::Asc,
+            }),
+            Some(sort) => match sort.dir {
+                SortDir::Asc => Some(Self {
+                    key,
+                    dir: SortDir::Desc,
+                }),
+                SortDir::Desc => None,
+            },
+        }
+    }
+
+    /// 表头箭头提示文案：升序「↑」/ 降序「↓」/ 未激活空串（UI 现用自绘 Caret 图标）。
+    #[allow(dead_code)]
+    pub fn arrow(self, key: SortKey) -> &'static str {
+        if self.key != key {
+            return "";
+        }
+        match self.dir {
+            SortDir::Asc => " ↑",
+            SortDir::Desc => " ↓",
         }
     }
 
@@ -228,5 +264,27 @@ mod tests {
         let sort = Sort::new(SortKey::Album, SortDir::Desc);
         assert_eq!(Sort::decode(&sort.encode()), Some(sort));
         assert!(Sort::decode("duration:asc").is_none(), "不支持按时长排序");
+    }
+
+    #[test]
+    fn three_state_cycle_asc_desc_natural() {
+        let key = SortKey::Title;
+        let asc = Sort::cycle_three_state(None, key).unwrap();
+        assert_eq!(asc.dir, SortDir::Asc);
+        let desc = Sort::cycle_three_state(Some(asc), key).unwrap();
+        assert_eq!(desc.dir, SortDir::Desc);
+        // 第三次回到自然序
+        assert_eq!(Sort::cycle_three_state(Some(desc), key), None);
+        // 换列时从目标列升序重新开始
+        let other = Sort::cycle_three_state(Some(desc), SortKey::Artist).unwrap();
+        assert_eq!(other.key, SortKey::Artist);
+        assert_eq!(other.dir, SortDir::Asc);
+    }
+
+    #[test]
+    fn arrow_reflects_active_column_only() {
+        let sort = Sort::new(SortKey::Album, SortDir::Desc);
+        assert_eq!(sort.arrow(SortKey::Album), " ↓");
+        assert_eq!(sort.arrow(SortKey::Title), "");
     }
 }

@@ -457,27 +457,27 @@ impl MusicApp {
         // 歌词颜色 / 字号 / 字重可在右键设置窗口调整，配置为空时用默认值。
         // 扫色走统一解析，与播放条完全一致（见 MusicApp::sing_color）。
         self.ensure_bar_colors();
-        let sing_color = self.sing_color();
-        // 底色按主题解析：浅色主题自动用深墨字，深色主题用浅灰字，避免浅灰底糊在浅背景上。
-        // 空配置走 auto；与设置窗口预览共用同一解析，所见即所得。
-        // 底色恒有值（空配置走 auto），不再是 Option；下面两处直接取用即可。
-        let custom_base = theme::resolve_lyric_base(&self.config.lyric_base_color, self.dark());
+        // 歌词样式共享 API（UI-124）：底色 / 扫色 / 字号 / 字重 / 模糊一次聚合，
+        // 与播放条卡拉 OK 与设置窗口预览共用同一解析，所见即所得、两处完全一致。
+        let style = theme::LyricStyle::from_config(&self.config, self.dark(), self.sing_color());
+        let sing_color = style.sing_color;
+        let custom_base = style.base_color;
         let on_media = self.on_media();
-        let font_scale = self.config.lyric_font_scale.clamp(0.7, 1.6);
-        let lyric_bold = self.config.lyric_bold;
-        let blur_others = self.config.lyric_blur_others;
-        let blur_strength = self.config.lyric_blur_strength.clamp(0.0, 1.0);
+        let font_scale = style.font_scale;
+        let lyric_bold = style.bold;
+        let blur_others = style.blur_others;
+        let blur_strength = style.blur_strength;
 
         // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「歌词样式设置」。
         // 滑移后的歌词可视区：交互与绘制裁剪都跟整组一起走。
         let visible = rect.translate(vec2(0.0, slide_dy)).intersect(clip);
-        // 直接检测右键按下位置，避免被后续逐行 interact 抢走 context_menu。
-        // 队列等浮层盖在歌词上方时，右键由浮层自己的菜单处理，不再误开歌词菜单。
+        // 播放页全局右键（UI-123）：整页任意非浮层区域都可唤起右键菜单，
+        // 不再局限于歌词可视区。队列等浮层盖在上方时由浮层自己的菜单处理。
         let menu_pos = ui.input(|i| {
             if i.pointer.secondary_clicked() {
                 i.pointer
                     .interact_pos()
-                    .filter(|pos| visible.contains(*pos) && !self.pointer_in_overlay(*pos))
+                    .filter(|pos| !self.pointer_in_overlay(*pos))
             } else {
                 None
             }

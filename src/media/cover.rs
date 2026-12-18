@@ -400,6 +400,13 @@ impl CoverCache {
     }
 }
 
+/// 加载自定义背景图（UI-124）：从磁盘读取并解码为纹理，供应用背景平铺显示。
+/// 与封面解码共用同一套缩放与显存约束；失败时返回 None，由调用方退回默认背景。
+pub fn load_background(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    let bytes = load_bytes(path)?;
+    decode_texture(ctx, path, &bytes)
+}
+
 fn decode_texture(ctx: &egui::Context, path: &Path, bytes: &[u8]) -> Option<egui::TextureHandle> {
     let mut image = match image::load_from_memory(bytes) {
         Ok(image) => image,

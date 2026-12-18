@@ -116,6 +116,22 @@ impl MusicApp {
                 ) {
                     self.rescan();
                 }
+                // 歌手/专辑详情页：最新（添加顺序）/ 最热（收听次数）切换（UI-122）
+                if self.detail.is_some() {
+                    ui.add_space(2.0);
+                    let selected = if self.detail_sort_hot { 1 } else { 0 };
+                    if let Some(index) = widgets::segmented(
+                        ui,
+                        &[(Icon::Clock, "最新"), (Icon::Equalizer, "最热")],
+                        selected,
+                        52.0,
+                        p,
+                        accent,
+                    ) {
+                        self.detail_sort_hot = index == 1;
+                        self.apply_detail_sort();
+                    }
+                }
             });
         });
 
@@ -471,7 +487,7 @@ impl MusicApp {
             let response = ui
                 .interact(hit, Id::unique(("sort", key.key())), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("点击按此列排序，再点一次切换升降序");
+                .on_hover_text("点击排序：升序 → 降序 → 自然序");
             let active = sort.is_some_and(|sort| sort.key == key);
             let color = if active {
                 accent
@@ -545,12 +561,15 @@ impl MusicApp {
             let view = crate::paging::page_view(total, page_size, self.page_index);
             self.page_index = view.page;
             ui.spacing_mut().item_spacing.y = 0.0;
+            let table_top = ui.cursor().top();
             for offset in view.start..view.end {
                 let Some(&index) = rows.get(offset) else {
                     continue;
                 };
                 self.draw_track_row(ui, offset, index, &cols, width);
             }
+            // 框选（UI-123）：批量模式下 Alt+左键拖拽画选区，松开选中经过的行。
+            self.handle_marquee(ui, table_top, &rows);
             ui.add_space(8.0);
             self.draw_pagination_bar(ui, width, view);
         } else {
@@ -566,6 +585,56 @@ impl MusicApp {
                         self.draw_track_row(ui, row, index, &cols, width);
                     }
                 });
+        }
+    }
+
+    /// 框选（UI-123）：批量模式下 Alt + 左键拖拽画矩形，松开后选中覆盖的行。
+    /// 用 `marquee::selected_rows` 做纯几何判定；普通点击不受影响。
+    fn handle_marquee(&mut self, ui: &mut egui::Ui, table_top: f32, rows: &[usize]) {
+        let alt = ui.input(|i| i.modifiers.alt);
+        if !self.select_mode || !alt {
+            self.marquee = None;
+            return;
+        }
+        let (down, released, pos) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let Some(pos) = pos else {
+            self.marquee = None;
+            return;
+        };
+        if down {
+            match self.marquee {
+                Some((start, _)) => self.marquee = Some((start, pos)),
+                None => self.marquee = Some((pos, pos)),
+            }
+        }
+        if let Some((start, end)) = self.marquee {
+            let rect = Rect::from_two_pos(start, end);
+            ui.painter()
+                .rect_filled(rect, 2.0, theme::with_alpha(self.accent(), 48));
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, self.accent()),
+                egui::StrokeKind::Inside,
+            );
+            if released {
+                let picked = crate::marquee::selected_rows(table_top, ROW_HEIGHT, start.y, end.y);
+                for row in picked {
+                    if let Some(&index) = rows.get(row) {
+                        self.selection.insert(index);
+                    }
+                }
+                self.marquee = None;
+            }
+        }
+        if released {
+            self.marquee = None;
         }
     }
 
@@ -915,6 +984,7 @@ impl MusicApp {
             .collect();
         let mut add_to: Option<usize> = None;
         let mut flip_like = false;
+        let mut play_next_here = false;
         let mut open_match_picker = false;
         let mut clear_lyrics_here = false;
         let mut remove_here = false;
@@ -927,6 +997,10 @@ impl MusicApp {
             ui.set_min_width(190.0);
             if ui.button("播放").clicked() {
                 self.play_index_with(index, true);
+                ui.close();
+            }
+            if ui.button("下一首播放").clicked() {
+                play_next_here = true;
                 ui.close();
             }
             if ui
@@ -1057,6 +1131,9 @@ impl MusicApp {
         }
         if flip_like {
             self.toggle_favorite(index);
+        }
+        if play_next_here {
+            self.play_next(index);
         }
         if let Some(playlist) = add_to {
             self.add_to_playlist(index, playlist);

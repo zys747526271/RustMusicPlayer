@@ -130,6 +130,15 @@ pub struct Config {
     /// 统计页是否统计自建歌单的时长（关闭后只统计次数）
     #[serde(default = "default_true")]
     pub stats_playlist_duration: bool,
+    /// 应用内快捷键映射：动作 key → 组合键。空表表示全部用默认值（UI-125）。
+    #[serde(default)]
+    pub keymap: std::collections::BTreeMap<String, crate::keymap::Binding>,
+    /// 自定义背景图路径（空串表示不用，用默认极光背景）。支持 png/jpg/webp（UI-124）。
+    #[serde(default)]
+    pub background_image: String,
+    /// 背景图不透明度（0.0~1.0），越小越淡、越不干扰内容（UI-124）。
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: f32,
     /// 写入这份配置时的应用根目录。整个应用文件夹搬走后，用它把曲库等路径一起迁过去。
     #[serde(default)]
     pub saved_root: Option<PathBuf>,
@@ -211,6 +220,10 @@ fn default_list_mode() -> String {
     "infinite".to_string()
 }
 
+fn default_background_opacity() -> f32 {
+    0.25
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -258,6 +271,9 @@ impl Default for Config {
             list_mode: default_list_mode(),
             page_size: 0,
             stats_playlist_duration: true,
+            keymap: crate::keymap::default_bindings(),
+            background_image: String::new(),
+            background_opacity: default_background_opacity(),
             saved_root: Some(paths::app_root()),
         }
     }

@@ -8,6 +8,7 @@
 //! - 所有文本绘制都走 `theme::text_*`，垂直居中按行盒统一计算，字号混用也不会错位。
 
 mod helpers;
+mod home_view;
 mod library_view;
 mod lyric_settings_view;
 mod match_view;
@@ -36,6 +37,7 @@ use crate::config::Config;
 use crate::cover::{CoverCache, DominantColors, ThemeColors};
 use crate::effects::{DspMode, EqSettings, FxPreset, Preset};
 use crate::icons::{self, Icon};
+use crate::keymap;
 use crate::library::{self, ImportMode, Track};
 use crate::lyrics;
 use crate::online;
@@ -390,6 +392,26 @@ pub struct MusicApp {
     stats_tab: usize,
     /// 缓存治理：待二次确认的清理分类
     cache_confirm: Option<crate::cache::CacheKind>,
+    /// 首页全局大搜索输入（UI-121）
+    home_search: String,
+    /// 首页搜索命中曲目索引（与 home_search 同步重算）
+    home_results: Vec<usize>,
+    /// 首页搜索输入是否需要请求聚焦（Ctrl+F / 点搜索框）
+    home_focus_search: bool,
+    /// 歌手/专辑详情页排序：false=最新（按添加顺序），true=最热（按收听次数，UI-122）
+    detail_sort_hot: bool,
+    /// 音量浮层：Some(触发屏幕坐标) 表示打开（UI-123）
+    volume_popup: Option<egui::Pos2>,
+    /// 音量浮层实际矩形（点外部关闭用）
+    volume_popup_rect: Option<Rect>,
+    /// 框选：批量模式下 Alt+拖拽的起点与当前屏幕位置（UI-123）
+    marquee: Option<(egui::Pos2, egui::Pos2)>,
+    /// 自定义背景图纹理缓存（路径变化时才重载，UI-124）
+    background_tex: Option<(String, egui::TextureHandle)>,
+    /// 设置页背景图路径输入缓冲（UI-124）
+    bg_path_edit: String,
+    /// 改键：Some(action) 表示正在等待用户按下新组合键（UI-125）
+    rebinding: Option<crate::keymap::Action>,
     /// 均衡器 / 音效参数
     eq: EqSettings,
     /// 音效面板当前 Tab：false=音效预设，true=均衡器
@@ -427,6 +449,7 @@ impl MusicApp {
         config.save();
 
         let store = Store::load();
+        let bg_path_edit = config.background_image.clone();
         // 冷启动首扫放到后台：先用空曲库把骨架 UI 立起来，扫描完成再落库并恢复续播。
         // 这样冷启动不再被逐首解析封面 / 标签的 IO 卡住，窗口第一帧就能显示。
         let scan_dir = config.music_dir.clone();
@@ -633,6 +656,16 @@ impl MusicApp {
             page_index: 0,
             stats_tab: 0,
             cache_confirm: None,
+            home_search: String::new(),
+            home_results: Vec::new(),
+            home_focus_search: false,
+            detail_sort_hot: false,
+            volume_popup: None,
+            volume_popup_rect: None,
+            marquee: None,
+            background_tex: None,
+            bg_path_edit,
+            rebinding: None,
             eq_tab_eq: eq.dsp_mode == DspMode::Eq,
             eq,
             confirm: None,
@@ -945,6 +978,12 @@ impl MusicApp {
         tracing::info!(kind = kind.label(), name, "打开分类页");
     }
 
+    /// 详情页切换「最新 / 最热」后重排可见列表（排序规则在 rebuild_visible 内）。
+    fn apply_detail_sort(&mut self) {
+        self.page_index = 0;
+        self.rebuild_visible();
+    }
+
     /// 从分类页返回打开前的集合。
     fn close_detail(&mut self) {
         if self.detail.take().is_none() {
@@ -1085,6 +1124,18 @@ impl MusicApp {
             .collect();
         // 最近播放固定按 store.recent 的真实播放时间倒序；其它集合沿用表头排序规则。
         apply_list_order(&self.tracks, &mut visible, self.collection, self.sort);
+        // 歌手/专辑详情页「最热」：按累计播放次数降序覆盖排序（UI-122）。
+        if detail.is_some() && self.detail_sort_hot {
+            let plays = &self.store.plays;
+            visible.sort_by(|&a, &b| {
+                let key_a = self.tracks[a].path.to_string_lossy();
+                let key_b = self.tracks[b].path.to_string_lossy();
+                plays
+                    .get(key_b.as_ref())
+                    .cmp(&plays.get(key_a.as_ref()))
+                    .then_with(|| a.cmp(&b))
+            });
+        }
         // 计算歌词命中位置（仅可见项、仅搜索态），供结果条目显示命中句。
         self.lyric_hit_map.clear();
         if !self.search.trim().is_empty() {
@@ -1099,6 +1150,36 @@ impl MusicApp {
         self.rebuild_grid();
         // 注意：切换集合 / 搜索 / 排序都不动播放队列，用户只是换一个地方浏览而已。
         // 队列只在用户真的点播、切换播放模式或重扫曲库时才重建。
+    }
+
+    /// 把推荐缓存里的曲目 key（路径）映射为曲库索引，过滤掉已不存在的曲目。
+    fn keys_to_indices(&self, keys: &[String]) -> Vec<usize> {
+        keys.iter()
+            .filter_map(|key| {
+                self.tracks
+                    .iter()
+                    .position(|track| track.path.to_string_lossy() == key.as_str())
+            })
+            .collect()
+    }
+
+    /// 首页全局大搜索：复用文本索引与歌词命中，结果按标题排序，双击走乐库单曲注入语义。
+    fn rebuild_home_results(&mut self) {
+        let terms = search_terms(&self.home_search);
+        self.ensure_search_index();
+        let mut results: Vec<usize> = (0..self.tracks.len())
+            .filter(|&index| {
+                let text_hit = self
+                    .search_docs
+                    .get(index)
+                    .map(|doc| doc.matches(&terms))
+                    .unwrap_or(false);
+                text_hit || search::lyric_match(&self.tracks[index].lyrics, &terms).is_some()
+            })
+            .collect();
+        results.sort_by_key(|&index| self.track_title(index).to_lowercase());
+        results.truncate(60);
+        self.home_results = results;
     }
 
     /// 按专辑聚合当前可见曲目（网格视图）
@@ -1714,7 +1795,6 @@ impl MusicApp {
     /// 右键「下一首播放」/ 全局搜索「添加到下一首」：把这首歌移到当前曲之后
     /// （已在队列则先移除再插，不复制），并记录覆盖项——随机模式下下一首也
     /// 强制是它。只排到下一首，不打断当前播放。
-    #[allow(dead_code)] // 批次6接入歌曲右键菜单 / 全局搜索「添加到下一首」
     pub(crate) fn play_next(&mut self, index: usize) {
         if index >= self.tracks.len() {
             return;
@@ -2062,12 +2142,9 @@ impl MusicApp {
     }
 
     fn apply_sort_key(&mut self, key: SortKey) {
-        // 该集合还没排过序时，点列头先按升序；之后再点同一列切换升降序。
-        let sort = match self.sort {
-            Some(current) => current.toggled(key),
-            None => Sort::new(key, crate::sort::SortDir::Asc),
-        };
-        self.set_sort(Some(sort));
+        // 三态排序（UI-123）：升序 → 降序 → 自然序（None）→ 升序。
+        let sort = Sort::cycle_three_state(self.sort, key);
+        self.set_sort(sort);
     }
 
     fn set_accent(&mut self, accent: AccentTheme) {
@@ -2660,50 +2737,123 @@ impl MusicApp {
         self.lyric_ready = false;
     }
 
-    /// 键盘快捷键（UI-012）。输入框聚焦时不拦截文本输入。
+    /// 键盘快捷键（UI-012 / UI-125）：动作由 keymap 驱动，可应用内改键。
+    /// 输入框聚焦时不拦截文本输入；快进/快退的 Shift 作为速度修饰，不算进绑定。
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // 只取快捷键需要的布尔量，避免每帧克隆整个输入状态（含事件列表）。
-        #[derive(Default, Clone, Copy)]
-        struct Keys {
-            ctrl: bool,
-            shift: bool,
-            f: bool,
-            a: bool,
-            escape: bool,
-            space: bool,
-            right: bool,
-            left: bool,
-            up: bool,
-            down: bool,
-            n: bool,
-            p: bool,
-            q: bool,
-        }
-        let input = ctx.input(|i| Keys {
-            ctrl: i.modifiers.ctrl,
-            shift: i.modifiers.shift,
-            f: i.key_pressed(egui::Key::F),
-            a: i.key_pressed(egui::Key::A),
-            escape: i.key_pressed(egui::Key::Escape),
-            space: i.key_pressed(egui::Key::Space),
-            right: i.key_pressed(egui::Key::ArrowRight),
-            left: i.key_pressed(egui::Key::ArrowLeft),
-            up: i.key_pressed(egui::Key::ArrowUp),
-            down: i.key_pressed(egui::Key::ArrowDown),
-            n: i.key_pressed(egui::Key::N),
-            p: i.key_pressed(egui::Key::P),
-            q: i.key_pressed(egui::Key::Q),
+        use keymap::Action;
+        // 可参与改键的候选键；改键 UI 也只能从这张表里选，保证主按键名稳定。
+        const KEYS: [(egui::Key, &str); 20] = [
+            (egui::Key::F, "F"),
+            (egui::Key::A, "A"),
+            (egui::Key::N, "N"),
+            (egui::Key::P, "P"),
+            (egui::Key::Q, "Q"),
+            (egui::Key::Space, "Space"),
+            (egui::Key::Escape, "Escape"),
+            (egui::Key::ArrowRight, "ArrowRight"),
+            (egui::Key::ArrowLeft, "ArrowLeft"),
+            (egui::Key::ArrowUp, "ArrowUp"),
+            (egui::Key::ArrowDown, "ArrowDown"),
+            (egui::Key::H, "H"),
+            (egui::Key::J, "J"),
+            (egui::Key::K, "K"),
+            (egui::Key::L, "L"),
+            (egui::Key::B, "B"),
+            (egui::Key::M, "M"),
+            (egui::Key::S, "S"),
+            (egui::Key::E, "E"),
+            (egui::Key::R, "R"),
+        ];
+        let (pressed, ctrl, shift, alt) = ctx.input(|i| {
+            let pressed = KEYS
+                .iter()
+                .find(|(k, _)| i.key_pressed(*k))
+                .map(|(_, n)| *n);
+            (
+                pressed,
+                i.modifiers.ctrl,
+                i.modifiers.shift,
+                i.modifiers.alt,
+            )
         });
+        // 改键捕获（UI-125）：等待新按键时，Esc 取消，其它键写成该动作的新绑定。
+        if let Some(action) = self.rebinding {
+            if let Some(name) = pressed {
+                if name == "Escape" && !ctrl && !shift && !alt {
+                    self.rebinding = None;
+                    self.notify("已取消改键");
+                } else {
+                    let binding = keymap::Binding::new(ctrl, shift, alt, name);
+                    if binding.is_valid() {
+                        let display = binding.display();
+                        self.config.keymap.insert(action.key().to_string(), binding);
+                        self.config.save();
+                        self.notify(format!("「{}」已改为 {}", action.label(), display));
+                    } else {
+                        self.notify("组合键无效，请换一个按键");
+                    }
+                    self.rebinding = None;
+                }
+            }
+            return;
+        }
+        // 预计算全部命中结果，闭包结束即释放对 self.config 的借用，后面才能改 self。
+        let hit = {
+            let matches = |action: Action| {
+                let Some(name) = pressed else {
+                    return false;
+                };
+                let binding = keymap::binding_for(&self.config.keymap, action);
+                if binding.key != name || binding.ctrl != ctrl || binding.alt != alt {
+                    return false;
+                }
+                if matches!(action, Action::SeekForward | Action::SeekBackward) {
+                    true // Shift 只调速度，不影响绑定匹配
+                } else {
+                    binding.shift == shift
+                }
+            };
+            (
+                matches(Action::FocusSearch),
+                matches(Action::SelectAll),
+                matches(Action::Cancel),
+                matches(Action::TogglePlay),
+                matches(Action::SeekForward),
+                matches(Action::SeekBackward),
+                matches(Action::VolumeUp),
+                matches(Action::VolumeDown),
+                matches(Action::NextTrack),
+                matches(Action::PrevTrack),
+                matches(Action::ToggleQueue),
+            )
+        };
+        let (
+            h_focus,
+            h_select_all,
+            h_cancel,
+            h_play,
+            h_forward,
+            h_backward,
+            h_vol_up,
+            h_vol_down,
+            h_next,
+            h_prev,
+            h_queue,
+        ) = hit;
         let focused_text = ctx.memory(|m| m.focused().is_some());
 
-        if input.ctrl && input.f {
-            self.focus_search = true;
-            self.view = View::Library;
+        if h_focus {
+            if self.view == View::Home {
+                self.home_focus_search = true;
+            } else {
+                self.focus_search = true;
+                self.view = View::Library;
+            }
         }
-        if input.ctrl && input.a && self.select_mode {
+        if h_select_all && self.select_mode {
             self.selection = self.visible.iter().copied().collect();
         }
-        if input.escape {
+        if h_cancel {
             self.toast = None;
             if self.edit_meta.is_some() {
                 self.edit_meta = None;
@@ -2717,6 +2867,7 @@ impl MusicApp {
             self.import_open = false;
             self.queue_open = false;
             self.eq_open = false;
+            self.volume_popup = None;
             self.select_mode = false;
             self.selection.clear();
             self.batch_playlist_picker = false;
@@ -2730,30 +2881,30 @@ impl MusicApp {
         if focused_text {
             return;
         }
-        if input.space {
+        if h_play {
             self.toggle_play();
         }
-        if input.right && !input.ctrl {
-            let step = if input.shift { 15.0 } else { 5.0 };
+        if h_forward {
+            let step = if shift { 15.0 } else { 5.0 };
             self.pending_seek = Some(Duration::from_secs_f32((self.seek_secs + step).max(0.0)));
         }
-        if input.left && !input.ctrl {
-            let step = if input.shift { 15.0 } else { 5.0 };
+        if h_backward {
+            let step = if shift { 15.0 } else { 5.0 };
             self.pending_seek = Some(Duration::from_secs_f32((self.seek_secs - step).max(0.0)));
         }
-        if input.up {
+        if h_vol_up {
             self.set_volume(self.volume + 0.05);
         }
-        if input.down {
+        if h_vol_down {
             self.set_volume(self.volume - 0.05);
         }
-        if input.ctrl && input.n {
+        if h_next {
             self.request_skip(1);
         }
-        if input.ctrl && input.p {
+        if h_prev {
             self.request_skip(-1);
         }
-        if input.ctrl && input.q {
+        if h_queue {
             self.queue_open = !self.queue_open;
             self.queue_toggle_guard = true;
         }
@@ -2914,10 +3065,19 @@ impl MusicApp {
     fn open_music_folder(&mut self) {
         let dir = self.config.music_dir.clone();
         paths::ensure_music_dir(&dir);
-        match std::process::Command::new("explorer").arg(&dir).spawn() {
-            Ok(_) => tracing::info!(dir = %dir.display(), "打开音乐文件夹"),
+        self.open_folder(&dir);
+    }
+
+    /// 用系统文件管理器打开任意目录（UI-125：关于页目录项动作按钮）。
+    fn open_folder(&mut self, path: &std::path::Path) {
+        if !path.exists() {
+            self.notify("目录不存在");
+            return;
+        }
+        match std::process::Command::new("explorer").arg(path).spawn() {
+            Ok(_) => tracing::info!(dir = %path.display(), "打开文件夹"),
             Err(reason) => {
-                tracing::warn!(error = %reason, "打开音乐文件夹失败");
+                tracing::warn!(error = %reason, "打开文件夹失败");
                 self.notify(format!("无法打开文件夹：{reason}"));
             }
         }
@@ -3285,6 +3445,124 @@ impl MusicApp {
             self.lyric_offset_open = false;
             self.lyric_offset_rect = None;
         }
+    }
+
+    /// 自定义背景图（UI-124）：路径变化时才重载纹理，按配置透明度覆盖在纯色背景之上。
+    fn draw_custom_background(&mut self, ui: &mut egui::Ui, full: Rect, p: Palette) {
+        let path = self.config.background_image.trim().to_string();
+        if path.is_empty() {
+            self.background_tex = None;
+            return;
+        }
+        let need_reload = self
+            .background_tex
+            .as_ref()
+            .map(|(cached, _)| cached != &path)
+            .unwrap_or(true);
+        if need_reload {
+            let tex = crate::cover::load_background(ui.ctx(), std::path::Path::new(&path));
+            self.background_tex = tex.map(|t| (path.clone(), t));
+        }
+        if let Some((_, tex)) = &self.background_tex {
+            let alpha = (self.config.background_opacity.clamp(0.0, 1.0) * 255.0) as u8;
+            egui::Image::new(tex)
+                .fit_to_exact_size(full.size())
+                .tint(theme::with_alpha(Color32::WHITE, alpha))
+                .paint_at(ui, full);
+        }
+        // 背景图之上再压一层极淡的主题底色，保证浅色/深色主题文字对比度一致。
+        ui.painter()
+            .rect_filled(full, 0.0, theme::with_alpha(p.bg, 40));
+    }
+
+    /// 音量浮层（UI-123）：点击播放条音量图标弹出，竖向 / 横向滑块 + 静音 + 数值。
+    /// 靠近屏幕边缘时智能翻转（UI-124），点浮层外关闭。
+    fn draw_volume_popup(&mut self, ctx: &egui::Context) {
+        let Some(anchor) = self.volume_popup else {
+            self.volume_popup_rect = None;
+            return;
+        };
+        let p = self.p();
+        let accent = self.accent();
+        let screen = ctx.viewport_rect();
+        let popup_w = 236.0_f32;
+        let popup_h = 96.0_f32;
+        // 弹窗智能翻转：优先在锚点上方居中，贴近边缘则翻到内侧。
+        let x =
+            (anchor.x - popup_w / 2.0).clamp(screen.left() + 6.0, screen.right() - popup_w - 6.0);
+        let y = if anchor.y - popup_h - 12.0 > screen.top() + 6.0 {
+            anchor.y - popup_h - 12.0
+        } else {
+            (anchor.y + 16.0).min(screen.bottom() - popup_h - 6.0)
+        };
+        let area = egui::Area::new(Id::unique("volume_popup"))
+            .order(egui::Order::Foreground)
+            .current_pos(pos2(x, y))
+            .show(ctx, |ui| {
+                ui.set_width(popup_w);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 24,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 120 } else { 40 }),
+                    })
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::bold_text("音量", 12.5, p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mute_icon = if self.is_muted() {
+                                    Icon::Mute
+                                } else {
+                                    Icon::Volume
+                                };
+                                if widgets::icon_button(
+                                    ui,
+                                    mute_icon,
+                                    26.0,
+                                    14.0,
+                                    accent,
+                                    p.card_hover,
+                                    if self.is_muted() {
+                                        "取消静音"
+                                    } else {
+                                        "静音"
+                                    },
+                                ) {
+                                    self.toggle_mute();
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let value = self.volume;
+                        let slider_rect = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover())
+                            .0;
+                        if let Some(v) = widgets::slider_at(
+                            ui,
+                            Id::unique("vol_popup_slider"),
+                            slider_rect,
+                            value,
+                            0.0,
+                            1.0,
+                            p,
+                            accent,
+                            false,
+                        ) {
+                            self.set_volume(v);
+                        }
+                        ui.label(theme::rich(
+                            format!("{}%", (self.volume * 100.0).round() as i32),
+                            10.8,
+                            p.text_dim,
+                        ));
+                    });
+            });
+        self.volume_popup_rect = Some(area.response.rect);
     }
 
     /// 播放页歌词右键小菜单：选「曲目匹配」/「歌词样式设置」/「歌词偏移」。
@@ -3828,6 +4106,7 @@ impl MusicApp {
                         return;
                     }
                     match self.body_view() {
+                        View::Home => self.draw_home(ui),
                         View::Library => self.draw_library(ui),
                         View::Settings => self.draw_settings(ui),
                         View::Stats => self.draw_stats(ui),
@@ -3935,6 +4214,8 @@ impl eframe::App for MusicApp {
         let p = self.p();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, p.bg);
+        // 自定义背景图（UI-124）：按配置透明度覆盖，弱化后不干扰内容可读性。
+        self.draw_custom_background(ui, full, p);
 
         let body = Rect::from_min_max(pos2(full.left(), full.top() + TITLEBAR_H), full.max);
         // 播放页完全展开且不透明时，主页被整块遮挡：跳过整页绘制与控件注册，
@@ -4033,6 +4314,27 @@ impl eframe::App for MusicApp {
             }
         } else {
             self.lyric_ctx_menu_rect = None;
+        }
+
+        // 音量浮层（UI-123）：点浮层外关闭（打开当帧不是 primary 点击，不会误关）。
+        if self.volume_popup.is_some() {
+            let clicked_outside = ctx.input(|i| {
+                if !i.pointer.primary_clicked() {
+                    return false;
+                }
+                match (i.pointer.interact_pos(), self.volume_popup_rect) {
+                    (Some(pos), Some(rect)) => !rect.contains(pos),
+                    _ => false,
+                }
+            });
+            if clicked_outside {
+                self.volume_popup = None;
+                self.volume_popup_rect = None;
+            } else {
+                self.draw_volume_popup(&ctx);
+            }
+        } else {
+            self.volume_popup_rect = None;
         }
 
         // 歌词偏移小窗：点窗外关闭（打开当帧跳过判定）。

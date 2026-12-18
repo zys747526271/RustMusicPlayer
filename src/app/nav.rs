@@ -35,6 +35,17 @@ impl MusicApp {
         let width = rect.width() - pad * 2.0;
         let mut y = rect.top() + 10.0;
 
+        // ---------------- 首页（UI-121）
+        {
+            let row = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, ROW_H));
+            let selected = self.body_view() == View::Home;
+            if self.nav_row(ui, row, Icon::Home, "首页", None, selected, collapsed) {
+                self.view = View::Home;
+                self.home_focus_search = false;
+            }
+            y += ROW_STEP;
+        }
+
         // ---------------- 主集合
         let items: [(Collection, Icon, &str, usize); 3] = [
             (Collection::All, Icon::Library, "音乐库", self.tracks.len()),

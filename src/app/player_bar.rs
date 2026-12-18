@@ -634,7 +634,7 @@ impl MusicApp {
             self.eq_toggle_guard = true;
         }
 
-        // 音量图标（点击静音）：放在音量条左侧，紧贴
+        // 音量图标（单击弹音量浮层，双击静音）：放在音量条左侧，紧贴（UI-123）
         let volume_icon = Rect::from_center_size(pos2(rect.left() + 13.0, cy), Vec2::splat(32.0));
         let icon = if self.is_muted() {
             Icon::Mute
@@ -646,11 +646,7 @@ impl MusicApp {
         let volume_response = ui
             .interact(volume_icon, Id::unique("bar_mute"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if self.is_muted() {
-                "取消静音"
-            } else {
-                "静音"
-            });
+            .on_hover_text("点击调音量 · 双击静音");
         icons::paint(
             ui.painter(),
             Rect::from_center_size(volume_icon.center(), Vec2::splat(27.0)),
@@ -663,8 +659,15 @@ impl MusicApp {
                 p.text_muted
             },
         );
-        if volume_response.clicked() {
+        if volume_response.double_clicked() {
             self.toggle_mute();
+        } else if volume_response.clicked() {
+            let popup_open = self.volume_popup.is_some();
+            self.volume_popup = if popup_open {
+                None
+            } else {
+                Some(volume_icon.center())
+            };
         }
 
         // 音量滑杆：紧贴静音图标右侧，给均衡器按钮留出空间，最多 94 宽

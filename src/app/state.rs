@@ -31,6 +31,8 @@ pub(crate) const ROW_BODY: f32 = 52.0;
 /// 主视图
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum View {
+    /// 首页与推荐（UI-121）
+    Home,
     Library,
     Playing,
     Settings,

@@ -27,14 +27,20 @@ pub enum AccentTheme {
     Green,
     /// 紫罗兰
     Purple,
+    /// 琥珀橙（UI-124）
+    Orange,
+    /// 青碧色（UI-124）
+    Cyan,
 }
 
 impl AccentTheme {
-    pub const ALL: [AccentTheme; 4] = [
+    pub const ALL: [AccentTheme; 6] = [
         AccentTheme::Red,
         AccentTheme::Blue,
         AccentTheme::Green,
         AccentTheme::Purple,
+        AccentTheme::Orange,
+        AccentTheme::Cyan,
     ];
 
     pub fn parse(value: &str) -> Self {
@@ -42,6 +48,8 @@ impl AccentTheme {
             "blue" => Self::Blue,
             "green" => Self::Green,
             "purple" => Self::Purple,
+            "orange" => Self::Orange,
+            "cyan" => Self::Cyan,
             _ => Self::Red,
         }
     }
@@ -52,6 +60,8 @@ impl AccentTheme {
             Self::Blue => "blue",
             Self::Green => "green",
             Self::Purple => "purple",
+            Self::Orange => "orange",
+            Self::Cyan => "cyan",
         }
     }
 
@@ -61,6 +71,8 @@ impl AccentTheme {
             Self::Blue => "深海蓝",
             Self::Green => "青竹绿",
             Self::Purple => "紫罗兰",
+            Self::Orange => "琥珀橙",
+            Self::Cyan => "青碧色",
         }
     }
 
@@ -71,6 +83,8 @@ impl AccentTheme {
             Self::Blue => Color32::from_rgb(76, 159, 255),
             Self::Green => Color32::from_rgb(52, 201, 160),
             Self::Purple => Color32::from_rgb(169, 139, 255),
+            Self::Orange => Color32::from_rgb(255, 159, 67),
+            Self::Cyan => Color32::from_rgb(56, 210, 224),
         }
     }
 
@@ -513,6 +527,38 @@ pub fn with_opacity(color: Color32, factor: f32) -> Color32 {
 /// 用绝对 alpha 值替换颜色透明度。
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// 歌词样式共享 API（UI-124）：把散落在配置里的歌词外观参数收拢为一处，
+/// 播放条卡拉 OK 与播放页逐字高亮共用同一份解析，保证两处显示完全一致。
+#[derive(Clone, Copy, Debug)]
+pub struct LyricStyle {
+    /// 未唱到的字颜色
+    pub base_color: Color32,
+    /// 唱到的字颜色（由调用方传入 sing_color，避免循环依赖取色）
+    pub sing_color: Color32,
+    /// 字号倍率（已钳制到 0.7~1.6）
+    pub font_scale: f32,
+    /// 当前行是否加粗
+    pub bold: bool,
+    /// 非当前行是否模糊
+    pub blur_others: bool,
+    /// 模糊强度（0~1）
+    pub blur_strength: f32,
+}
+
+impl LyricStyle {
+    /// 从配置聚合样式；`sing_color` 由调用方按当前曲目取色后传入。
+    pub fn from_config(config: &crate::config::Config, dark: bool, sing_color: Color32) -> Self {
+        Self {
+            base_color: resolve_lyric_base(&config.lyric_base_color, dark),
+            sing_color,
+            font_scale: config.lyric_font_scale.clamp(0.7, 1.6),
+            bold: config.lyric_bold,
+            blur_others: config.lyric_blur_others,
+            blur_strength: config.lyric_blur_strength.clamp(0.0, 1.0),
+        }
+    }
 }
 
 /// 由标题生成稳定的占位封面色（带主题倾向）。

@@ -490,54 +490,120 @@ impl MusicApp {
             ui.add_space(12.0);
             ui.label(theme::rich("强调色", 11.6, p.text_muted));
             ui.add_space(6.0);
-            let swatch = ((width - 40.0 - 24.0) / 4.0).max(80.0);
-            ui.horizontal(|ui| {
-                for option in AccentTheme::ALL {
-                    let selected = self.accent == option;
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(swatch, 44.0), Sense::click());
-                    let color = option.accent();
-                    ui.painter().rect_filled(
+            // 6 色强调色（UI-124）：3 列换行网格，窗口再窄也能完整显示。
+            let cols = 3usize;
+            let gap = 10.0;
+            let swatch = ((width - 24.0 - gap * (cols - 1) as f32) / cols as f32).max(78.0);
+            let grid_top = ui.cursor().top();
+            for (slot, option) in AccentTheme::ALL.iter().enumerate() {
+                let col = slot % cols;
+                let row = slot / cols;
+                let x = ui.min_rect().left() + col as f32 * (swatch + gap);
+                let y = grid_top + row as f32 * 50.0;
+                let rect = Rect::from_min_size(pos2(x, y), vec2(swatch, 44.0));
+                let selected = self.accent == *option;
+                let response = ui
+                    .interact(rect, ui.scope_id().with(("accent", slot)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let color = option.accent();
+                ui.painter().rect_filled(
+                    rect,
+                    theme::RADIUS_CTRL,
+                    if selected {
+                        theme::with_opacity(color, 0.16)
+                    } else if response.hovered() {
+                        p.card_hover
+                    } else {
+                        p.card
+                    },
+                );
+                if selected {
+                    ui.painter().rect_stroke(
                         rect,
                         theme::RADIUS_CTRL,
-                        if selected {
-                            theme::with_opacity(color, 0.16)
-                        } else if response.hovered() {
-                            p.card_hover
+                        egui::Stroke::new(1.4, color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                ui.painter()
+                    .circle_filled(pos2(rect.left() + 20.0, rect.center().y), 7.0, color);
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    Rect::from_min_size(
+                        pos2(rect.left() + 34.0, rect.center().y - 9.0),
+                        vec2(rect.width() - 42.0, 18.0),
+                    ),
+                    option.label(),
+                    11.4,
+                    if selected { p.text } else { p.text_muted },
+                );
+                if response.clicked() {
+                    self.set_accent(*option);
+                }
+            }
+            // 为两行网格预留纵向空间
+            ui.allocate_exact_size(vec2(width - 24.0, 100.0), Sense::hover());
+
+            // 自定义背景图（UI-124）
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(theme::rich("自定义背景图", 11.6, p.text_muted));
+            ui.add_space(4.0);
+            let has_bg = !self.config.background_image.trim().is_empty();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bg_path_edit)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(theme::rich(
+                        "背景图文件路径（png / jpg / webp），留空用默认极光",
+                        10.4,
+                        p.text_dim,
+                    ))
+                    .desired_width(f32::INFINITY)
+                    .text_color(p.text)
+                    .align(egui::Align2::LEFT_CENTER),
+            );
+            ui.horizontal(|ui| {
+                if widgets::button(ui, "应用", widgets::ButtonKind::Secondary, p, accent) {
+                    let path = self.bg_path_edit.trim();
+                    if path.is_empty() || PathBuf::from(path).is_file() {
+                        self.config.background_image = path.to_string();
+                        self.config.save();
+                        self.notify(if path.is_empty() {
+                            "已恢复默认背景"
                         } else {
-                            p.card
-                        },
-                    );
-                    if selected {
-                        ui.painter().rect_stroke(
-                            rect,
-                            theme::RADIUS_CTRL,
-                            egui::Stroke::new(1.4, color),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    ui.painter().circle_filled(
-                        pos2(rect.left() + 20.0, rect.center().y),
-                        7.0,
-                        color,
-                    );
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 34.0, rect.center().y - 9.0),
-                            vec2(rect.width() - 42.0, 18.0),
-                        ),
-                        option.label(),
-                        11.4,
-                        if selected { p.text } else { p.text_muted },
-                    );
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
-                    if response.clicked() {
-                        self.set_accent(option);
+                            "背景图已更新"
+                        });
+                    } else {
+                        self.notify("图片文件不存在，请检查路径");
                     }
                 }
+                if has_bg && widgets::button(ui, "移除", widgets::ButtonKind::Ghost, p, accent) {
+                    self.bg_path_edit.clear();
+                    self.config.background_image.clear();
+                    self.config.save();
+                    self.notify("已移除背景图");
+                }
             });
+            let opacity = self.config.background_opacity;
+            if let Some(v) = widgets::slider_row(
+                ui,
+                opacity,
+                0.05,
+                1.0,
+                (width - 40.0).max(160.0),
+                p,
+                accent,
+                false,
+            ) {
+                self.config.background_opacity = v;
+                self.request_config_save();
+            }
+            ui.label(theme::rich(
+                format!("背景图透明度 {}%", (opacity * 100.0).round() as i32),
+                9.8,
+                p.text_dim,
+            ));
         });
         ui.add_space(14.0);
 
@@ -726,6 +792,64 @@ impl MusicApp {
                 accent,
             ) {
                 self.toggle_nav();
+            }
+        });
+
+        // 快捷键改键（UI-125）：应用内作用域，不注册全局热键，改完即时生效。
+        ui.add_space(14.0);
+        widgets::card(ui, p, width, |ui| {
+            card_heading(
+                ui,
+                p,
+                "快捷键",
+                "点击右侧按键后直接按下新组合键；只在本应用内生效，不会与系统全局快捷键冲突",
+            );
+            ui.add_space(10.0);
+            for action in crate::keymap::Action::ALL {
+                let binding = crate::keymap::binding_for(&self.config.keymap, action);
+                let binding_display = binding.display();
+                let rebinding = self.rebinding == Some(action);
+                ui.horizontal(|ui| {
+                    let text_w = (ui.available_width() - 150.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 32.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.label(theme::rich(action.label(), 11.8, p.text));
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if rebinding {
+                            "按下按键… (Esc 取消)"
+                        } else {
+                            binding_display.as_str()
+                        };
+                        let btn = widgets::button(
+                            ui,
+                            label,
+                            if rebinding {
+                                widgets::ButtonKind::Primary
+                            } else {
+                                widgets::ButtonKind::Secondary
+                            },
+                            p,
+                            accent,
+                        );
+                        if btn {
+                            self.rebinding = Some(action);
+                            self.notify(format!("为「{}」按下新组合键…", action.label()));
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+            }
+            ui.add_space(6.0);
+            if widgets::button(ui, "恢复默认快捷键", widgets::ButtonKind::Ghost, p, accent) {
+                self.config.keymap = crate::keymap::default_bindings();
+                self.rebinding = None;
+                self.config.save();
+                self.notify("快捷键已恢复默认");
             }
         });
     }
@@ -1486,6 +1610,7 @@ impl MusicApp {
 
     fn section_about(&mut self, ui: &mut egui::Ui, width: f32) {
         let p = self.p();
+        let accent = self.accent();
         widgets::card(ui, p, width, |ui| {
             card_heading(ui, p, "关于", "");
             ui.add_space(10.0);
@@ -1499,44 +1624,69 @@ impl MusicApp {
                 11.0,
                 p.text_muted,
             ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    theme::rich("GitHub 仓库", 11.0, accent).underline(),
+                    "https://github.com/zys747526271/RustMusicPlayer",
+                );
+                ui.label(theme::rich("· MIT OR Apache-2.0 开源", 10.2, p.text_dim));
+            });
             ui.add_space(12.0);
-            for (keys, action) in [
-                ("空格", "播放 / 暂停"),
-                ("← →", "快退 / 快进 5 秒（按住 Shift 为 15 秒）"),
-                ("↑ ↓", "音量增减"),
-                ("Ctrl+F", "聚焦搜索框"),
-                ("Ctrl+N / P", "下一曲 / 上一曲"),
-                ("Ctrl+Q", "打开 / 收起播放队列"),
-                ("Ctrl+A", "批量选择模式下全选"),
-                ("Esc", "关闭浮层 / 退出播放页"),
-            ] {
+
+            // 快捷键：从 keymap 动态生成，反映改键结果（UI-125）
+            ui.horizontal(|ui| {
+                ui.label(theme::rich("快捷键", 11.6, p.text_muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(theme::rich("改键 →", 10.4, accent)).frame(false))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.settings_tab = 2; // 播放与队列
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            for action in crate::keymap::Action::ALL {
+                let binding = crate::keymap::binding_for(&self.config.keymap, action);
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(p.card_active)
                         .corner_radius(5.0)
                         .inner_margin(egui::Margin::symmetric(7, 3))
                         .show(ui, |ui| {
-                            ui.label(theme::rich(keys, 10.4, p.text_muted));
+                            ui.label(theme::rich(binding.display(), 10.4, p.text_muted));
                         });
-                    ui.label(theme::rich(action, 10.8, p.text_dim));
+                    ui.label(theme::rich(action.label(), 10.6, p.text_dim));
                 });
             }
             ui.add_space(8.0);
-            ui.label(theme::rich(
-                format!("数据目录：{}", paths::data_dir().display()),
-                10.0,
-                p.text_dim,
-            ));
-            ui.label(theme::rich(
-                format!("同步资产：{}", paths::artwork_dir().display()),
-                10.0,
-                p.text_dim,
-            ));
-            ui.label(theme::rich(
-                format!("日志目录：{}", logging_dir().display()),
-                10.0,
-                p.text_dim,
-            ));
+
+            // 目录项改为「打开文件夹」动作按钮（UI-125）
+            ui.label(theme::rich("目录", 11.6, p.text_muted));
+            ui.add_space(4.0);
+            for (label, dir) in [
+                ("数据目录", paths::data_dir()),
+                ("同步资产", paths::artwork_dir()),
+                ("日志目录", logging_dir()),
+            ] {
+                ui.horizontal(|ui| {
+                    let text_w = (ui.available_width() - 96.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 26.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.label(theme::rich(label, 10.8, p.text));
+                            ui.label(theme::rich(dir.display().to_string(), 9.4, p.text_dim));
+                        },
+                    );
+                    if widgets::button(ui, "打开", widgets::ButtonKind::Ghost, p, accent) {
+                        self.open_folder(&dir);
+                    }
+                });
+                ui.add_space(3.0);
+            }
         });
     }
 }
