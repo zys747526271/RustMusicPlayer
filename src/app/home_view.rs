@@ -542,22 +542,24 @@ impl MusicApp {
                     .rect_filled(cell, theme::RADIUS_CTRL, p.card_hover);
             }
             // 封面：正方形，垂直居中于 cell；圆角与全局卡片体系统一。
-            let cover = Rect::from_min_size(
-                cell.min + vec2(4.0, (row_h - cover_side) / 2.0),
-                Vec2::splat(cover_side),
-            );
+            let cover_top = cell.top() + (row_h - cover_side) / 2.0;
+            let cover =
+                Rect::from_min_size(pos2(cell.left() + 4.0, cover_top), Vec2::splat(cover_side));
             self.draw_cover(ui, cover, index, 8);
-            // 文字：歌名 + 歌手作为一组，整组中心对齐封面中心（QQ 音乐式）。
-            // 歌名基线略高、歌手紧跟其下，两者间距收紧，整体不再下沉。
+            // 文字：对标 QQ 音乐——歌名顶边与封面顶边齐平，歌手紧随其下。
+            // text_in 为 LEFT_CENTER（文字在 rect 内垂直居中），故按字号反推 rect：
+            // 歌名 rect 中心落在 cover_top + 字号/2，使视觉顶边贴齐封面顶边；
+            // 歌手字号稍小，紧接在歌名下方。
             let tx = cell.left() + text_x;
             let tw = (cell.width() - text_x - 8.0).max(30.0);
-            let center_y = cell.center().y;
+            let title_size = 13.0;
+            let artist_size = 10.5;
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(pos2(tx, center_y - 17.0), vec2(tw, 19.0)),
+                Rect::from_min_size(pos2(tx, cover_top - 2.0), vec2(tw, title_size + 5.0)),
                 &self.track_title(index),
-                13.0,
+                title_size,
                 if self.current == Some(index) {
                     accent
                 } else {
@@ -567,9 +569,12 @@ impl MusicApp {
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(pos2(tx, center_y + 2.0), vec2(tw, 15.0)),
+                Rect::from_min_size(
+                    pos2(tx, cover_top + title_size + 3.0),
+                    vec2(tw, artist_size + 4.0),
+                ),
                 &self.track_artist(index),
-                10.5,
+                artist_size,
                 p.text_dim,
             );
             if response.double_clicked() {
