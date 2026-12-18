@@ -512,7 +512,11 @@ impl MusicApp {
         let cols = 3usize;
         let gap = 12.0;
         let cell_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
-        let row_h = 58.0;
+        // 对标 QQ 音乐「猜你喜欢」歌曲条目：封面为正方形大图，几乎撑满行高；
+        // 右侧歌名 / 歌手收紧为一组，与封面在同一水平中心线上。
+        let row_h = 68.0;
+        let cover_side = 60.0;
+        let text_x = (row_h - cover_side) / 2.0 + cover_side + 10.0; // 封面右边 + 10px
         let rows = indices.len().div_ceil(cols);
         let (grid, _) =
             ui.allocate_exact_size(vec2(width, rows as f32 * (row_h + gap)), Sense::hover());
@@ -537,16 +541,23 @@ impl MusicApp {
                 ui.painter()
                     .rect_filled(cell, theme::RADIUS_CTRL, p.card_hover);
             }
-            let cover = Rect::from_min_size(cell.min + vec2(4.0, 5.0), Vec2::splat(row_h - 10.0));
-            self.draw_cover(ui, cover, index, 6);
-            let tx = cell.left() + row_h + 2.0;
-            let tw = (cell.width() - row_h - 10.0).max(30.0);
+            // 封面：正方形，垂直居中于 cell；圆角与全局卡片体系统一。
+            let cover = Rect::from_min_size(
+                cell.min + vec2(4.0, (row_h - cover_side) / 2.0),
+                Vec2::splat(cover_side),
+            );
+            self.draw_cover(ui, cover, index, 8);
+            // 文字：歌名 + 歌手作为一组，整组中心对齐封面中心（QQ 音乐式）。
+            // 歌名基线略高、歌手紧跟其下，两者间距收紧，整体不再下沉。
+            let tx = cell.left() + text_x;
+            let tw = (cell.width() - text_x - 8.0).max(30.0);
+            let center_y = cell.center().y;
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(pos2(tx, cell.center().y - 11.0), vec2(tw, 20.0)),
+                Rect::from_min_size(pos2(tx, center_y - 17.0), vec2(tw, 19.0)),
                 &self.track_title(index),
-                12.5,
+                13.0,
                 if self.current == Some(index) {
                     accent
                 } else {
@@ -556,9 +567,9 @@ impl MusicApp {
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(pos2(tx, cell.center().y + 9.0), vec2(tw, 16.0)),
+                Rect::from_min_size(pos2(tx, center_y + 2.0), vec2(tw, 15.0)),
                 &self.track_artist(index),
-                10.2,
+                10.5,
                 p.text_dim,
             );
             if response.double_clicked() {
