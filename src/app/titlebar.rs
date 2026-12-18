@@ -314,6 +314,11 @@ impl MusicApp {
             {
                 self.home_search.clear();
                 self.home_results.clear();
+                // 点 × 清空不经过 TextEdit 的 changed 分支，这里要显式退回首页，
+                // 否则会停在空结果的搜索页。
+                if self.view == View::Search {
+                    self.view = View::Home;
+                }
             } else {
                 icons::paint(ui.painter(), hit, Icon::Close, p.text_dim);
             }

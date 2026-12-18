@@ -1668,7 +1668,7 @@ impl MusicApp {
         self.notify("猜你喜欢已开始 · 播完会自动续上");
     }
 
-    /// 猜你喜欢滚动补位：当前曲目之后剩余不足 5 首时，从算法候选里再取 5 首追加。
+    /// 猜你喜欢滚动补位：开局先播 5 首，播到只剩最后 1 首时再取 5 首追加。
     /// 已入队的曲目不会重复；候选耗尽则结束接力。
     fn refill_guess_flow(&mut self) {
         let Some(flow) = self.guess_flow.as_mut() else {
@@ -1679,7 +1679,7 @@ impl MusicApp {
             .and_then(|index| self.play_queue.iter().position(|&item| item == index))
             .unwrap_or(self.play_cursor);
         let remaining = self.play_queue.len().saturating_sub(position + 1);
-        if remaining > 5 {
+        if !crate::app::helpers::guess_refill_needed(remaining) {
             return;
         }
         let mut added = 0usize;

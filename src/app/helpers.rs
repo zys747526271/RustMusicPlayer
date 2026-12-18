@@ -90,9 +90,28 @@ pub(crate) fn advance_play_clock(current: f32, dt: f32, playing: bool) -> f32 {
     }
 }
 
+/// 猜你喜欢接力补位判定：当前曲目之后只剩 ≤1 首时才补下一批。
+///
+/// 这样开局先播满 5 首，播到接近队尾（还剩最后 1 首）才再补 5 首，
+/// 避免首帧就把队列补成 10 首、让"5 首一批接力"失去意义。
+pub(crate) fn guess_refill_needed(remaining: usize) -> bool {
+    remaining <= 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guess_refill_only_when_last_track() {
+        // 开局 5 首、播第 1 首：身后还有 4 首，不补。
+        assert!(!guess_refill_needed(4));
+        assert!(!guess_refill_needed(3));
+        assert!(!guess_refill_needed(2));
+        // 播到只剩最后 1 首 / 已到队尾：补下一批。
+        assert!(guess_refill_needed(1));
+        assert!(guess_refill_needed(0));
+    }
 
     #[test]
     fn play_clock_advances_only_while_playing() {
