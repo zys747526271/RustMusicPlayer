@@ -38,6 +38,10 @@ pub(crate) enum View {
     Settings,
     /// 收听统计（UI-118）
     Stats,
+    /// 歌手 / 专辑独立详情页
+    Detail,
+    /// 全局搜索独立结果页（Tab 分面）
+    Search,
 }
 
 /// 曲库呈现方式（UI-004）

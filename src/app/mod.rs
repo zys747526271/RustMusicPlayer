@@ -7,6 +7,7 @@
 //! - 列表表头与行共用 `Columns` 计算出的列坐标，保证永远对齐。
 //! - 所有文本绘制都走 `theme::text_*`，垂直居中按行盒统一计算，字号混用也不会错位。
 
+mod detail_view;
 mod helpers;
 mod home_view;
 mod library_view;
@@ -17,6 +18,7 @@ mod nav;
 mod player_bar;
 mod playing_view;
 mod queue;
+mod search_view;
 mod settings_view;
 mod state;
 mod stats_view;
@@ -396,6 +398,8 @@ pub struct MusicApp {
     home_search: String,
     /// 首页搜索命中曲目索引（与 home_search 同步重算）
     home_results: Vec<usize>,
+    /// 全局搜索结果页当前 Tab：0=歌曲 1=专辑 2=歌手 3=歌单
+    search_tab: usize,
     /// 首页搜索输入是否需要请求聚焦（Ctrl+F / 点搜索框）
     home_focus_search: bool,
     /// 歌手/专辑详情页排序：false=最新（按添加顺序），true=最热（按收听次数，UI-122）
@@ -658,6 +662,7 @@ impl MusicApp {
             cache_confirm: None,
             home_search: String::new(),
             home_results: Vec::new(),
+            search_tab: 0,
             home_focus_search: false,
             detail_sort_hot: false,
             volume_popup: None,
@@ -967,7 +972,7 @@ impl MusicApp {
         self.collection = Collection::All;
         self.sort = self.sorts.get(&self.collection.key()).copied();
         self.search.clear();
-        self.view = View::Library;
+        self.view = View::Detail;
         // 从播放页点歌手 / 专辑进入分类页时，播放页要沿原动画收起，
         // 否则全屏播放页还盖在上面，用户看不到刚打开的分类页。
         self.zoom_target = 0.0;
@@ -992,6 +997,7 @@ impl MusicApp {
         self.collection = self.detail_from;
         self.sort = self.sorts.get(&self.collection.key()).copied();
         self.search.clear();
+        self.view = View::Library;
         self.select_mode = false;
         self.selection.clear();
         self.selected = None;
@@ -4112,6 +4118,8 @@ impl MusicApp {
                         View::Library => self.draw_library(ui),
                         View::Settings => self.draw_settings(ui),
                         View::Stats => self.draw_stats(ui),
+                        View::Detail => self.draw_detail(ui),
+                        View::Search => self.draw_search_page(ui),
                         View::Playing => {}
                     }
                 });

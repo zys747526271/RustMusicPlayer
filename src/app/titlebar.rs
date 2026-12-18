@@ -245,10 +245,12 @@ impl MusicApp {
         }
         if changed {
             self.rebuild_home_results();
-            // 搜索时确保结果可见：退出播放页 / 切回首页。
+            // 搜索时进入独立结果页；清空时若正在结果页则退回首页。
             if !self.home_search.trim().is_empty() {
-                self.view = View::Home;
+                self.view = View::Search;
                 self.zoom_target = 0.0;
+            } else if self.view == View::Search {
+                self.view = View::Home;
             }
         }
         if !self.home_search.is_empty() {

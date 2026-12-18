@@ -542,7 +542,7 @@ impl MusicApp {
         );
     }
 
-    fn draw_track_table(&mut self, ui: &mut egui::Ui, width: f32) {
+    pub(super) fn draw_track_table(&mut self, ui: &mut egui::Ui, width: f32) {
         let cols = Columns::for_width(width);
         self.draw_table_header(ui, &cols, width);
         ui.add_space(2.0);
