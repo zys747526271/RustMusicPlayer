@@ -27,6 +27,8 @@ pub(crate) use state::*;
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// 应用名称。
 pub const APP_TITLE: &str = "韵律Music";
+/// 随机跳转每播多少首重算一次权重表（避免每首都 O(n) 扫描曲库）。
+const JUMP_RECALC: usize = 10;
 
 use crate::audio::AudioEngine;
 use crate::config::Config;
@@ -285,6 +287,12 @@ pub struct MusicApp {
     play_queue: Vec<usize>,
     play_cursor: usize,
     play_seed: u64,
+    /// 随机跳转的权重缓存（与 play_queue 对齐）；每播 JUMP_RECALC 首才重算，省算力。
+    jump_weights: Vec<f32>,
+    /// 距离上次重算权重已经跳过的曲数。
+    jump_since_recalc: usize,
+    /// 右键「下一首播放」指定的曲目：下一次切曲强制播它，随机模式也覆盖跳转。
+    play_next_override: Option<usize>,
     /// 建立队列时所在集合与列表自然顺序，用于判断跨列表点播及模式切换
     queue_scope: Option<Collection>,
     queue_source: Vec<usize>,
@@ -525,6 +533,9 @@ impl MusicApp {
             play_queue: Vec::new(),
             play_cursor: 0,
             play_seed: 0x1234_5678,
+            jump_weights: Vec::new(),
+            jump_since_recalc: 0,
+            play_next_override: None,
             queue_scope: None,
             queue_source: Vec::new(),
             queue_open: false,
@@ -1226,81 +1237,75 @@ impl MusicApp {
         }
     }
 
-    /// 建立本轮队列：随机模式洗牌（热度加权），列表/单曲模式保持自然顺序。
-    fn build_queue(&mut self, anchor: Option<usize>, shuffle: bool) {
+    /// 建立本轮队列：把来源列表整份刷新进队列，保持其自然顺序（不洗牌）。
+    ///
+    /// 点播第 N 首，队列里它仍在第 N 位，并从它开始按自然顺序往后播。
+    /// 随机模式也沿用这条自然队列，切曲时用 `pick_jump` 加权跳转。
+    fn build_queue(&mut self, anchor: Option<usize>) {
         let source = self.current_scope();
-        let seed = self.next_seed();
-        let mut queue = if shuffle {
-            shuffle::build(
-                &source,
-                &self.tracks,
-                &self.store.plays,
-                &self.store.likes,
-                &self.store.recent,
-                anchor.or(self.current),
-                seed,
-            )
-        } else {
-            source.clone()
-        };
-        if let Some(anchor) = anchor {
-            // 点播曲目作为本轮起点
-            if let Some(position) = queue.iter().position(|&index| index == anchor) {
-                queue.swap(0, position);
-            } else {
-                queue.insert(0, anchor);
-            }
-        }
+        let queue = source.clone();
         self.queue_source = source;
         self.play_queue = queue;
-        self.play_cursor = 0;
+        self.play_cursor = anchor
+            .and_then(|anchor| self.play_queue.iter().position(|&index| index == anchor))
+            .unwrap_or(0);
         self.queue_scope = Some(self.collection);
         self.queue_removed.clear();
-        tracing::info!(count = self.play_queue.len(), shuffle, "重建播放队列");
+        self.play_next_override = None;
+        self.recalc_jump_weights();
+        tracing::info!(
+            count = self.play_queue.len(),
+            cursor = self.play_cursor,
+            "刷新播放队列"
+        );
     }
 
-    /// 兼容旧调用：按当前模式重建立队列。
-    fn rebuild_shuffle(&mut self, anchor: Option<usize>) {
-        let shuffle = self.mode == LoopMode::Shuffle;
-        self.build_queue(anchor, shuffle);
+    /// 重新计算随机跳转权重表并清零计数。
+    fn recalc_jump_weights(&mut self) {
+        self.jump_weights = shuffle::jump_weights(&self.play_queue, &self.tracks, &self.store.plays);
+        self.jump_since_recalc = 0;
     }
 
-    /// 切换播放模式时只重排当前队列，不换成正在浏览的列表。
+    /// 随机模式下挑下一首：优先消费「下一首播放」覆盖项，否则按缓存权重跳转，
+    /// 避开当前曲与已移除项；每 JUMP_RECALC 首重算一次权重表。返回队列内位置。
+    fn pick_jump(&mut self, delta: isize) -> Option<usize> {
+        if self.play_queue.is_empty() {
+            return None;
+        }
+        // 只处理向前切曲；向后（上一首）仍沿自然队列倒退，符合直觉。
+        if delta <= 0 {
+            return None;
+        }
+        if self.jump_weights.len() != self.play_queue.len() || self.jump_since_recalc >= JUMP_RECALC {
+            self.recalc_jump_weights();
+        }
+        let seed = self.next_seed();
+        let pick = shuffle::weighted_jump(
+            &self.play_queue,
+            &self.jump_weights,
+            self.current,
+            &self.queue_removed,
+            seed,
+        );
+        self.jump_since_recalc += 1;
+        pick
+    }
+
+    /// 切换播放模式时不换列表、也不洗牌：队列始终沿用自然顺序，
+    /// 随机模式的差异只体现在切曲时的加权跳转上。游标仍指向当前曲。
     fn reorder_queue_for_mode(&mut self) {
         if self.play_queue.is_empty() {
             return;
         }
-        let current = self.current;
-        let seed = self.next_seed();
-        let mut queue = match self.mode {
-            LoopMode::One => return,
-            LoopMode::Shuffle => shuffle::build(
-                &self.play_queue,
-                &self.tracks,
-                &self.store.plays,
-                &self.store.likes,
-                &self.store.recent,
-                current,
-                seed,
-            ),
-            LoopMode::List => {
-                let mut ordered = self.queue_source.clone();
-                for &item in &self.play_queue {
-                    if !ordered.contains(&item) {
-                        ordered.push(item);
-                    }
-                }
-                ordered
-            }
-        };
-        if let Some(current) = current
-            && let Some(position) = queue.iter().position(|&index| index == current)
-        {
-            queue.swap(0, position);
+        if self.mode == LoopMode::One {
+            return;
         }
-        self.play_cursor = 0;
-        self.play_queue = queue;
-        self.queue_removed.clear();
+        let current = self.current;
+        self.play_cursor = current
+            .and_then(|index| self.play_queue.iter().position(|&item| item == index))
+            .unwrap_or(self.play_cursor);
+        self.play_next_override = None;
+        self.recalc_jump_weights();
     }
 
     /// 唯一的实际播放顺序。
@@ -1318,8 +1323,9 @@ impl MusicApp {
         self.play_index_with(index, false);
     }
 
-    /// `user_initiated`：用户点播。跨列表点播总是换成那个列表；同一列表内
-    /// 随机模式按设置处理插播；非用户调用（续播 / 上下曲）只对齐游标。
+    /// `user_initiated`：用户点播。无论队列里是否已有这首歌，都把当前列表
+    /// 整份刷新进队列（清掉此前的移除 / 覆盖项），该曲在队列里保持列表原位
+    /// 并从它开始播；非用户调用（续播 / 上下曲）只对齐游标。
     fn play_index_with(&mut self, index: usize, user_initiated: bool) {
         if index >= self.tracks.len() {
             return;
@@ -1329,12 +1335,7 @@ impl MusicApp {
             self.start_track(index);
             return;
         }
-        if self.queue_scope != Some(self.collection) || self.play_queue.is_empty() {
-            let shuffle = self.mode == LoopMode::Shuffle;
-            self.build_queue(Some(index), shuffle);
-        } else {
-            self.place_in_queue(index);
-        }
+        self.build_queue(Some(index));
         self.start_track(index);
     }
 
@@ -1466,30 +1467,29 @@ impl MusicApp {
         }
     }
 
-    /// 同一列表内点播：列表/单曲模式只对齐游标，随机模式按设置插播。
-    fn place_in_queue(&mut self, index: usize) {
-        if self.mode != LoopMode::Shuffle {
-            self.align_cursor(index);
+    /// 右键「下一首播放」/ 全局搜索「添加到下一首」：把这首歌移到当前曲之后
+    /// （已在队列则先移除再插，不复制），并记录覆盖项——随机模式下下一首也
+    /// 强制是它。只排到下一首，不打断当前播放。
+    #[allow(dead_code)] // 批次6接入歌曲右键菜单 / 全局搜索「添加到下一首」
+    pub(crate) fn play_next(&mut self, index: usize) {
+        if index >= self.tracks.len() {
             return;
         }
-        let behavior = ShuffleInsert::parse(&self.config.shuffle_insert);
-        match behavior {
-            ShuffleInsert::Reshuffle => self.rebuild_shuffle(Some(index)),
-            ShuffleInsert::Insert | ShuffleInsert::Next => {
-                self.play_queue.retain(|&item| item != index);
-                let position = self
-                    .play_queue
-                    .iter()
-                    .position(|&item| Some(item) == self.current)
-                    .map(|position| position + 1)
-                    .unwrap_or(0)
-                    .min(self.play_queue.len());
-                self.play_queue.insert(position, index);
-                if behavior == ShuffleInsert::Insert {
-                    self.play_cursor = position;
-                }
-            }
-        }
+        self.queue_removed.remove(&index);
+        self.play_queue.retain(|&item| item != index);
+        let position = self
+            .play_queue
+            .iter()
+            .position(|&item| Some(item) == self.current)
+            .map(|position| position + 1)
+            .unwrap_or(0)
+            .min(self.play_queue.len());
+        self.play_queue.insert(position, index);
+        self.play_next_override = Some(index);
+        // 队列结构变了，权重表需按新队列重算。
+        self.recalc_jump_weights();
+        let name = self.tracks[index].title.clone();
+        self.notify(format!("下一首播放：{name}"));
     }
 
     /// 用户手动切曲：250ms 内的连点只认第一次，避免快速连点反复重载 / 闪屏。
@@ -1515,52 +1515,58 @@ impl MusicApp {
         // 单曲循环只约束「播完自动续播」；手动上一曲 / 下一曲仍按队列切换，
         // 因此这里不再拦截 LoopMode::One。
         if self.play_queue.is_empty() {
-            let shuffle = self.mode == LoopMode::Shuffle;
-            self.build_queue(None, shuffle);
+            self.build_queue(None);
             if let Some(&first) = self.play_queue.first() {
                 self.play_index(first);
             }
             return;
         }
-        // Salt Player 式「真随机模式」：每次上一首 / 下一首都从现有播放队列里随机抽取，
-        // 不沿固定洗牌顺序走；仍然避开当前曲目与本次已移除的曲目。
-        if self.mode == LoopMode::Shuffle && self.config.shuffle_true_random {
-            let seed = self.next_seed();
-            let pick = shuffle::true_random_pick(
-                &self.play_queue,
-                self.current,
-                |index| self.queue_removed.contains(&index),
-                seed,
-            );
-            if let Some(pick) = pick {
-                self.play_index(pick);
-                return;
-            }
+        // 右键「下一首播放」/ 全局搜索「添加到下一首」的覆盖项：任何模式下
+        // 下一次向前切曲都强制播它（随机模式也覆盖加权跳转）。向后切曲不受影响。
+        if delta > 0
+            && let Some(target) = self.play_next_override
+            && let Some(position) = self.play_queue.iter().position(|&item| item == target)
+        {
+            self.play_next_override = None;
+            self.play_cursor = position;
+            self.play_index(target);
+            return;
         }
+
         let len = self.play_queue.len() as isize;
         let position = self
             .current
             .and_then(|index| self.play_queue.iter().position(|&item| item == index))
             .map(|position| position as isize)
             .unwrap_or(if delta > 0 { -1 } else { 0 });
-        // QQ 音乐式一轮结束：走过队尾 / 队首就重新洗牌开始新一轮
-        if self.mode == LoopMode::Shuffle
-            && ((delta > 0 && position == len - 1) || (delta < 0 && position == 0))
+
+        // 随机模式向前切曲：按缓存权重跳转，不沿队列按顺序走。
+        if self.mode == LoopMode::Shuffle && delta > 0
+            && let Some(next) = self.pick_jump(delta)
         {
-            self.build_queue(None, true);
-            let index = if delta > 0 {
-                self.play_queue.first().copied()
-            } else {
-                self.play_queue.last().copied()
-            };
-            if let Some(index) = index {
-                self.play_index(index);
-            }
+            self.play_cursor = next;
+            self.play_index(self.play_queue[next]);
             return;
         }
-        let mut next = ((position + delta) % len + len) % len;
+
+        // 顺序播放：走到队尾（且没有覆盖项）就停住，不回卷。
+        if self.mode.stops_at_end() && delta > 0 && position >= len - 1 {
+            if let Some(engine) = self.audio.as_mut() {
+                engine.stop();
+            }
+            self.pause_pending = false;
+            self.notify("已播放到队列末尾");
+            return;
+        }
+
+        // 列表循环 / 顺序播放的手动切曲：沿自然队列走；列表循环回卷，顺序播放不回卷。
+        let mut next = if self.mode.stops_at_end() && delta > 0 {
+            position + delta
+        } else {
+            ((position + delta) % len + len) % len
+        };
         let mut guard = 0;
-        while guard < len {
+        while guard < len && next >= 0 && next < len {
             let candidate = self.play_queue[next as usize];
             if !self.queue_removed.contains(&candidate) {
                 self.play_cursor = next as usize;
@@ -1569,6 +1575,13 @@ impl MusicApp {
             }
             next = ((next + delta) % len + len) % len;
             guard += 1;
+        }
+        // 顺序播放到最后且后面全被移除：停在末尾。
+        if self.mode.stops_at_end() && delta > 0 {
+            if let Some(engine) = self.audio.as_mut() {
+                engine.stop();
+            }
+            self.pause_pending = false;
         }
     }
 
@@ -1668,8 +1681,7 @@ impl MusicApp {
                 self.lyric_ready = false;
             }
         } else {
-            let shuffle = self.mode == LoopMode::Shuffle;
-            self.build_queue(None, shuffle);
+            self.build_queue(None);
             if let Some(&first) = self.play_queue.first() {
                 self.play_index(first);
             } else {
@@ -1769,7 +1781,7 @@ impl MusicApp {
         self.config.save();
         self.reorder_queue_for_mode();
         if self.mode == LoopMode::Shuffle {
-            self.notify("随机播放：已按播放热度重排当前队列");
+            self.notify("随机播放：按热度加权跳转，不连续重复");
         }
     }
 
@@ -1781,12 +1793,6 @@ impl MusicApp {
         self.config.mode = mode.key().to_string();
         self.config.save();
         self.reorder_queue_for_mode();
-    }
-
-    fn set_shuffle_insert(&mut self, behavior: ShuffleInsert) {
-        self.config.shuffle_insert = behavior.key().to_string();
-        self.config.save();
-        self.notify(format!("随机点播：{}", behavior.label()));
     }
 
     fn set_sort(&mut self, sort: Option<Sort>) {
@@ -2168,14 +2174,34 @@ impl MusicApp {
             .map(|engine| engine.empty())
             .unwrap_or(true);
         if empty && !self.was_empty && self.current.is_some() {
-            if self.mode == LoopMode::One {
-                if let Some(index) = self.current {
-                    tracing::info!(index, "单曲循环：曲目结束重播当前曲");
-                    self.play_index(index);
+            match self.mode {
+                LoopMode::One => {
+                    if let Some(index) = self.current {
+                        tracing::info!(index, "单曲循环：曲目结束重播当前曲");
+                        self.play_index(index);
+                    }
                 }
-            } else {
-                tracing::info!("曲目播放结束，按播放模式切换下一曲");
-                self.advance(1);
+                LoopMode::Sequential => {
+                    // 顺序播放：走到队列最后一首就停在末尾，不回卷、不循环。
+                    let at_end = self
+                        .current
+                        .and_then(|index| self.play_queue.iter().position(|&item| item == index))
+                        .is_some_and(|position| position + 1 >= self.play_queue.len());
+                    if at_end {
+                        tracing::info!("顺序播放：队列已播完，停止");
+                        self.pause_pending = false;
+                        if let Some(engine) = self.audio.as_mut() {
+                            engine.stop();
+                        }
+                        self.notify("已播放到队列末尾");
+                    } else {
+                        self.advance(1);
+                    }
+                }
+                LoopMode::List | LoopMode::Shuffle => {
+                    tracing::info!("曲目播放结束，按播放模式切换下一曲");
+                    self.advance(1);
+                }
             }
         }
         self.was_empty = empty;

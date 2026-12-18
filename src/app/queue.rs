@@ -93,6 +93,7 @@ impl MusicApp {
                         let mode_hint = match self.mode {
                             LoopMode::Shuffle => format!("随机 · {} 首", items.len()),
                             LoopMode::One => format!("单曲循环 · {} 首", items.len()),
+                            LoopMode::Sequential => format!("顺序播放 · {} 首", items.len()),
                             LoopMode::List => format!("列表循环 · {} 首", items.len()),
                         };
                         theme::text_in(

@@ -122,8 +122,13 @@ pub(crate) fn in_overlay_rects(pos: Pos2, rects: impl IntoIterator<Item = Option
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoopMode {
+    /// 列表循环：播完队尾回到队首，周而复始。
     List,
+    /// 单曲循环：播完重播当前曲。
     One,
+    /// 顺序播放：按队列顺序播，播完最后一首即停止（不循环）。
+    Sequential,
+    /// 随机播放：队列保持自然顺序，切曲时按热度加权跳转。
     Shuffle,
 }
 
@@ -131,6 +136,7 @@ impl LoopMode {
     pub(crate) fn parse(value: &str) -> Self {
         match value {
             "one" => Self::One,
+            "sequential" => Self::Sequential,
             "shuffle" => Self::Shuffle,
             _ => Self::List,
         }
@@ -140,6 +146,7 @@ impl LoopMode {
         match self {
             Self::List => "list",
             Self::One => "one",
+            Self::Sequential => "sequential",
             Self::Shuffle => "shuffle",
         }
     }
@@ -148,6 +155,7 @@ impl LoopMode {
         match self {
             Self::List => "列表循环",
             Self::One => "单曲循环",
+            Self::Sequential => "顺序播放",
             Self::Shuffle => "随机播放",
         }
     }
@@ -156,6 +164,7 @@ impl LoopMode {
         match self {
             Self::List => Icon::Loop,
             Self::One => Icon::LoopOne,
+            Self::Sequential => Icon::Sequential,
             Self::Shuffle => Icon::Shuffle,
         }
     }
@@ -163,61 +172,16 @@ impl LoopMode {
     pub(crate) fn next(self) -> Self {
         match self {
             Self::List => Self::One,
-            Self::One => Self::Shuffle,
+            Self::One => Self::Sequential,
+            Self::Sequential => Self::Shuffle,
             Self::Shuffle => Self::List,
         }
     }
-}
 
-/// 随机模式下点播一首歌时的行为。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShuffleInsert {
-    /// 立即插播（默认）
-    Insert,
-    /// 以这首歌为起点重新随机整个队列
-    Reshuffle,
-    /// 插到下一首，但不打断当前播放
-    Next,
-}
-
-impl ShuffleInsert {
-    pub(crate) fn parse(value: &str) -> Self {
-        match value {
-            "reshuffle" => Self::Reshuffle,
-            "next" => Self::Next,
-            _ => Self::Insert,
-        }
+    /// 是否是「非循环」的顺序语义（自然播完队尾后停止）。
+    pub(crate) fn stops_at_end(self) -> bool {
+        self == Self::Sequential
     }
-
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::Insert => "insert",
-            Self::Reshuffle => "reshuffle",
-            Self::Next => "next",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Insert => "立即插播",
-            Self::Reshuffle => "重新随机",
-            Self::Next => "插入下一首",
-        }
-    }
-
-    pub(crate) fn hint(self) -> &'static str {
-        match self {
-            Self::Insert => "马上播放这首，随机队列从它继续",
-            Self::Reshuffle => "以这首为起点，重新生成整个随机队列",
-            Self::Next => "当前歌继续放，这首排在下一首",
-        }
-    }
-
-    pub(crate) const ALL: [ShuffleInsert; 3] = [
-        ShuffleInsert::Insert,
-        ShuffleInsert::Reshuffle,
-        ShuffleInsert::Next,
-    ];
 }
 
 /// 右下角浮动提示
@@ -599,6 +563,48 @@ mod tests {
         picker.select_tab(1);
         assert_eq!(picker.source, 3);
         assert!(picker.pending.is_empty());
+    }
+
+    #[test]
+    fn loop_mode_parse_key_round_trip() {
+        for mode in [
+            LoopMode::List,
+            LoopMode::One,
+            LoopMode::Sequential,
+            LoopMode::Shuffle,
+        ] {
+            assert_eq!(LoopMode::parse(mode.key()), mode);
+        }
+        // 未知值回退到列表循环；旧配置不认识 sequential 也不会崩。
+        assert_eq!(LoopMode::parse("unknown"), LoopMode::List);
+    }
+
+    #[test]
+    fn loop_mode_cycles_through_all_four() {
+        let mut mode = LoopMode::List;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(mode);
+            mode = mode.next();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                LoopMode::List,
+                LoopMode::One,
+                LoopMode::Sequential,
+                LoopMode::Shuffle,
+            ]
+        );
+        assert_eq!(mode, LoopMode::List, "四次循环应回到起点");
+    }
+
+    #[test]
+    fn only_sequential_stops_at_end() {
+        assert!(!LoopMode::List.stops_at_end());
+        assert!(!LoopMode::One.stops_at_end());
+        assert!(LoopMode::Sequential.stops_at_end());
+        assert!(!LoopMode::Shuffle.stops_at_end());
     }
 
     #[test]

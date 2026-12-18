@@ -565,14 +565,19 @@ impl MusicApp {
                 ui,
                 p,
                 "播放",
-                "随机播放默认按播放热度加权洗牌；开启真随机后每次上/下一首从队列随机抽取",
+                "列表循环 / 单曲循环 / 顺序播放（播完队尾即停）/ 随机播放（按热度加权跳转）",
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                for mode in [LoopMode::List, LoopMode::One, LoopMode::Shuffle] {
+                for mode in [
+                    LoopMode::List,
+                    LoopMode::One,
+                    LoopMode::Sequential,
+                    LoopMode::Shuffle,
+                ] {
                     let selected = self.mode == mode;
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(108.0, 34.0), Sense::click());
+                        ui.allocate_exact_size(vec2(96.0, 34.0), Sense::click());
                     let bg = if selected {
                         theme::with_opacity(accent, 0.14)
                     } else if response.hovered() {
@@ -603,80 +608,12 @@ impl MusicApp {
                 }
             });
 
-            ui.add_space(14.0);
-            ui.label(theme::rich("随机模式下点播一首歌时", 11.6, p.text_muted));
-            ui.add_space(6.0);
-            let gap = 8.0;
-            let cell = ((width - 40.0 - gap * 2.0) / 3.0).max(110.0);
-            ui.horizontal(|ui| {
-                let current = ShuffleInsert::parse(&self.config.shuffle_insert);
-                for behavior in ShuffleInsert::ALL {
-                    let selected = current == behavior;
-                    let (rect, response) = ui.allocate_exact_size(vec2(cell, 62.0), Sense::click());
-                    let bg = if selected {
-                        theme::with_opacity(accent, 0.14)
-                    } else if response.hovered() {
-                        p.card_hover
-                    } else {
-                        p.card
-                    };
-                    ui.painter().rect_filled(rect, theme::RADIUS_CTRL, bg);
-                    if selected {
-                        ui.painter().rect_stroke(
-                            rect,
-                            theme::RADIUS_CTRL,
-                            egui::Stroke::new(1.2, accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    theme::text_in_bold(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 12.0, rect.top() + 10.0),
-                            vec2(rect.width() - 20.0, 18.0),
-                        ),
-                        behavior.label(),
-                        12.0,
-                        if selected { accent } else { p.text },
-                    );
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 12.0, rect.top() + 30.0),
-                            vec2(rect.width() - 20.0, 26.0),
-                        ),
-                        behavior.hint(),
-                        10.0,
-                        p.text_dim,
-                    );
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
-                    if response.clicked() {
-                        self.set_shuffle_insert(behavior);
-                    }
-                }
-            });
-
             ui.add_space(12.0);
-            let mut true_random = self.config.shuffle_true_random;
-            if switch_row(
-                ui,
-                "真随机模式",
-                "随机模式下每次上一首 / 下一首都从现有播放队列中随机抽取（不再沿洗牌顺序）",
-                true_random,
-                p,
-                accent,
-            ) {
-                true_random = !true_random;
-                self.config.shuffle_true_random = true_random;
-                self.config.save();
-                self.notify(if true_random {
-                    "已开启真随机模式"
-                } else {
-                    "已关闭真随机模式"
-                });
-            }
+            ui.label(theme::rich(
+                "随机播放：队列保持列表顺序，按热度加权跳转；常听与冷门各占一半，且不连续重复同一首。",
+                11.2,
+                p.text_dim,
+            ));
             ui.add_space(8.0);
             let mut fade = self.config.fade_playback;
             if switch_row(

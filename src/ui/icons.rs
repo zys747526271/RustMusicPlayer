@@ -19,6 +19,8 @@ pub enum Icon {
     Next,
     Loop,
     LoopOne,
+    /// 顺序播放：箭头指向末端竖线，表示播完即停、不回卷。
+    Sequential,
     Shuffle,
     Heart,
     HeartFilled,
@@ -134,6 +136,12 @@ pub fn paint_weighted(
             pen.fill_triangle_dir(x, y, 1.0, 0.42, 2.5);
             pen.line(12.0, 8.6, 12.0, 14.2);
             pen.line(10.2, 9.8, 12.0, 8.6);
+        }
+        Icon::Sequential => {
+            // 一条向右的直线箭头，末端一条竖线：播到头就停，不循环。
+            pen.line(4.6, 12.0, 15.0, 12.0);
+            pen.fill_triangle_dir(15.6, 12.0, 1.0, 0.0, 3.2);
+            pen.fill_round_rect(18.2, 5.6, 2.0, 12.8, 1.0);
         }
         Icon::Shuffle => {
             pen.line(4.4, 7.2, 8.2, 7.2);
@@ -635,6 +643,7 @@ mod tests {
         Icon::Next,
         Icon::Loop,
         Icon::LoopOne,
+        Icon::Sequential,
         Icon::Shuffle,
         Icon::Heart,
         Icon::HeartFilled,
