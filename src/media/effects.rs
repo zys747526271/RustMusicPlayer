@@ -19,6 +19,149 @@ pub const BANDS: [f32; 10] = [
 /// 各频段的 Q 值：低频宽一点，高频窄一点，听感更自然。
 const QS: [f32; 10] = [0.7, 0.8, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9, 0.85, 0.8];
 
+/// DSP 工作模式：均衡器与音效两条链互斥。
+/// `Off` 两者都停（原声直通）；只可能有一侧生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DspMode {
+    Off,
+    Eq,
+    Fx,
+}
+
+impl DspMode {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "eq" => Self::Eq,
+            "fx" => Self::Fx,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Eq => "eq",
+            Self::Fx => "fx",
+        }
+    }
+}
+
+/// 音效预设：一条 DSP 工具链的组合参数，而不是单纯拉 EQ 曲线。
+/// 约束（用户明确要求）：低频 ≤ +4dB、高频 ≤ +3dB，禁止纯混响（会糊），
+/// 优先用低音增强通道 / 立体声展宽 / 多段动态塑形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FxPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// 效果说明（选中后展示给用户）
+    pub description: &'static str,
+    /// 低音增强（dB，0~4）
+    pub bass: f32,
+    /// 立体声展宽（0~1）
+    pub width: f32,
+    /// 混响量（0~0.35，避免糊）
+    pub reverb: f32,
+    /// 中频人声突出（dB，作用于 1k/2k 段）
+    pub presence: f32,
+}
+
+impl FxPreset {
+    pub const OFF: FxPreset = FxPreset {
+        key: "off",
+        label: "关闭",
+        description: "原声直通，不施加任何音效处理",
+        bass: 0.0,
+        width: 0.0,
+        reverb: 0.0,
+        presence: 0.0,
+    };
+
+    /// 内置预设（精选 + 空间/场景），每条都遵守幅度约束。
+    pub const ALL: &'static [FxPreset] = &[
+        FxPreset::OFF,
+        FxPreset {
+            key: "smart",
+            label: "智能音效",
+            description: "轻微展宽 + 低音补偿，通用场景自动适配，不改变整体音量",
+            bass: 1.5,
+            width: 0.18,
+            reverb: 0.04,
+            presence: 0.6,
+        },
+        FxPreset {
+            key: "bass",
+            label: "超重低音",
+            description: "独立低音通道提升 90Hz 以下能量，中频保持干净，人声不发闷",
+            bass: 4.0,
+            width: 0.12,
+            reverb: 0.0,
+            presence: -0.4,
+        },
+        FxPreset {
+            key: "surround",
+            label: "全景环绕",
+            description: "强立体声展宽配合少量空间残响，营造包围感，适合耳机",
+            bass: 1.2,
+            width: 0.62,
+            reverb: 0.16,
+            presence: 0.2,
+        },
+        FxPreset {
+            key: "stage",
+            label: "现场律动",
+            description: "中等混响模拟小型现场，低音与中频同步抬升，节奏更鲜明",
+            bass: 2.4,
+            width: 0.34,
+            reverb: 0.22,
+            presence: 1.2,
+        },
+        FxPreset {
+            key: "vocal",
+            label: "清澈人声",
+            description: "中频人声突出 + 高频轻提，压低浑浊低频，适合流行与人声",
+            bass: 0.8,
+            width: 0.20,
+            reverb: 0.06,
+            presence: 2.6,
+        },
+        FxPreset {
+            key: "outdoor",
+            label: "外放环绕",
+            description: "展宽 + 适当残响补偿外放声场的单薄感，小音量下依然饱满",
+            bass: 2.0,
+            width: 0.48,
+            reverb: 0.20,
+            presence: 0.8,
+        },
+        FxPreset {
+            key: "hall",
+            label: "虚拟音乐厅",
+            description: "较长混响模拟音乐厅空间，配合温和展宽，适合古典与器乐",
+            bass: 1.0,
+            width: 0.40,
+            reverb: 0.32,
+            presence: 0.4,
+        },
+    ];
+
+    pub fn parse(value: &str) -> FxPreset {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|preset| preset.key == value)
+            .unwrap_or(FxPreset::OFF)
+    }
+
+    /// 预设用于中频塑形的 EQ 增益（仅 1k/2k 两段），幅度受限。
+    pub fn fx_gains(self) -> [f32; 10] {
+        let mut gains = [0.0; 10];
+        // 中频突出：1k(段5) 与 2k(段6)，上限 +3dB 约束
+        gains[5] = self.presence.clamp(-3.0, 3.0);
+        gains[6] = self.presence.clamp(-3.0, 3.0) * 0.7;
+        gains
+    }
+}
+
 /// 均衡器预设。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
@@ -29,10 +172,15 @@ pub enum Preset {
     Bass,
     Classical,
     Electronic,
+    Dance,
+    Blues,
+    Jazz,
+    Slow,
+    Country,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 7] = [
+    pub const ALL: [Preset; 12] = [
         Preset::Flat,
         Preset::Pop,
         Preset::Rock,
@@ -40,6 +188,11 @@ impl Preset {
         Preset::Bass,
         Preset::Classical,
         Preset::Electronic,
+        Preset::Dance,
+        Preset::Blues,
+        Preset::Jazz,
+        Preset::Slow,
+        Preset::Country,
     ];
 
     pub fn key(self) -> &'static str {
@@ -51,6 +204,11 @@ impl Preset {
             Preset::Bass => "bass",
             Preset::Classical => "classical",
             Preset::Electronic => "electronic",
+            Preset::Dance => "dance",
+            Preset::Blues => "blues",
+            Preset::Jazz => "jazz",
+            Preset::Slow => "slow",
+            Preset::Country => "country",
         }
     }
 
@@ -62,6 +220,11 @@ impl Preset {
             "bass" => Preset::Bass,
             "classical" => Preset::Classical,
             "electronic" => Preset::Electronic,
+            "dance" => Preset::Dance,
+            "blues" => Preset::Blues,
+            "jazz" => Preset::Jazz,
+            "slow" => Preset::Slow,
+            "country" => Preset::Country,
             _ => Preset::Flat,
         }
     }
@@ -74,7 +237,12 @@ impl Preset {
             Preset::Vocal => "人声",
             Preset::Bass => "低音增强",
             Preset::Classical => "古典",
-            Preset::Electronic => "电子",
+            Preset::Electronic => "电子乐",
+            Preset::Dance => "舞曲",
+            Preset::Blues => "蓝调",
+            Preset::Jazz => "爵士",
+            Preset::Slow => "慢歌",
+            Preset::Country => "乡村",
         }
     }
 
@@ -88,6 +256,11 @@ impl Preset {
             Preset::Bass => [6.0, 5.2, 3.6, 1.4, -0.8, -1.6, -1.2, -0.4, 0.4, 0.8],
             Preset::Classical => [1.0, 0.6, 0.2, 0.0, 0.0, -0.4, -0.8, -1.0, -0.6, -0.2],
             Preset::Electronic => [5.0, 4.2, 2.4, 0.6, -1.0, 0.4, 1.8, 3.2, 4.0, 3.6],
+            Preset::Dance => [4.5, 3.0, 1.2, -0.4, -0.8, 0.4, 1.6, 2.8, 3.4, 2.6],
+            Preset::Blues => [2.0, 1.4, 0.4, 0.2, -0.6, -0.4, 0.6, 1.4, 1.8, 1.2],
+            Preset::Jazz => [1.2, 0.8, 0.2, 0.6, 1.0, 1.2, 1.6, 1.2, 0.8, 0.4],
+            Preset::Slow => [-1.0, -0.6, 0.0, 0.6, 1.2, 1.4, 1.0, 0.4, -0.2, -0.6],
+            Preset::Country => [2.4, 1.8, 0.8, 0.2, -0.2, 0.4, 1.2, 1.8, 2.0, 1.4],
         }
     }
 }
@@ -106,6 +279,12 @@ pub struct EqSettings {
     pub reverb: f32,
     /// 立体声展宽（0~1）：中置/侧向处理，0 为直通，1 为最大展宽
     pub stereo_width: f32,
+    /// DSP 工作模式：均衡器 / 音效互斥，Off 为原声直通
+    pub dsp_mode: DspMode,
+    /// 音效预设（FX 模式下生效）
+    pub fx: FxPreset,
+    /// 自动增益补偿：开启后按均衡净增益反向补偿前置增益，防止削波
+    pub auto_gain: bool,
     pub version: u64,
 }
 
@@ -119,6 +298,9 @@ impl Default for EqSettings {
             bass_boost: 0.0,
             reverb: 0.0,
             stereo_width: 0.0,
+            dsp_mode: DspMode::Off,
+            fx: FxPreset::OFF,
+            auto_gain: true,
             version: 1,
         }
     }
@@ -160,11 +342,88 @@ impl EqSettings {
         self.version += 1;
     }
 
+    /// 切到均衡器：关闭音效链（互斥），自动开 EQ 开关。
+    pub fn switch_to_eq(&mut self) {
+        self.dsp_mode = DspMode::Eq;
+        self.fx = FxPreset::OFF;
+        self.enabled = true;
+        self.version += 1;
+    }
+
+    /// 切到音效：关闭均衡器（互斥）。
+    pub fn switch_to_fx(&mut self, preset: FxPreset) {
+        self.dsp_mode = DspMode::Fx;
+        self.enabled = false;
+        self.fx = preset;
+        self.version += 1;
+    }
+
+    /// 切换到原声直通：两条链都停。
+    pub fn switch_off(&mut self) {
+        self.dsp_mode = DspMode::Off;
+        self.enabled = false;
+        self.fx = FxPreset::OFF;
+        self.version += 1;
+    }
+
+    /// 当前 FX 模式下低音增强的有效值（dB）。EQ 模式下用手动值，Off 为 0。
+    /// 这条统一入口修复「旁路联动」：关掉一条链时另一条不会残留。
+    pub fn effective_bass(&self) -> f32 {
+        match self.dsp_mode {
+            DspMode::Fx => self.fx.bass,
+            DspMode::Eq => self.bass_boost,
+            DspMode::Off => 0.0,
+        }
+    }
+
+    pub fn effective_width(&self) -> f32 {
+        match self.dsp_mode {
+            DspMode::Fx => self.fx.width,
+            DspMode::Eq => self.stereo_width,
+            DspMode::Off => 0.0,
+        }
+    }
+
+    pub fn effective_reverb(&self) -> f32 {
+        match self.dsp_mode {
+            DspMode::Fx => self.fx.reverb,
+            DspMode::Eq => self.reverb,
+            DspMode::Off => 0.0,
+        }
+    }
+
+    /// 均衡器实际生效的频段增益：EQ 模式用手动曲线，FX 模式用预设中频塑形，Off 全 0。
+    pub fn effective_gains(&self) -> [f32; 10] {
+        match self.dsp_mode {
+            DspMode::Eq if self.enabled => self.gains,
+            DspMode::Fx => self.fx.fx_gains(),
+            DspMode::Off | DspMode::Eq => [0.0; 10],
+        }
+    }
+
+    /// 自动增益补偿：按正增益频段的能量反推前置增益衰减，避免叠加后削波。
+    /// 只补偿正增益（提升），负增益不会让信号变小到需要补回来。
+    pub fn compensated_preamp_db(&self) -> f32 {
+        let base = self.preamp;
+        if !self.auto_gain {
+            return base;
+        }
+        let gains = self.effective_gains();
+        let boost_energy: f32 = gains
+            .iter()
+            .filter(|gain| **gain > 0.0)
+            .map(|gain| gain / 12.0)
+            .sum();
+        // 每段最多贡献 1dB 衰减，累计上限 -6dB，避免过度压低音量。
+        base - (boost_energy * 2.0).min(6.0)
+    }
+
     fn preamp_factor(&self) -> f32 {
-        if self.enabled {
-            10f32.powf(self.preamp / 20.0)
-        } else {
+        // FX 模式也要走前置增益（含补偿），EQ/Off 同逻辑；effective_gains 决定是否有滤波。
+        if self.dsp_mode == DspMode::Off {
             1.0
+        } else {
+            10f32.powf(self.compensated_preamp_db() / 20.0)
         }
     }
 }
@@ -290,16 +549,14 @@ where
     fn rebuild(&mut self, settings: &EqSettings) {
         self.version = settings.version;
         self.preamp = settings.preamp_factor();
-        // 关闭或全部频段归零且无前置增益时，输出与输入完全相同，直接走直通分支。
-        self.bypass = !settings.enabled
-            || (settings.gains.iter().all(|gain| *gain == 0.0) && settings.preamp.abs() < 0.01);
+        // Off 模式或曲线全平且前置增益为 0 时走直通；FX 模式即使曲线平坦也要保留前置补偿。
+        let gains = settings.effective_gains();
+        let has_gain = gains.iter().any(|gain| gain.abs() > 0.01);
+        self.bypass = settings.dsp_mode == DspMode::Off
+            || (!has_gain && settings.compensated_preamp_db().abs() < 0.01);
         for channel in &mut self.filters {
             for (band, filter) in channel.iter_mut().enumerate() {
-                let gain = if settings.enabled {
-                    settings.gains[band]
-                } else {
-                    0.0
-                };
+                let gain = gains[band];
                 filter.set_peaking(self.sample_rate, BANDS[band], QS[band], gain);
                 // 参数切换时清空历史状态，避免从直通切回滤波的瞬间残留拖音。
                 filter.x1 = 0.0;
@@ -338,11 +595,12 @@ where
         self.counter += 1;
         let channel = self.channel;
         self.channel = (self.channel + 1) % self.channels.max(1) as usize;
-        if self.bypass {
-            return Some(sample);
-        }
+        // bypass 只跳过频段滤波；前置增益（含自动补偿）与软限幅始终施加，
+        // 这样 FX 模式即使曲线平坦，增益补偿仍然有效，且任何链都不会削波。
         let mut value = sample * self.preamp;
-        if let Some(filters) = self.filters.get_mut(channel) {
+        if !self.bypass
+            && let Some(filters) = self.filters.get_mut(channel)
+        {
             for filter in filters.iter_mut() {
                 value = filter.process(value);
             }
@@ -431,7 +689,7 @@ where
 
     fn rebuild(&mut self, settings: &EqSettings) {
         self.version = settings.version;
-        self.gain = settings.bass_boost.clamp(0.0, 12.0);
+        self.gain = settings.effective_bass().clamp(0.0, 12.0);
         self.bypass = self.gain.abs() < 0.05;
         for filter in &mut self.filters {
             filter.set_low_shelf(self.sample_rate, 90.0, self.gain);
@@ -661,7 +919,7 @@ where
 
     fn rebuild(&mut self, settings: &EqSettings) {
         self.version = settings.version;
-        self.mix = settings.reverb.clamp(0.0, 1.0);
+        self.mix = settings.effective_reverb().clamp(0.0, 1.0);
         self.bypass = self.mix < 0.001;
         if self.bypass {
             for channel in &mut self.channels_dsp {
@@ -781,13 +1039,17 @@ impl EffectId {
 
     /// 当前参数下这一级是否真正工作（供设置页显示状态）。
     pub fn active(self, settings: &EqSettings) -> bool {
+        if settings.dsp_mode == DspMode::Off {
+            return false;
+        }
         match self {
-            EffectId::Equalizer => {
-                settings.enabled && settings.gains.iter().any(|gain| gain.abs() > 0.01)
-            }
-            EffectId::BassBoost => settings.bass_boost > 0.05,
-            EffectId::Reverb => settings.reverb > 0.01,
-            EffectId::StereoWiden => settings.stereo_width > 0.01,
+            EffectId::Equalizer => settings
+                .effective_gains()
+                .iter()
+                .any(|gain| gain.abs() > 0.01),
+            EffectId::BassBoost => settings.effective_bass() > 0.05,
+            EffectId::Reverb => settings.effective_reverb() > 0.01,
+            EffectId::StereoWiden => settings.effective_width() > 0.01,
         }
     }
 }
@@ -834,7 +1096,7 @@ where
             return;
         };
         if settings.version != self.version {
-            self.width = settings.stereo_width.clamp(0.0, 1.0);
+            self.width = settings.effective_width().clamp(0.0, 1.0);
             self.version = settings.version;
         }
     }
@@ -995,7 +1257,7 @@ mod tests {
         let mut settings = EqSettings::default();
         let stages = EffectChain::<rodio::source::SineWave>::stages(&settings);
         assert!(stages.iter().all(|(_, active)| !*active));
-        settings.enabled = true;
+        settings.switch_to_eq();
         settings.set_band(1, 4.0);
         settings.set_bass_boost(6.0);
         settings.set_reverb(0.5);
@@ -1011,6 +1273,8 @@ mod tests {
             gains,
             ..Default::default()
         };
+        // 新互斥模型：启用均衡器即进入 EQ 模式，否则原声直通。
+        eq.dsp_mode = if enabled { DspMode::Eq } else { DspMode::Off };
         eq.version += 1;
         Arc::new(RwLock::new(eq))
     }
@@ -1088,6 +1352,71 @@ mod tests {
     }
 
     #[test]
+    fn fx_presets_round_trip_and_obey_amplitude_limits() {
+        for preset in FxPreset::ALL {
+            assert_eq!(FxPreset::parse(preset.key), *preset);
+            assert!((0.0..=4.0).contains(&preset.bass), "低频须 ≤ +4dB");
+            assert!((0.0..=1.0).contains(&preset.width));
+            assert!((0.0..=0.35).contains(&preset.reverb), "混响不可过糊");
+            for gain in preset.fx_gains() {
+                assert!(gain.abs() <= 3.0 + f32::EPSILON, "高频/中频须 ≤ +3dB");
+            }
+        }
+        assert_eq!(FxPreset::parse("nope"), FxPreset::OFF);
+    }
+
+    #[test]
+    fn dsp_modes_are_mutually_exclusive() {
+        let mut eq = EqSettings::default();
+        eq.switch_to_eq();
+        assert_eq!(eq.dsp_mode, DspMode::Eq);
+        assert!(eq.enabled, "切到 EQ 时均衡器链开启");
+        assert_eq!(eq.fx, FxPreset::OFF, "切到 EQ 时音效侧必须关闭");
+
+        // 切到 FX：EQ 侧的 enabled 与手动增益都不再生效。
+        eq.set_band(0, 12.0);
+        eq.switch_to_fx(FxPreset::ALL[2]);
+        assert_eq!(eq.dsp_mode, DspMode::Fx);
+        assert_eq!(eq.fx.bass, 4.0);
+        assert_eq!(
+            eq.effective_gains(),
+            FxPreset::ALL[2].fx_gains(),
+            "FX 模式只走预设曲线"
+        );
+        assert_eq!(
+            eq.effective_bass(),
+            4.0,
+            "FX 模式低音走预设，与手动 EQ 值无关"
+        );
+
+        // 关闭后所有链都直通，无残留。
+        eq.switch_off();
+        assert_eq!(eq.dsp_mode, DspMode::Off);
+        assert_eq!(eq.effective_bass(), 0.0);
+        assert_eq!(eq.effective_reverb(), 0.0);
+        assert_eq!(eq.effective_width(), 0.0);
+        assert_eq!(eq.effective_gains(), [0.0; 10]);
+    }
+
+    #[test]
+    fn auto_gain_compensates_positive_boost() {
+        let mut eq = EqSettings::default();
+        eq.switch_to_eq();
+        for gain in eq.gains.iter_mut() {
+            *gain = 6.0;
+        }
+        let compensated = eq.compensated_preamp_db();
+        assert!(compensated < 0.0, "正增益应触发衰减补偿：{compensated}");
+        assert!(compensated >= -6.0, "补偿不应超过 -6dB");
+        eq.auto_gain = false;
+        assert_eq!(
+            eq.compensated_preamp_db(),
+            eq.preamp,
+            "关闭补偿后回落原前置增益"
+        );
+    }
+
+    #[test]
     fn soft_clip_keeps_output_bounded() {
         assert!(soft_clip(0.5).abs() < 0.51);
         assert!(soft_clip(4.0).abs() <= 1.0);
@@ -1144,6 +1473,7 @@ mod tests {
     fn bass_boost_lifts_low_frequency() {
         fn peak(freq: f32, boost: f32) -> f32 {
             let mut eq = EqSettings::default();
+            eq.dsp_mode = DspMode::Eq;
             eq.set_bass_boost(boost);
             let settings = Arc::new(RwLock::new(eq));
             let source = rodio::source::SineWave::new(freq)
@@ -1192,6 +1522,7 @@ mod tests {
     fn reverb_mix_changes_output_and_stays_bounded() {
         fn render(mix: f32) -> Vec<f32> {
             let mut eq = EqSettings::default();
+            eq.dsp_mode = DspMode::Eq;
             eq.set_reverb(mix);
             let settings = Arc::new(RwLock::new(eq));
             let source = rodio::source::SineWave::new(440.0)

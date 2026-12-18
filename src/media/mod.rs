@@ -3,6 +3,7 @@
 //! 只处理「文件与字节」，不涉及窗口与网络；在线匹配得到的资产由应用层写回此处。
 
 pub(crate) mod analysis;
+pub(crate) mod apo;
 pub(crate) mod artifacts;
 pub(crate) mod audio;
 pub(crate) mod cover;

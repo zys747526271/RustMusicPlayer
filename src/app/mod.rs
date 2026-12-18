@@ -33,7 +33,7 @@ const JUMP_RECALC: usize = 10;
 use crate::audio::AudioEngine;
 use crate::config::Config;
 use crate::cover::{CoverCache, DominantColors, ThemeColors};
-use crate::effects::{EqSettings, Preset};
+use crate::effects::{DspMode, EqSettings, FxPreset, Preset};
 use crate::icons::{self, Icon};
 use crate::library::{self, ImportMode, Track};
 use crate::lyrics;
@@ -360,8 +360,10 @@ pub struct MusicApp {
     playlist_selection: BTreeSet<usize>,
     /// 设置页当前分类（音乐库 / 外观 / 播放 / 音效 / 歌词 / 在线 / 关于）
     settings_tab: usize,
-    /// 均衡器
+    /// 均衡器 / 音效参数
     eq: EqSettings,
+    /// 音效面板当前 Tab：false=音效预设，true=均衡器
+    eq_tab_eq: bool,
     /// 待确认的破坏性操作
     confirm: Option<Confirm>,
 }
@@ -427,6 +429,9 @@ impl MusicApp {
             bass_boost: config.bass_boost,
             reverb: config.reverb_mix,
             stereo_width: config.stereo_width,
+            dsp_mode: DspMode::parse(&config.dsp_mode),
+            fx: FxPreset::parse(&config.fx_preset),
+            auto_gain: config.auto_gain,
             version: 2,
         };
         eq.version += 1;
@@ -592,6 +597,7 @@ impl MusicApp {
             playlist_batch: false,
             playlist_selection: BTreeSet::new(),
             settings_tab: 0,
+            eq_tab_eq: eq.dsp_mode == DspMode::Eq,
             eq,
             confirm: None,
         };
@@ -2044,6 +2050,9 @@ impl MusicApp {
         self.config.bass_boost = self.eq.bass_boost;
         self.config.reverb_mix = self.eq.reverb;
         self.config.stereo_width = self.eq.stereo_width;
+        self.config.dsp_mode = self.eq.dsp_mode.key().to_string();
+        self.config.fx_preset = self.eq.fx.key.to_string();
+        self.config.auto_gain = self.eq.auto_gain;
         self.request_config_save();
         if let Some(engine) = self.audio.as_mut() {
             engine.set_eq(&self.eq);
@@ -2053,7 +2062,41 @@ impl MusicApp {
     fn set_eq_preset(&mut self, preset: Preset) {
         self.eq.apply_preset(preset);
         if preset != Preset::Flat {
-            self.eq.enabled = true;
+            self.eq.switch_to_eq();
+        }
+        self.push_eq();
+    }
+
+    /// 切换音效面板 Tab。均衡器与音效互斥，切换时提示用户另一侧已关闭。
+    fn set_eq_tab(&mut self, to_eq: bool) {
+        if self.eq_tab_eq == to_eq {
+            return;
+        }
+        self.eq_tab_eq = to_eq;
+        if to_eq {
+            let had_fx = self.eq.dsp_mode == DspMode::Fx;
+            self.eq.switch_to_eq();
+            if had_fx {
+                self.notify("已关闭音效，切换到均衡器（两者互斥）");
+            }
+        } else {
+            let had_eq = self.eq.dsp_mode == DspMode::Eq;
+            self.eq.switch_to_fx(self.eq.fx);
+            if had_eq {
+                self.notify("已关闭均衡器，切换到音效（两者互斥）");
+            }
+        }
+        self.push_eq();
+    }
+
+    /// 选择一个音效预设（FX 模式）。点「关闭」回到原声直通。
+    fn set_fx_preset(&mut self, preset: FxPreset) {
+        if preset == FxPreset::OFF {
+            self.eq.switch_off();
+            self.notify("音效已关闭，恢复原声");
+        } else {
+            self.eq.switch_to_fx(preset);
+            self.notify(format!("音效：{}", preset.label));
         }
         self.push_eq();
     }
@@ -2649,7 +2692,48 @@ impl MusicApp {
 
     /// 导入文件或目录：复制进曲库（按专辑分文件夹）或登记为链接。
     /// 启动后台导入：复制 / MD5 / 嵌入 / 重扫全部在工作线程做，UI 只显示进度。
+    /// 导入 Equalizer APO 预设：把峰值滤波映射到十段均衡器，切换为自定义 EQ。
+    fn apply_apo_file(&mut self, path: &std::path::Path) {
+        let text = match crate::text::read_file(path) {
+            Some(text) => text,
+            None => {
+                self.notify("无法读取 APO 预设文件");
+                return;
+            }
+        };
+        let Some(preset) = crate::apo::parse(&text) else {
+            self.notify("APO 预设里没有可识别的滤波配置");
+            return;
+        };
+        self.eq.gains = preset.gains;
+        self.eq.preamp = preset.preamp;
+        self.eq.preset = Preset::Flat;
+        self.eq.switch_to_eq();
+        self.eq_tab_eq = true;
+        self.push_eq();
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("APO");
+        self.notify(format!("已导入 APO 预设：{name}"));
+    }
+
     fn import_paths(&mut self, paths: &[PathBuf]) {
+        // APO 音效预设文件（.apo / 以 .txt 结尾且能解析出滤波）走音效导入，不入库。
+        let mut music_paths = Vec::new();
+        for path in paths {
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "apo" {
+                self.apply_apo_file(path);
+            } else {
+                music_paths.push(path.clone());
+            }
+        }
+        if music_paths.is_empty() {
+            return;
+        }
+        let paths = music_paths;
         if self.bg_library.is_some() {
             self.notify("正在处理上一批曲库任务，请稍候");
             return;

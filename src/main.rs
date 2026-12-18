@@ -18,7 +18,7 @@ pub(crate) use core::{
     word_lyrics,
 };
 #[allow(unused_imports)]
-pub(crate) use media::{artifacts, audio, cover, effects, embed, md5, smtc};
+pub(crate) use media::{apo, artifacts, audio, cover, effects, embed, md5, smtc};
 #[allow(unused_imports)]
 pub(crate) use net::online;
 #[allow(unused_imports)]

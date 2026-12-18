@@ -728,34 +728,20 @@ impl MusicApp {
             card_heading(
                 ui,
                 p,
-                "音效",
-                "十段均衡器 + 低音增强 + 混响（RBJ 公开公式与 Schroeder 网络），实时生效，不改动音频文件",
+                "音效与均衡器",
+                "音效（DSP 预设）与均衡器（十段）互斥，切换自动关闭另一侧；实时生效，不改动音频文件",
             );
             ui.add_space(10.0);
-            let mut enabled = self.eq.enabled;
-            if switch_row(
-                ui,
-                "启用均衡器",
-                "关闭后所有频段直通，效果等同原声",
-                enabled,
-                p,
-                accent,
-            ) {
-                enabled = !enabled;
-                self.eq.enabled = enabled;
-                self.push_eq();
-            }
 
-            ui.add_space(12.0);
+            // 双 Tab：音效 / 均衡器，二者互斥。
+            let tab_w = (width - 42.0) / 2.0;
             ui.horizontal(|ui| {
-                let active = self.eq.preset;
-                for preset in Preset::ALL {
-                    let selected = active == preset && self.eq.enabled;
-                    let label_w = 11.0 * preset.label().chars().count() as f32 + 22.0;
+                for (label, is_eq) in [("音效", false), ("均衡器", true)] {
+                    let selected = self.eq_tab_eq == is_eq;
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(label_w, 28.0), Sense::click());
+                        ui.allocate_exact_size(vec2(tab_w, 30.0), Sense::click());
                     let bg = if selected {
-                        theme::with_opacity(accent, 0.16)
+                        theme::with_opacity(accent, 0.15)
                     } else if response.hovered() {
                         p.card_hover
                     } else {
@@ -766,16 +752,161 @@ impl MusicApp {
                         ui.painter(),
                         ui,
                         rect,
-                        preset.label(),
-                        11.0,
+                        label,
+                        12.0,
                         if selected { accent } else { p.text_muted },
                     );
                     response.clone().on_hover_cursor(CursorIcon::PointingHand);
                     if response.clicked() {
-                        self.set_eq_preset(preset);
+                        self.set_eq_tab(is_eq);
                     }
                 }
             });
+            ui.add_space(12.0);
+
+            if !self.eq_tab_eq {
+                // ---------- 音效 Tab：DSP 预设（非拉 EQ），附效果说明 ----------
+                let active_fx = self.eq.fx;
+                let cols = 3;
+                let gap = 8.0;
+                let cell_w = (width - 40.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+                for row in FxPreset::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for preset in row {
+                            let selected = self.eq.dsp_mode == DspMode::Fx
+                                && active_fx == *preset
+                                && preset != &FxPreset::OFF;
+                            let is_off = preset == &FxPreset::OFF;
+                            let shown_off = self.eq.dsp_mode != DspMode::Fx && is_off;
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(cell_w, 34.0), Sense::click());
+                            let bg = if selected || shown_off {
+                                theme::with_opacity(accent, 0.15)
+                            } else if response.hovered() {
+                                p.card_hover
+                            } else {
+                                p.card
+                            };
+                            ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
+                            if selected || shown_off {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    theme::RADIUS_SM,
+                                    egui::Stroke::new(1.0, accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            theme::text_center(
+                                ui.painter(),
+                                ui,
+                                rect,
+                                preset.label,
+                                11.0,
+                                if selected || shown_off {
+                                    accent
+                                } else {
+                                    p.text
+                                },
+                            );
+                            response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                            if response.clicked() {
+                                self.set_fx_preset(*preset);
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+
+                // 当前预设说明：让用户知道这个音效到底做了什么。
+                ui.add_space(6.0);
+                let desc = if self.eq.dsp_mode == DspMode::Fx {
+                    active_fx.description
+                } else {
+                    FxPreset::OFF.description
+                };
+                ui.label(theme::rich(desc, 10.4, p.text_dim));
+
+                ui.add_space(10.0);
+                let mut auto_gain = self.eq.auto_gain;
+                if switch_row(
+                    ui,
+                    "自动增益补偿",
+                    "按净增益反向补偿前置增益，叠加音效后也不削波、不爆音",
+                    auto_gain,
+                    p,
+                    accent,
+                ) {
+                    auto_gain = !auto_gain;
+                    self.eq.auto_gain = auto_gain;
+                    self.eq.version += 1;
+                    self.push_eq();
+                }
+                ui.add_space(6.0);
+                ui.label(theme::rich(
+                    "导入自定义预设：把 Equalizer APO 的 .apo 文件拖入窗口即可（自动映射为十段曲线）",
+                    10.0,
+                    p.text_dim,
+                ));
+                return;
+            }
+
+            // ---------- 均衡器 Tab：十段 EQ + 附加音效 + 防爆音 ----------
+            let mut enabled = self.eq.enabled;
+            if switch_row(
+                ui,
+                "启用均衡器",
+                "关闭后所有频段直通，效果等同原声",
+                enabled,
+                p,
+                accent,
+            ) {
+                enabled = !enabled;
+                if enabled {
+                    self.eq.switch_to_eq();
+                } else {
+                    self.eq.switch_off();
+                    self.eq_tab_eq = true;
+                }
+                self.push_eq();
+            }
+
+            ui.add_space(12.0);
+            let active = self.eq.preset;
+            let preset_cols = 6;
+            let preset_gap = 6.0;
+            let preset_w =
+                (width - 40.0 - preset_gap * (preset_cols as f32 - 1.0)) / preset_cols as f32;
+            for row in Preset::ALL.chunks(preset_cols) {
+                ui.horizontal(|ui| {
+                    for preset in row {
+                        let selected =
+                            active == *preset && self.eq.enabled && self.eq.dsp_mode == DspMode::Eq;
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(preset_w, 28.0), Sense::click());
+                        let bg = if selected {
+                            theme::with_opacity(accent, 0.16)
+                        } else if response.hovered() {
+                            p.card_hover
+                        } else {
+                            p.card
+                        };
+                        ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
+                        theme::text_center(
+                            ui.painter(),
+                            ui,
+                            rect,
+                            preset.label(),
+                            11.0,
+                            if selected { accent } else { p.text_muted },
+                        );
+                        response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                        if response.clicked() {
+                            self.set_eq_preset(*preset);
+                        }
+                    }
+                });
+                ui.add_space(preset_gap);
+            }
 
             ui.add_space(14.0);
             // 十段滑杆：两列排布，标签 + 数值
@@ -935,6 +1066,21 @@ impl MusicApp {
                     p.text_dim,
                 ));
             });
+            ui.add_space(8.0);
+            let mut auto_gain = self.eq.auto_gain;
+            if switch_row(
+                ui,
+                "自动增益补偿",
+                "按净增益反向补偿前置增益，配合软限幅防止放大后削波爆音",
+                auto_gain,
+                p,
+                accent,
+            ) {
+                auto_gain = !auto_gain;
+                self.eq.auto_gain = auto_gain;
+                self.eq.version += 1;
+                self.push_eq();
+            }
         });
     }
 

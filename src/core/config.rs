@@ -85,6 +85,15 @@ pub struct Config {
     /// 立体声展宽（0~1）
     #[serde(default)]
     pub stereo_width: f32,
+    /// DSP 工作模式：off / eq / fx（均衡器与音效互斥）
+    #[serde(default = "default_dsp_mode")]
+    pub dsp_mode: String,
+    /// 音效预设 key（FX 模式下生效）
+    #[serde(default = "default_fx_preset")]
+    pub fx_preset: String,
+    /// 自动增益补偿（防止叠加削波）
+    #[serde(default = "default_auto_gain")]
+    pub auto_gain: bool,
     /// 窗口最大化状态（无边框窗口自己记）
     #[serde(default)]
     pub maximized: bool,
@@ -177,6 +186,18 @@ fn default_eq_gains() -> Vec<f32> {
     vec![0.0; 10]
 }
 
+fn default_dsp_mode() -> String {
+    "off".to_string()
+}
+
+fn default_fx_preset() -> String {
+    "off".to_string()
+}
+
+fn default_auto_gain() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -209,6 +230,9 @@ impl Default for Config {
             bass_boost: 0.0,
             reverb_mix: 0.0,
             stereo_width: 0.0,
+            dsp_mode: default_dsp_mode(),
+            fx_preset: default_fx_preset(),
+            auto_gain: default_auto_gain(),
             maximized: false,
             lyric_base_color: String::new(),
             lyric_sing_color: String::new(),
