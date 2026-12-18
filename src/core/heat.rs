@@ -104,17 +104,40 @@ pub fn affinity_of(profile: &TasteProfile, fact: &TrackFact) -> f32 {
     artist.max(album).clamp(0.0, 1.0)
 }
 
-/// 热度权重：次数 / 时长 / 内容亲和。
+/// 热度权重：次数 / 时长 / 内容亲和 / 新近度。
 /// 次数与时长都做对数压缩，防止一首循环播放的歌长期霸榜。
-const W_COUNT: f32 = 0.45;
-const W_LISTENED: f32 = 0.35;
-const W_AFFINITY: f32 = 0.20;
+const W_COUNT: f32 = 0.40;
+const W_LISTENED: f32 = 0.30;
+const W_AFFINITY: f32 = 0.15;
+/// 新近度权重（30 天滚动窗口内线性衰减，越近越高）
+const W_RECENCY: f32 = 0.15;
+
+/// 新近度因子（0..1）：最近听过接近 1，30 天前的为 0，从未听过（last_play=0）为 0。
+/// `now` 为当前 Unix 秒。线性衰减，简单可复现。
+pub fn recency_of(last_play: i64, now: i64) -> f32 {
+    if last_play <= 0 || now <= last_play {
+        return if last_play > 0 && now <= last_play {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let age = (now - last_play) as f32;
+    (1.0 - age / WINDOW_SECS as f32).clamp(0.0, 1.0)
+}
 
 /// 计算单曲热度分（0..1）。
 ///
 /// `max_count` / `max_listened` 由同批次候选的峰值给出，用于组内归一化；
-/// `affinity` 是 [`affinity_of`] 的内容修正因子。
-pub fn heat_score(stats: &TrackStats, max_count: u32, max_listened: f32, affinity: f32) -> f32 {
+/// `affinity` 是 [`affinity_of`] 的内容修正因子；
+/// `recency` 是 [`recency_of`] 的新近度衰减，让近期听过的曲目在时间维度上占优。
+pub fn heat_score(
+    stats: &TrackStats,
+    max_count: u32,
+    max_listened: f32,
+    affinity: f32,
+    recency: f32,
+) -> f32 {
     let count = if max_count == 0 {
         0.0
     } else {
@@ -125,14 +148,17 @@ pub fn heat_score(stats: &TrackStats, max_count: u32, max_listened: f32, affinit
     } else {
         (1.0 + stats.listened.max(0.0)).ln() / (1.0 + max_listened).ln()
     };
-    let score = W_COUNT * count + W_LISTENED * listened + W_AFFINITY * affinity.clamp(0.0, 1.0);
+    let score = W_COUNT * count
+        + W_LISTENED * listened
+        + W_AFFINITY * affinity.clamp(0.0, 1.0)
+        + W_RECENCY * recency.clamp(0.0, 1.0);
     score.clamp(0.0, 1.0)
 }
 
 /// 推荐配方：不同功能对「熟悉 / 陌生」的配比不同。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recipe {
-    /// 每日推荐：偏探索，常听 1/3、冷门 2/3，引导试新
+    /// 每日推荐：新歌 / 老歌对半（常听 1/2、冷门 1/2），引导试新
     Daily,
     /// 猜你喜欢：偏利用，常听 1/2、冷门 1/2
     GuessLike,
@@ -144,16 +170,17 @@ impl Recipe {
     /// 常听组在结果中的占比
     pub fn familiar_ratio(self) -> f32 {
         match self {
-            Self::Daily => 1.0 / 3.0,
+            Self::Daily => 0.5,
             Self::GuessLike => 0.5,
             Self::AlsoListen => 0.8,
         }
     }
 
-    /// 常听组在候选中的切分点（按热度排序后前 1/3 算常听）
+    /// 常听组在候选中的切分点（按热度排序后的 fraction）。
+    /// 每日推荐与输出配比一致取 0.5，候选池和输出两端都对新歌/老歌对半。
     pub fn familiar_cut(self) -> f32 {
         match self {
-            Self::Daily | Self::GuessLike => 1.0 / 3.0,
+            Self::Daily | Self::GuessLike => 0.5,
             Self::AlsoListen => 0.5,
         }
     }
@@ -163,7 +190,8 @@ impl Recipe {
 pub type Ranked = Vec<(String, f32)>;
 
 /// 生成排序后的候选列表。分值相同时按 key 排，保证按自然日固定的推荐可复现。
-pub fn rank(facts: &[TrackFact], profile: &TasteProfile) -> Ranked {
+/// `now` 为当前 Unix 秒，用于 30 天新近度衰减。
+pub fn rank(facts: &[TrackFact], profile: &TasteProfile, now: i64) -> Ranked {
     let max_count = facts.iter().map(|fact| fact.stats.count).max().unwrap_or(0);
     let max_listened = facts
         .iter()
@@ -173,7 +201,8 @@ pub fn rank(facts: &[TrackFact], profile: &TasteProfile) -> Ranked {
         .iter()
         .map(|fact| {
             let affinity = affinity_of(profile, fact);
-            let score = heat_score(&fact.stats, max_count, max_listened, affinity);
+            let recency = recency_of(fact.stats.last_play, now);
+            let score = heat_score(&fact.stats, max_count, max_listened, affinity, recency);
             (fact.key.clone(), score)
         })
         .collect();
@@ -262,10 +291,33 @@ mod tests {
         let cold = fact("cold", "A", "X", 1, 60.0);
         let hot = fact("hot", "B", "Y", 100, 6000.0);
         let profile = build_taste(&[cold.clone(), hot.clone()]);
-        let ranked = rank(&[cold, hot], &profile);
+        let ranked = rank(&[cold, hot], &profile, 1_700_100_000);
         assert_eq!(ranked[0].0, "hot");
         // 分值归一化到 0..1
         assert!(ranked.iter().all(|(_, score)| (0.0..=1.0).contains(score)));
+    }
+
+    #[test]
+    fn recency_decays_over_thirty_day_window() {
+        let now = 1_700_000_000;
+        assert_eq!(recency_of(0, now), 0.0, "从未听过无新近度");
+        assert_eq!(recency_of(now, now), 1.0, "刚听过满分");
+        assert_eq!(recency_of(now - WINDOW_SECS, now), 0.0, "30 天前归零");
+        let mid = recency_of(now - WINDOW_SECS / 2, now);
+        assert!((mid - 0.5).abs() < 0.01, "15 天前约半分：{mid}");
+        assert!(recency_of(now - WINDOW_SECS - 10, now) == 0.0, "超窗不为负");
+    }
+
+    #[test]
+    fn recent_track_gets_recency_bonus() {
+        let now = 1_700_000_000;
+        let mut recent = fact("recent", "A", "X", 5, 500.0);
+        let mut stale = fact("stale", "B", "Y", 5, 500.0);
+        recent.stats.last_play = now - 3600; // 1 小时前
+        stale.stats.last_play = now - WINDOW_SECS; // 30 天前
+        let profile = build_taste(&[recent.clone(), stale.clone()]);
+        let ranked = rank(&[recent, stale], &profile, now);
+        assert_eq!(ranked[0].0, "recent", "同等统计下新近听过的应排前");
     }
 
     #[test]
@@ -282,7 +334,10 @@ mod tests {
 
     #[test]
     fn recipe_ratios_match_confirmed_spec() {
-        assert!((Recipe::Daily.familiar_ratio() - 1.0 / 3.0).abs() < f32::EPSILON);
+        assert!(
+            (Recipe::Daily.familiar_ratio() - 0.5).abs() < f32::EPSILON,
+            "每日推荐改为新歌/老歌对半"
+        );
         assert!((Recipe::GuessLike.familiar_ratio() - 0.5).abs() < f32::EPSILON);
         assert!((Recipe::AlsoListen.familiar_ratio() - 0.8).abs() < f32::EPSILON);
     }
@@ -292,15 +347,16 @@ mod tests {
         let ranked: Ranked = (0..12)
             .map(|i| (format!("t{i}"), 1.0 - i as f32 * 0.05))
             .collect();
-        // 12 首，前 4 首常听；每日推荐 6 首 → 常听 2、冷门 4
+        // 12 首，前 6 首常听（cut=0.5）；每日推荐 6 首 → 新歌/老歌对半，常听 3、冷门 3
         let daily = select(Recipe::Daily, &ranked, 6);
         assert_eq!(daily.len(), 6);
         assert_eq!(
             daily
                 .iter()
-                .filter(|k| ranked[..4].iter().any(|(r, _)| r == *k))
+                .filter(|k| ranked[..6].iter().any(|(r, _)| r == *k))
                 .count(),
-            2
+            3,
+            "每日推荐新歌/老歌对半"
         );
         // 常听组不够时从冷门补齐
         let also = select(Recipe::AlsoListen, &ranked, 10);

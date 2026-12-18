@@ -943,6 +943,7 @@ impl MusicApp {
         if let Some(snapshot) =
             crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
             && snapshot.day == today
+            && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
         {
             self.store.recommend_cache = snapshot.cache;
             self.store.save();
@@ -952,7 +953,8 @@ impl MusicApp {
             );
             return;
         }
-        let stats = self.store.stats_within_window(Store::now_secs());
+        let now = Store::now_secs();
+        let stats = self.store.stats_within_window(now);
         let labels: Vec<recommend::TrackLabel> = self
             .tracks
             .iter()
@@ -971,13 +973,13 @@ impl MusicApp {
             })
             .collect();
         let facts = recommend::assemble_facts(&labels, &stats);
-        let ctx = recommend::build_context(&facts);
+        let ctx = recommend::build_context(&facts, now);
         let cache = crate::store::RecommendCache {
             day: today.clone(),
             daily: recommend::daily(&ctx),
             guess_like: recommend::guess_like(&ctx, recommend::DAILY_COUNT),
             also_listen: recommend::also_listen(&ctx, recommend::DAILY_COUNT),
-            new_songs: recommend::new_songs(&facts, recommend::DAILY_COUNT),
+            new_songs: recommend::new_songs(&facts, recommend::DAILY_COUNT, now),
             most_played: recommend::most_played(&ctx),
         };
         self.store.recommend_cache = cache;
@@ -988,6 +990,7 @@ impl MusicApp {
             &crate::cache::RecommendSnapshot {
                 day: today,
                 cache: self.store.recommend_cache.clone(),
+                recipe_version: crate::cache::RECOMMEND_RECIPE_VERSION,
             },
         );
         tracing::info!(

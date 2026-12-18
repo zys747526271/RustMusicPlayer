@@ -136,8 +136,8 @@ impl MusicApp {
             });
     }
 
-    /// 今日推荐三卡：猜你喜欢为大卡（左），每日推荐 / 新歌推荐为两张小卡（右）。
-    /// 结构参考主流音乐首页：大卡铺满左半，右侧两张小卡上下排列。
+    /// 今日推荐三卡：QQ 音乐式一行横排——猜你喜欢大卡（左）+ 每日推荐 / 新歌推荐正方形卡（右）。
+    /// 右侧暂放两张方卡，后续扩展位留白；大卡宽度设上限，避免过宽显空。
     fn draw_feature_cards(
         &mut self,
         ui: &mut egui::Ui,
@@ -149,24 +149,25 @@ impl MusicApp {
         new_songs: &[String],
     ) {
         let gap = 12.0;
-        let big_w = (width - gap) * 0.56;
-        let small_w = width - gap - big_w;
         let total_h = 196.0;
+        // 右侧方卡边长 = 行高（正方形），两张并排；大卡占剩余宽度但设上限（约 2.7 倍行高）。
+        let square = total_h;
+        let max_big = total_h * 2.7;
+        let big_w = (width - gap * 3.0 - square * 2.0).clamp(total_h * 1.6, max_big);
         let (row, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
 
         // 大卡：猜你喜欢（时段问候 + 黑胶胶片 + 协调渐变 + 一键接力播放）
         let big = Rect::from_min_size(row.min, vec2(big_w, total_h));
         self.draw_guess_card(ui, big, guess, p, accent);
 
-        // 右侧两张小卡
-        let small_h = (total_h - gap) / 2.0;
-        let top = Rect::from_min_size(
+        // 右侧两张正方形卡（封面铺满 + 底部标题条）
+        let daily_rect = Rect::from_min_size(
             pos2(row.min.x + big_w + gap, row.min.y),
-            vec2(small_w, small_h),
+            Vec2::splat(square),
         );
         self.draw_feature_card(
             ui,
-            top,
+            daily_rect,
             "每日推荐",
             "每天 20 首 · 试新",
             &daily,
@@ -175,15 +176,15 @@ impl MusicApp {
             accent,
             "card_daily",
         );
-        let bottom = Rect::from_min_size(
-            pos2(row.min.x + big_w + gap, row.min.y + small_h + gap),
-            vec2(small_w, small_h),
+        let new_rect = Rect::from_min_size(
+            pos2(row.min.x + big_w + gap * 2.0 + square, row.min.y),
+            Vec2::splat(square),
         );
         self.draw_feature_card(
             ui,
-            bottom,
+            new_rect,
             "新歌推荐",
-            "最近没听过的曲目",
+            "没听过 / 久未听的歌",
             &new_songs,
             RecommendKind::NewSongs,
             p,
@@ -257,6 +258,20 @@ impl MusicApp {
             );
         }
 
+        // 模块标签：卡内显式标注「猜你想听」（对照 QQ 音乐大卡的模块名）。
+        let tag = Rect::from_min_size(
+            pos2(rect.left() + 16.0, rect.top() + 12.0),
+            vec2(rect.width() * 0.5, 18.0),
+        );
+        theme::text_in(
+            ui.painter(),
+            ui,
+            tag,
+            "猜你想听",
+            12.0,
+            Color32::from_rgb(90, 96, 112),
+        );
+
         // 左侧文案：问候大标题 + 应景短句，深色文字保证浅色渐变上可读。
         let text_color = Color32::from_rgb(28, 30, 40);
         let sub_color = Color32::from_rgb(58, 62, 76);
@@ -264,19 +279,19 @@ impl MusicApp {
             ui.painter(),
             ui,
             Rect::from_min_size(
-                pos2(rect.left() + 16.0, rect.top() + 24.0),
-                vec2(rect.width() * 0.48, 34.0),
+                pos2(rect.left() + 16.0, rect.top() + 32.0),
+                vec2(rect.width() * 0.5, 34.0),
             ),
             title,
-            26.0,
+            25.0,
             text_color,
         );
         theme::text_in(
             ui.painter(),
             ui,
             Rect::from_min_size(
-                pos2(rect.left() + 16.0, rect.top() + 62.0),
-                vec2(rect.width() * 0.48, 44.0),
+                pos2(rect.left() + 16.0, rect.top() + 68.0),
+                vec2(rect.width() * 0.5, 46.0),
             ),
             line,
             12.5,
@@ -338,7 +353,7 @@ impl MusicApp {
         }
     }
 
-    /// 小卡：左侧封面 + 右侧标题/副标题。
+    /// 正方形卡：封面铺满整卡 + 底部渐变标题条（QQ 音乐式）。
     /// 悬停压暗并显示播放按钮：点播放直接加入队列播放，点卡片进入推荐二级页。
     fn draw_feature_card(
         &mut self,
@@ -363,18 +378,25 @@ impl MusicApp {
         let mut play_clicked = false;
 
         if let Some(index) = anchor {
-            let cover =
-                Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(rect.height() - 16.0));
-            self.draw_cover(ui, cover, index, 8);
-            // 悬停态：封面压暗 + 中央播放按钮
+            // 封面铺满整张方卡
+            self.draw_cover(ui, rect, index, theme::RADIUS_CARD as u8);
+            // 底部渐变条承载标题（深色半透明，保证白字可读）
+            let band_h = 52.0;
+            let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - band_h), rect.max);
+            ui.painter()
+                .rect_filled(band, 0.0, theme::with_alpha(Color32::BLACK, 150));
+            // 悬停态：整卡压暗 + 中央播放按钮
             if hovered {
-                ui.painter()
-                    .rect_filled(cover, 8.0, theme::with_alpha(Color32::BLACK, 96));
-                let btn = Rect::from_center_size(cover.center(), Vec2::splat(30.0));
-                ui.painter().circle_filled(btn.center(), 15.0, accent);
+                ui.painter().rect_filled(
+                    rect,
+                    theme::RADIUS_CARD,
+                    theme::with_alpha(Color32::BLACK, 80),
+                );
+                let btn = Rect::from_center_size(rect.center(), Vec2::splat(38.0));
+                ui.painter().circle_filled(btn.center(), 19.0, accent);
                 icons::paint(
                     ui.painter(),
-                    Rect::from_center_size(btn.center(), Vec2::splat(13.0)),
+                    Rect::from_center_size(btn.center(), Vec2::splat(16.0)),
                     Icon::Play,
                     Color32::WHITE,
                 );
@@ -411,27 +433,28 @@ impl MusicApp {
                 egui::StrokeKind::Inside,
             );
         }
+        // 底部标题条：模块名 + 副标题
         theme::text_in(
             ui.painter(),
             ui,
             Rect::from_min_size(
-                pos2(rect.left() + rect.height() + 4.0, rect.center().y - 12.0),
-                vec2(rect.width() - rect.height() - 12.0, 20.0),
+                pos2(rect.left() + 12.0, rect.bottom() - 44.0),
+                vec2(rect.width() - 24.0, 22.0),
             ),
             title,
-            15.0,
-            p.text,
+            16.0,
+            Color32::WHITE,
         );
         theme::text_in(
             ui.painter(),
             ui,
             Rect::from_min_size(
-                pos2(rect.left() + rect.height() + 4.0, rect.center().y + 8.0),
-                vec2(rect.width() - rect.height() - 12.0, 16.0),
+                pos2(rect.left() + 12.0, rect.bottom() - 20.0),
+                vec2(rect.width() - 24.0, 16.0),
             ),
             desc,
             10.0,
-            p.text_dim,
+            theme::with_alpha(Color32::WHITE, 190),
         );
 
         if response.clicked() && !play_clicked {

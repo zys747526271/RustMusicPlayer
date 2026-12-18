@@ -44,9 +44,38 @@ pub fn cover_tier_path(root: &Path, tier: u32, key: &str) -> PathBuf {
         .join(format!("{key}.jpg"))
 }
 
-/// 解析歌词缓存路径：`<root>/lyrics/<key>.json`。
+/// 解析歌词缓存路径：`<root>/lyrics/<key>.json`（裸 hash，历史兼容用）。
 pub fn lyrics_cache_path(root: &Path, key: &str) -> PathBuf {
     root.join("lyrics").join(format!("{key}.json"))
+}
+
+/// QQ 音乐式语义化歌词缓存文件名：`歌手 - 歌名 - 时长秒 - 歌名_qm.json`。
+/// 例：`Li敖 - 对你说 - 242 - 对你说_qm.json`。
+/// - 清洗 Windows / POSIX 非法文件名字符，避免落盘失败；
+/// - 元数据缺失时回退到 hash key，保证文件名始终可用且唯一。
+pub fn lyric_cache_name(artist: &str, title: &str, duration_secs: u32, key: &str) -> String {
+    let clean = |value: &str| -> String {
+        value
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+                _ => c,
+            })
+            .collect()
+    };
+    let artist = clean(artist);
+    let title = clean(title);
+    if artist.is_empty() || title.is_empty() {
+        // 元数据不全：用 key 兜底，仍保留 _qm 后缀表明是解析缓存
+        return format!("{key}_qm");
+    }
+    format!("{artist} - {title} - {duration_secs} - {title}_qm")
+}
+
+/// 语义化歌词缓存路径：`<root>/lyrics/<语义名>.json`。
+pub fn lyrics_cache_path_named(root: &Path, name: &str) -> PathBuf {
+    root.join("lyrics").join(format!("{name}.json"))
 }
 
 /// 推荐结果快照路径。
@@ -555,17 +584,32 @@ pub fn lyric_source_fingerprint(path: &Path) -> String {
         .join("|")
 }
 
-/// 读解析歌词缓存；指纹不匹配或文件损坏返回 None。
+/// 读解析歌词缓存（裸 hash 路径，历史兼容）；指纹不匹配或文件损坏返回 None。
 pub fn read_lyric_cache(root: &Path, key: &str, fingerprint: &str) -> Option<Vec<LyricLine>> {
-    let path = lyrics_cache_path(root, key);
-    let text = crate::persist::read_text(&path)?;
+    read_lyric_cache_at(&lyrics_cache_path(root, key), fingerprint)
+}
+
+/// 读语义化命名的歌词缓存；不存在或指纹不符返回 None。
+pub fn read_lyric_cache_named(
+    root: &Path,
+    name: &str,
+    fingerprint: &str,
+) -> Option<Vec<LyricLine>> {
+    read_lyric_cache_at(&lyrics_cache_path_named(root, name), fingerprint)
+}
+
+fn read_lyric_cache_at(path: &Path, fingerprint: &str) -> Option<Vec<LyricLine>> {
+    let text = crate::persist::read_text(path)?;
     let file: LyricCacheFile = serde_json::from_str(&text).ok()?;
     (file.fingerprint == fingerprint).then_some(file.lines)
 }
 
-/// 写解析歌词缓存（原子写）。
-pub fn write_lyric_cache(root: &Path, key: &str, fingerprint: &str, lines: &[LyricLine]) {
-    let path = lyrics_cache_path(root, key);
+/// 写语义化命名的歌词缓存（原子写）。
+pub fn write_lyric_cache_named(root: &Path, name: &str, fingerprint: &str, lines: &[LyricLine]) {
+    write_lyric_cache_at(&lyrics_cache_path_named(root, name), fingerprint, lines);
+}
+
+fn write_lyric_cache_at(path: &Path, fingerprint: &str, lines: &[LyricLine]) {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
@@ -576,7 +620,7 @@ pub fn write_lyric_cache(root: &Path, key: &str, fingerprint: &str, lines: &[Lyr
         lines: lines.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&file) {
-        if let Err(reason) = crate::persist::write_atomic(&path, &text) {
+        if let Err(reason) = crate::persist::write_atomic(path, &text) {
             tracing::warn!(error = %reason, "写入歌词解析缓存失败");
         }
     }
@@ -602,11 +646,26 @@ pub fn read_snapshot<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&text).ok()
 }
 
-/// 推荐结果快照：带自然日，跨天自动失效。
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+/// 推荐配方版本：算法/配比改动时手动 +1，旧快照立即失效重算。
+pub const RECOMMEND_RECIPE_VERSION: u32 = 2;
+
+/// 推荐结果快照：带自然日 + 配方版本，任一变化即失效。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RecommendSnapshot {
     pub day: String,
     pub cache: crate::store::RecommendCache,
+    #[serde(default)]
+    pub recipe_version: u32,
+}
+
+impl Default for RecommendSnapshot {
+    fn default() -> Self {
+        Self {
+            day: String::new(),
+            cache: crate::store::RecommendCache::default(),
+            recipe_version: RECOMMEND_RECIPE_VERSION,
+        }
+    }
 }
 
 /// 随机权重快照：曲目 key 序列 + 对应权重，序列变化时失效。
@@ -835,9 +894,50 @@ mod tests {
             text: "你好".to_string(),
             char_times: vec![Duration::from_secs(1), Duration::from_millis(1500)],
         }];
-        write_lyric_cache(&root, key, "fp1", &lines);
-        assert_eq!(read_lyric_cache(&root, key, "fp1"), Some(lines.clone()));
-        assert_eq!(read_lyric_cache(&root, key, "fp2"), None, "指纹变化应失效");
+        write_lyric_cache_named(&root, key, "fp1", &lines);
+        assert_eq!(
+            read_lyric_cache_named(&root, key, "fp1"),
+            Some(lines.clone())
+        );
+        assert_eq!(
+            read_lyric_cache_named(&root, key, "fp2"),
+            None,
+            "指纹变化应失效"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyric_cache_name_follows_qqmusic_convention() {
+        // 用户提供的 QQ 音乐实例：Li敖 - 对你说 - 242 - 对你说_qm.qrc
+        assert_eq!(
+            lyric_cache_name("Li敖", "对你说", 242, "hashkey"),
+            "Li敖 - 对你说 - 242 - 对你说_qm"
+        );
+        // 非法文件名字符清洗
+        assert_eq!(
+            lyric_cache_name("A/B", "C:D?", 100, "k"),
+            "A_B - C_D_ - 100 - C_D__qm"
+        );
+        // 元数据缺失回退 hash，仍带 _qm 后缀
+        assert_eq!(lyric_cache_name("", "歌", 10, "hashkey"), "hashkey_qm");
+        assert_eq!(lyric_cache_name("歌手", "", 10, "hashkey"), "hashkey_qm");
+    }
+
+    #[test]
+    fn named_lyric_cache_round_trip() {
+        use crate::lyrics::LyricLine;
+        let root = temp_root("named_lyric");
+        let name = lyric_cache_name("Li敖", "对你说", 242, "k");
+        let lines = vec![LyricLine {
+            time: Duration::from_secs(1),
+            text: "对你说".to_string(),
+            char_times: vec![],
+        }];
+        write_lyric_cache_named(&root, &name, "fp", &lines);
+        assert_eq!(read_lyric_cache_named(&root, &name, "fp"), Some(lines));
+        assert_eq!(read_lyric_cache_named(&root, &name, "bad"), None);
+        assert!(lyrics_cache_path_named(&root, &name).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

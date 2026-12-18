@@ -213,7 +213,12 @@ fn read_track(path: &Path) -> Option<Track> {
     let cache_key = artifacts::key(path);
     let cache_root = crate::cache::root();
     let fingerprint = crate::cache::lyric_source_fingerprint(path);
-    let lyric_lines = crate::cache::read_lyric_cache(&cache_root, &cache_key, &fingerprint)
+    // QQ 音乐式语义命名：`歌手 - 歌名 - 时长秒 - 歌名_qm.json`。
+    let secs = duration.as_secs().min(u32::MAX as u64) as u32;
+    let cache_name = crate::cache::lyric_cache_name(&artist, &title, secs, &cache_key);
+    // 先读语义名，未命中再回落历史 hash 名（兼容旧缓存，避免升级后全量重解析）。
+    let lyric_lines = crate::cache::read_lyric_cache_named(&cache_root, &cache_name, &fingerprint)
+        .or_else(|| crate::cache::read_lyric_cache(&cache_root, &cache_key, &fingerprint))
         .unwrap_or_else(|| {
             let lines = artifacts::read_lyrics(path)
                 .or_else(|| embed::read_embedded_lyrics(path))
@@ -235,7 +240,12 @@ fn read_track(path: &Path) -> Option<Track> {
                 .map(|text| lyrics::parse_lrc(&text))
                 .unwrap_or_default();
             if !lines.is_empty() {
-                crate::cache::write_lyric_cache(&cache_root, &cache_key, &fingerprint, &lines);
+                crate::cache::write_lyric_cache_named(
+                    &cache_root,
+                    &cache_name,
+                    &fingerprint,
+                    &lines,
+                );
             }
             lines
         });
