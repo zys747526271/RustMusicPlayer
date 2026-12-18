@@ -74,6 +74,13 @@ impl Collection {
         self != Self::Recent
     }
 
+    /// 点播语义分派：乐库走「单曲注入并立即播放」，绝不把整个乐库物化进队列
+    /// （曲目数可达数千，且正式版乐库会隐藏）；最近 / 喜欢 / 自建歌单走
+    /// 「用当前可见列表整份重建队列」。全局大搜索复用单曲注入语义。
+    pub(crate) fn activates_single_track(self) -> bool {
+        matches!(self, Self::All)
+    }
+
     /// 写入配置，供重启后把续播曲目的高亮放回原列表。
     pub(crate) fn key(self) -> String {
         match self {
@@ -605,6 +612,17 @@ mod tests {
         assert!(!LoopMode::One.stops_at_end());
         assert!(LoopMode::Sequential.stops_at_end());
         assert!(!LoopMode::Shuffle.stops_at_end());
+    }
+
+    #[test]
+    fn only_catalog_activates_single_track() {
+        // 乐库（含全局搜索）禁止整库入队，只注入单曲；
+        // 最近 / 喜欢 / 自建歌单整份物化当前可见列表。
+        assert!(Collection::All.activates_single_track());
+        assert!(!Collection::Recent.activates_single_track());
+        assert!(!Collection::Liked.activates_single_track());
+        assert!(!Collection::Playlist(0).activates_single_track());
+        assert!(!Collection::Playlist(42).activates_single_track());
     }
 
     #[test]

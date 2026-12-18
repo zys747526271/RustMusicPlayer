@@ -97,6 +97,30 @@ fn remap_indices_by_path(
     (current, queue, source, removed, cursor)
 }
 
+/// 单曲注入：把目标曲移到「当前曲之后」的下一首位，返回新队列与插入位置。
+///
+/// 已在队列中先摘除再插入 —— 是剪切（move-to-next）而非复制；
+/// 纯函数，单独测试，避免依赖完整 `MusicApp`（需要 eframe 上下文）。
+fn inject_next_in_queue(
+    queue: &[usize],
+    current: Option<usize>,
+    index: usize,
+) -> (Vec<usize>, usize) {
+    let mut next: Vec<usize> = queue
+        .iter()
+        .copied()
+        .filter(|&item| item != index)
+        .collect();
+    let position = next
+        .iter()
+        .position(|&item| Some(item) == current)
+        .map(|position| position + 1)
+        .unwrap_or(0)
+        .min(next.len());
+    next.insert(position, index);
+    (next, position)
+}
+
 /// 后台曲库任务的结果（扫描 / 导入 + 扫描），在 UI 线程统一应用。
 enum BgLibraryResult {
     /// 冷启动首扫：曲库为空，带回首次扫描结果，由 UI 线程完成续播恢复。
@@ -1228,18 +1252,27 @@ impl MusicApp {
         self.play_seed ^ nanos.rotate_left(17)
     }
 
-    /// 当前集合的自然顺序（空集合则整库）。
+    /// 集合型重建队列的来源列表。乐库例外：绝不整库物化，只保留当前曲或首曲
+    /// 作为最小队列，避免数千首曲目进入队列带来无谓开销。
     fn current_scope(&self) -> Vec<usize> {
+        if self.collection.activates_single_track() {
+            return self
+                .current
+                .or_else(|| (0..self.tracks.len()).next())
+                .into_iter()
+                .collect();
+        }
         if self.visible.is_empty() {
-            (0..self.tracks.len()).collect()
+            self.scope_indices(self.collection)
         } else {
             self.visible.clone()
         }
     }
 
-    /// 建立本轮队列：把来源列表整份刷新进队列，保持其自然顺序（不洗牌）。
+    /// 集合型数据源点播：把当前可见列表整份刷新进队列，保持其自然顺序（不洗牌）。
     ///
     /// 点播第 N 首，队列里它仍在第 N 位，并从它开始按自然顺序往后播。
+    /// 乐库不走这里（`activates_single_track`），只注入单曲，避免整库物化。
     /// 随机模式也沿用这条自然队列，切曲时用 `pick_jump` 加权跳转。
     fn build_queue(&mut self, anchor: Option<usize>) {
         let source = self.current_scope();
@@ -1262,7 +1295,8 @@ impl MusicApp {
 
     /// 重新计算随机跳转权重表并清零计数。
     fn recalc_jump_weights(&mut self) {
-        self.jump_weights = shuffle::jump_weights(&self.play_queue, &self.tracks, &self.store.plays);
+        self.jump_weights =
+            shuffle::jump_weights(&self.play_queue, &self.tracks, &self.store.plays);
         self.jump_since_recalc = 0;
     }
 
@@ -1276,7 +1310,8 @@ impl MusicApp {
         if delta <= 0 {
             return None;
         }
-        if self.jump_weights.len() != self.play_queue.len() || self.jump_since_recalc >= JUMP_RECALC {
+        if self.jump_weights.len() != self.play_queue.len() || self.jump_since_recalc >= JUMP_RECALC
+        {
             self.recalc_jump_weights();
         }
         let seed = self.next_seed();
@@ -1323,9 +1358,10 @@ impl MusicApp {
         self.play_index_with(index, false);
     }
 
-    /// `user_initiated`：用户点播。无论队列里是否已有这首歌，都把当前列表
-    /// 整份刷新进队列（清掉此前的移除 / 覆盖项），该曲在队列里保持列表原位
-    /// 并从它开始播；非用户调用（续播 / 上下曲）只对齐游标。
+    /// 用户点播按数据源分派语义：
+    /// - 乐库：只把这一首注入下一首位并立即播放，绝不整库入队；
+    /// - 最近 / 喜欢 / 自建歌单：用当前可见列表（含域内搜索结果）整份重建队列。
+    /// 非用户调用（续播 / 上下曲）只对齐游标，不动队列结构。
     fn play_index_with(&mut self, index: usize, user_initiated: bool) {
         if index >= self.tracks.len() {
             return;
@@ -1335,7 +1371,39 @@ impl MusicApp {
             self.start_track(index);
             return;
         }
-        self.build_queue(Some(index));
+        if self.collection.activates_single_track() {
+            self.play_single_immediate(index);
+        } else {
+            self.build_queue(Some(index));
+            self.start_track(index);
+        }
+    }
+
+    /// 乐库 / 全局大搜索的点播语义：把目标曲移到「下一首」位（已在队列则
+    /// 先摘除再插入，剪切不复制），随后立即切过去播放。
+    ///
+    /// 与 `play_next` 的区别：这里是「注入 + 立即转场」，用于双击播放；
+    /// `play_next` 只排队、不打断当前播放，用于右键菜单 / 搜索框的入队动作。
+    pub(crate) fn play_single_immediate(&mut self, index: usize) {
+        if index >= self.tracks.len() {
+            return;
+        }
+        if self.play_queue.is_empty() {
+            // 冷启动无队列：退化为仅此一曲的最小队列，不物化整个乐库。
+            self.queue_source = vec![index];
+            self.play_queue = vec![index];
+            self.queue_scope = Some(self.collection);
+            self.queue_removed.clear();
+            self.play_cursor = 0;
+        } else {
+            self.queue_removed.remove(&index);
+            let (queue, position) = inject_next_in_queue(&self.play_queue, self.current, index);
+            self.play_queue = queue;
+            self.play_cursor = position;
+        }
+        // 立即转场，不需要延迟覆盖项（那是「只排队不打断」才用的）。
+        self.play_next_override = None;
+        self.recalc_jump_weights();
         self.start_track(index);
     }
 
@@ -1541,7 +1609,8 @@ impl MusicApp {
             .unwrap_or(if delta > 0 { -1 } else { 0 });
 
         // 随机模式向前切曲：按缓存权重跳转，不沿队列按顺序走。
-        if self.mode == LoopMode::Shuffle && delta > 0
+        if self.mode == LoopMode::Shuffle
+            && delta > 0
             && let Some(next) = self.pick_jump(delta)
         {
             self.play_cursor = next;
@@ -3805,7 +3874,8 @@ impl eframe::App for MusicApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        Collection, MusicApp, View, apply_list_order, in_overlay_rects, remap_indices_by_path,
+        Collection, MusicApp, View, apply_list_order, in_overlay_rects, inject_next_in_queue,
+        remap_indices_by_path,
     };
     use crate::library::Track;
     use crate::sort::Sort;
@@ -3991,6 +4061,31 @@ mod tests {
         assert_eq!(cur, None, "当前曲目已不在新曲库应失活");
         assert!(queue.is_empty(), "映射不到的队列项应丢弃");
         assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn inject_next_moves_existing_track_without_duplicating() {
+        // 已在队列：从原位置摘除，插到当前曲之后，长度不变（剪切语义）。
+        let (queue, position) = inject_next_in_queue(&[10, 11, 12, 13], Some(11), 13);
+        assert_eq!(queue, vec![10, 11, 13, 12]);
+        assert_eq!(position, 2);
+        assert_eq!(queue.len(), 4, "绝不能复制一份");
+    }
+
+    #[test]
+    fn inject_next_appends_new_track_after_current() {
+        // 不在队列：插到当前曲之后，保持其余相对顺序。
+        let (queue, position) = inject_next_in_queue(&[10, 11, 12], Some(10), 99);
+        assert_eq!(queue, vec![10, 99, 11, 12]);
+        assert_eq!(position, 1);
+
+        // 当前曲在队尾：插到末尾；当前曲未知：落到队首。
+        let (queue, position) = inject_next_in_queue(&[10, 11], Some(11), 99);
+        assert_eq!(queue, vec![10, 11, 99]);
+        assert_eq!(position, 2);
+        let (queue, position) = inject_next_in_queue(&[10, 11], None, 99);
+        assert_eq!(queue, vec![99, 10, 11]);
+        assert_eq!(position, 0);
     }
 
     #[test]

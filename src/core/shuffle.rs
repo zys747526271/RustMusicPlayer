@@ -51,11 +51,7 @@ fn heat_of(path: &str, plays: &BTreeMap<String, u32>) -> f32 {
 
 /// 构建与 `queue` 等长的跳转权重表。常听组与冷门组各分到 0.5 的总概率：
 /// 常听组内按热度分加权，冷门组内均等。这样"一半常听、一半冷门"。
-pub fn jump_weights(
-    queue: &[usize],
-    tracks: &[Track],
-    plays: &BTreeMap<String, u32>,
-) -> Vec<f32> {
+pub fn jump_weights(queue: &[usize], tracks: &[Track], plays: &BTreeMap<String, u32>) -> Vec<f32> {
     if queue.is_empty() {
         return Vec::new();
     }
@@ -101,9 +97,7 @@ pub fn weighted_jump(
     }
     let mut rng = Rng::new(seed);
     let candidates: Vec<usize> = (0..queue.len())
-        .filter(|&position| {
-            Some(queue[position]) != current && !removed.contains(&queue[position])
-        })
+        .filter(|&position| Some(queue[position]) != current && !removed.contains(&queue[position]))
         .collect();
     if candidates.is_empty() {
         // 没有任何其它候选：退回当前曲（单曲队列 / 全部被移除）

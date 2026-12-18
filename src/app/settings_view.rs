@@ -576,8 +576,7 @@ impl MusicApp {
                     LoopMode::Shuffle,
                 ] {
                     let selected = self.mode == mode;
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(96.0, 34.0), Sense::click());
+                    let (rect, response) = ui.allocate_exact_size(vec2(96.0, 34.0), Sense::click());
                     let bg = if selected {
                         theme::with_opacity(accent, 0.14)
                     } else if response.hovered() {
