@@ -25,8 +25,11 @@ impl MusicApp {
         }
 
         let buttons_w = 44.0 * 3.0;
+        // 顶部常驻全局搜索框（短），占据标题区中段；拖动区从其右侧开始，互不抢交互。
+        let search_left = bar.left() + 150.0;
+        let search_w = 220.0;
         let drag_rect = Rect::from_min_max(
-            pos2(bar.left() + 132.0, bar.top()),
+            pos2(search_left + search_w + 8.0, bar.top()),
             pos2(bar.right() - buttons_w, bar.bottom()),
         );
         let drag = ui.interact(
@@ -95,6 +98,11 @@ impl MusicApp {
             FontId::proportional(12.6),
             if playing { p.text } else { p.text_muted },
         );
+
+        // ---- 顶部常驻全局搜索框（非播放页）：短输入框，输入即切到首页展示结果
+        if !playing {
+            self.draw_global_search(ui, search_left, search_w, bar, p, accent);
+        }
 
         // ---- 右侧：收起侧栏 + 窗口按钮
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -183,6 +191,83 @@ impl MusicApp {
                 self.toggle_nav();
             }
         }
+    }
+
+    /// 顶部常驻全局搜索框：短输入，复用首页检索；有输入时切到首页展示结果。
+    fn draw_global_search(
+        &mut self,
+        ui: &mut egui::Ui,
+        left: f32,
+        width: f32,
+        bar: Rect,
+        p: Palette,
+        accent: Color32,
+    ) {
+        let h = 27.0;
+        let frame = Rect::from_min_size(pos2(left, bar.center().y - h / 2.0), vec2(width, h));
+        ui.painter().rect_filled(frame, h / 2.0, p.card);
+        ui.painter().rect_stroke(
+            frame,
+            h / 2.0,
+            egui::Stroke::new(1.0, p.divider),
+            egui::StrokeKind::Inside,
+        );
+        let icon = Rect::from_center_size(
+            pos2(frame.left() + 16.0, frame.center().y),
+            Vec2::splat(14.0),
+        );
+        icons::paint(ui.painter(), icon, Icon::Search, p.text_dim);
+
+        let clear_w = if self.home_search.is_empty() {
+            0.0
+        } else {
+            20.0
+        };
+        let field = Rect::from_min_max(
+            pos2(frame.left() + 28.0, frame.top()),
+            pos2(frame.right() - 6.0 - clear_w, frame.bottom()),
+        );
+        let mut buffer = std::mem::take(&mut self.home_search);
+        let response = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut buffer)
+                .frame(egui::Frame::NONE)
+                .hint_text(theme::rich("搜索歌曲 / 歌手 / 歌词", 11.0, p.text_dim))
+                .desired_width(field.width())
+                .text_color(p.text)
+                .align(egui::Align2::LEFT_CENTER),
+        );
+        let changed = buffer != self.home_search;
+        self.home_search = buffer;
+        if self.home_focus_search {
+            response.request_focus();
+            self.home_focus_search = false;
+        }
+        if changed {
+            self.rebuild_home_results();
+            // 搜索时确保结果可见：退出播放页 / 切回首页。
+            if !self.home_search.trim().is_empty() {
+                self.view = View::Home;
+                self.zoom_target = 0.0;
+            }
+        }
+        if !self.home_search.is_empty() {
+            let hit = Rect::from_center_size(
+                pos2(frame.right() - 14.0, frame.center().y),
+                Vec2::splat(16.0),
+            );
+            if ui
+                .interact(hit, ui.scope_id().with("top_search_clear"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.home_search.clear();
+                self.home_results.clear();
+            } else {
+                icons::paint(ui.painter(), hit, Icon::Close, p.text_dim);
+            }
+        }
+        let _ = accent;
     }
 
     /// 无边框窗口的缩放热区。放在最后绘制，保证位于最上层。

@@ -199,6 +199,7 @@ impl AudioEngine {
         self.current = None;
     }
 
+    #[allow(dead_code)]
     pub fn position(&self) -> Duration {
         self.player.get_pos()
     }

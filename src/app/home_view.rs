@@ -1,8 +1,9 @@
-//! 首页与推荐（UI-121）：顶部全局大搜索 + 每日推荐 / 猜你喜欢 / 听了又听 / 新歌推荐 / 音乐搭子占位。
+//! 首页与推荐（UI-121）：今日推荐三卡 + 大家都在听 3 列网格。
 //!
 //! - 推荐数据来自 `store.recommend_cache`（自然日固定），这里只做 key→曲目映射与卡片渲染；
-//! - 顶部大搜索复用检索核心（文本索引 + 歌词命中），双击走乐库「单曲注入并立即播放」语义；
-//! - 音乐搭子按已确认决策仅占位，不做实体功能。
+//! - 三卡布局：猜你喜欢为大卡，每日推荐 / 新歌推荐为小卡；
+//! - 大家都在听：常听榜按 3 列网格展示，双击即播；
+//! - 全局搜索框常驻顶部标题栏，输入结果在本页顶部给出（批次 3 会升级为独立结果页）。
 
 use super::*;
 
@@ -12,9 +13,7 @@ impl MusicApp {
         let accent = self.accent();
         let width = ui.available_width().max(320.0);
 
-        self.draw_home_search(ui, width, p, accent);
-        ui.add_space(12.0);
-
+        // 标题栏搜索框有输入时，本页顶部给出结果（批次 3 升级为独立结果页）。
         if !self.home_search.trim().is_empty() {
             self.draw_home_search_results(ui, width, p, accent);
             return;
@@ -25,111 +24,30 @@ impl MusicApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(2.0);
+                // 欢迎语
+                ui.horizontal(|ui| {
+                    ui.label(theme::heading("今日为你推荐", 18.0, p.text));
+                    ui.add_space(8.0);
+                    ui.label(theme::rich("每天都有新发现", 11.0, p.text_dim));
+                });
+                ui.add_space(10.0);
+
                 let cache = self.store.recommend_cache.clone();
-                self.draw_recommend_section(
+                self.draw_feature_cards(
                     ui,
                     width,
                     p,
                     accent,
-                    Icon::Sparkle,
-                    "每日推荐",
-                    "每天 20 首 · 常听与冷门搭配，带你试新",
-                    &cache.daily,
-                );
-                self.draw_recommend_section(
-                    ui,
-                    width,
-                    p,
-                    accent,
-                    Icon::Heart,
-                    "猜你喜欢",
-                    "按你的口味画像推荐",
                     &cache.guess_like,
-                );
-                self.draw_recommend_section(
-                    ui,
-                    width,
-                    p,
-                    accent,
-                    Icon::Repeat,
-                    "听了又听",
-                    "常听 80% + 陌生 20%",
-                    &cache.also_listen,
-                );
-                self.draw_recommend_section(
-                    ui,
-                    width,
-                    p,
-                    accent,
-                    Icon::Plus,
-                    "新歌推荐",
-                    "最近 30 天还没听过的曲目",
+                    &cache.daily,
                     &cache.new_songs,
                 );
-                self.draw_music_friend_placeholder(ui, width, p, accent);
+                ui.add_space(20.0);
+
+                // 大家都在听：常听榜，3 列网格
+                self.draw_most_played(ui, width, p, accent, &cache.most_played);
                 ui.add_space(16.0);
             });
-    }
-
-    /// 顶部全局大搜索框。
-    fn draw_home_search(&mut self, ui: &mut egui::Ui, width: f32, p: Palette, accent: Color32) {
-        let height = 46.0;
-        let (frame, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        ui.painter().rect_filled(frame, theme::RADIUS_CARD, p.card);
-        let icon_rect = Rect::from_center_size(
-            pos2(frame.left() + 22.0, frame.center().y),
-            Vec2::splat(20.0),
-        );
-        icons::paint(ui.painter(), icon_rect, Icon::Search, accent);
-        let clear_w = if self.home_search.is_empty() {
-            0.0
-        } else {
-            32.0
-        };
-        let field = Rect::from_min_max(
-            pos2(frame.left() + 42.0, frame.top()),
-            pos2(frame.right() - 10.0 - clear_w, frame.bottom()),
-        );
-        let mut buffer = std::mem::take(&mut self.home_search);
-        let response = ui.put(
-            field.shrink2(vec2(0.0, 10.0)),
-            egui::TextEdit::singleline(&mut buffer)
-                .frame(egui::Frame::NONE)
-                .hint_text(theme::rich(
-                    "全局搜索：标题 / 歌手 / 拼音首字母 / 歌词",
-                    14.0,
-                    p.text_dim,
-                ))
-                .desired_width(field.width())
-                .text_color(p.text)
-                .font(egui::TextStyle::Heading)
-                .align(egui::Align2::LEFT_CENTER),
-        );
-        let changed = buffer != self.home_search;
-        self.home_search = buffer;
-        if self.home_focus_search {
-            response.request_focus();
-            self.home_focus_search = false;
-        }
-        if changed {
-            self.rebuild_home_results();
-        }
-        if !self.home_search.is_empty() {
-            let hit = Rect::from_center_size(
-                pos2(frame.right() - 24.0, frame.center().y),
-                Vec2::splat(24.0),
-            );
-            if ui
-                .interact(hit, ui.scope_id().with("home_search_clear"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.home_search.clear();
-                self.home_results.clear();
-            } else {
-                icons::paint(ui.painter(), hit, Icon::Close, p.text_dim);
-            }
-        }
     }
 
     /// 搜索结果：紧凑列表，双击单曲立即播放。
@@ -218,106 +136,259 @@ impl MusicApp {
             });
     }
 
-    /// 一个横向推荐区块。
-    fn draw_recommend_section(
+    /// 今日推荐三卡：猜你喜欢为大卡（左），每日推荐 / 新歌推荐为两张小卡（右）。
+    /// 结构参考主流音乐首页：大卡铺满左半，右侧两张小卡上下排列。
+    fn draw_feature_cards(
         &mut self,
         ui: &mut egui::Ui,
         width: f32,
         p: Palette,
         accent: Color32,
-        icon: Icon,
+        guess: &[String],
+        daily: &[String],
+        new_songs: &[String],
+    ) {
+        let gap = 12.0;
+        let big_w = (width - gap) * 0.56;
+        let small_w = width - gap - big_w;
+        let total_h = 196.0;
+        let (row, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
+
+        // 大卡：猜你喜欢
+        let big = Rect::from_min_size(row.min, vec2(big_w, total_h));
+        self.draw_feature_card(
+            ui,
+            big,
+            "猜你喜欢",
+            "按你的口味为你推荐",
+            guess,
+            true,
+            p,
+            accent,
+            "card_guess",
+        );
+
+        // 右侧两张小卡
+        let small_h = (total_h - gap) / 2.0;
+        let top = Rect::from_min_size(
+            pos2(row.min.x + big_w + gap, row.min.y),
+            vec2(small_w, small_h),
+        );
+        self.draw_feature_card(
+            ui,
+            top,
+            "每日推荐",
+            "每天 20 首 · 试新",
+            &daily,
+            false,
+            p,
+            accent,
+            "card_daily",
+        );
+        let bottom = Rect::from_min_size(
+            pos2(row.min.x + big_w + gap, row.min.y + small_h + gap),
+            vec2(small_w, small_h),
+        );
+        self.draw_feature_card(
+            ui,
+            bottom,
+            "新歌推荐",
+            "最近没听过的曲目",
+            &new_songs,
+            false,
+            p,
+            accent,
+            "card_new",
+        );
+    }
+
+    /// 单张推荐卡：大卡用大封面铺底+底部渐变标题，小卡用左侧封面+右侧标题。
+    fn draw_feature_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
         title: &str,
         desc: &str,
         keys: &[String],
+        big: bool,
+        p: Palette,
+        accent: Color32,
+        id: &str,
     ) {
+        ui.painter().rect_filled(rect, theme::RADIUS_CARD, p.card);
         let indices = self.keys_to_indices(keys);
-        ui.horizontal(|ui| {
-            let icon_rect = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover()).0;
-            icons::paint(ui.painter(), icon_rect, icon, accent);
-            ui.add_space(4.0);
-            ui.label(theme::bold_text(title, 16.0, p.text));
-            ui.add_space(8.0);
-            ui.label(theme::rich(desc, 10.5, p.text_dim));
-        });
-        ui.add_space(6.0);
-        if indices.is_empty() {
-            ui.label(theme::rich(
-                "还没有可推荐的曲目，先导入一些音乐吧",
-                11.0,
-                p.text_dim,
-            ));
-            ui.add_space(18.0);
-            return;
+        let anchor = indices.first().copied();
+        let response = ui
+            .interact(rect, ui.scope_id().with(id), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("双击播放「{title}」"));
+        if response.hovered() {
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS_CARD,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
         }
-        let card_w = 104.0;
-        let gap = 12.0;
-        let visible_cards = ((width + gap) / (card_w + gap)).floor() as usize;
-        let visible_cards = visible_cards.clamp(2, 12).min(indices.len());
-        let (row, _) = ui.allocate_exact_size(vec2(width, card_w + 46.0), Sense::hover());
-        for (slot, &index) in indices.iter().take(visible_cards).enumerate() {
-            let x = row.left() + slot as f32 * (card_w + gap);
-            let rect = Rect::from_min_size(pos2(x, row.top()), vec2(card_w, card_w));
-            let response = ui
-                .interact(
-                    rect,
-                    ui.scope_id().with(("home_card", title, slot)),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(format!("双击播放：{}", self.track_title(index)));
-            self.draw_cover(ui, rect, index, 8);
-            if response.hovered() {
+
+        if let Some(index) = anchor {
+            if big {
+                // 大卡：封面铺满整张，底部叠一层渐变承载标题
+                self.draw_cover(ui, rect, index, theme::RADIUS_CARD as u8);
+                let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 58.0), rect.max);
                 ui.painter()
-                    .rect_filled(rect, 8.0, theme::with_alpha(p.bg, 80));
-                let playing = self.current == Some(index);
-                icons::paint(
-                    ui.painter(),
-                    Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
-                    if playing { Icon::Pause } else { Icon::Play },
-                    Color32::WHITE,
+                    .rect_filled(band, 0.0, theme::with_alpha(Color32::BLACK, 150));
+            } else {
+                let cover = Rect::from_min_size(
+                    rect.min + vec2(8.0, 8.0),
+                    Vec2::splat(rect.height() - 16.0),
                 );
+                self.draw_cover(ui, cover, index, 8);
             }
-            if response.double_clicked() {
-                self.play_single_immediate(index);
-            }
-            let name = self.track_title(index);
+        }
+
+        let text_color = if big { Color32::WHITE } else { p.text };
+        let sub_color = if big {
+            theme::with_alpha(Color32::WHITE, 210)
+        } else {
+            p.text_dim
+        };
+        if big {
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(pos2(rect.left(), rect.bottom() + 6.0), vec2(card_w, 16.0)),
-                &name,
-                10.8,
-                p.text,
+                Rect::from_min_size(
+                    pos2(rect.left() + 14.0, rect.bottom() - 48.0),
+                    vec2(rect.width() - 28.0, 24.0),
+                ),
+                title,
+                20.0,
+                text_color,
+            );
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(
+                    pos2(rect.left() + 14.0, rect.bottom() - 24.0),
+                    vec2(rect.width() - 28.0, 18.0),
+                ),
+                desc,
+                11.0,
+                sub_color,
+            );
+        } else {
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(
+                    pos2(rect.left() + rect.height() + 4.0, rect.center().y - 12.0),
+                    vec2(rect.width() - rect.height() - 12.0, 20.0),
+                ),
+                title,
+                15.0,
+                text_color,
+            );
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(
+                    pos2(rect.left() + rect.height() + 4.0, rect.center().y + 8.0),
+                    vec2(rect.width() - rect.height() - 12.0, 16.0),
+                ),
+                desc,
+                10.0,
+                sub_color,
             );
         }
-        ui.add_space(18.0);
+
+        if response.double_clicked()
+            && let Some(index) = anchor
+        {
+            self.play_single_immediate(index);
+        }
     }
 
-    /// 音乐搭子：按要求仅占位。
-    fn draw_music_friend_placeholder(
+    /// 大家都在听：常听榜，3 列网格，双击即播。
+    fn draw_most_played(
         &mut self,
         ui: &mut egui::Ui,
         width: f32,
         p: Palette,
         accent: Color32,
+        keys: &[String],
     ) {
         ui.horizontal(|ui| {
             let icon_rect = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover()).0;
-            icons::paint(ui.painter(), icon_rect, Icon::Globe, accent);
+            icons::paint(ui.painter(), icon_rect, Icon::Sparkle, accent);
             ui.add_space(4.0);
-            ui.label(theme::bold_text("音乐搭子", 16.0, p.text));
+            ui.label(theme::bold_text("大家都在听", 17.0, p.text));
         });
-        ui.add_space(6.0);
-        let rect = ui.allocate_exact_size(vec2(width, 60.0), Sense::hover()).0;
-        ui.painter().rect_filled(rect, theme::RADIUS_CTRL, p.card);
-        theme::text_center(
-            ui.painter(),
-            ui,
-            rect,
-            "即将上线 · 与好友一起听",
-            12.0,
-            p.text_dim,
-        );
-        ui.add_space(18.0);
+        ui.add_space(8.0);
+
+        let indices = self.keys_to_indices(keys);
+        if indices.is_empty() {
+            ui.label(theme::rich(
+                "还没有足够的收听数据，多听几首试试",
+                11.0,
+                p.text_dim,
+            ));
+            return;
+        }
+        let cols = 3usize;
+        let gap = 12.0;
+        let cell_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+        let row_h = 58.0;
+        let rows = indices.len().div_ceil(cols);
+        let (grid, _) =
+            ui.allocate_exact_size(vec2(width, rows as f32 * (row_h + gap)), Sense::hover());
+        for (slot, &index) in indices.iter().enumerate() {
+            let r = slot / cols;
+            let c = slot % cols;
+            let cell = Rect::from_min_size(
+                pos2(
+                    grid.min.x + c as f32 * (cell_w + gap),
+                    grid.min.y + r as f32 * (row_h + gap),
+                ),
+                vec2(cell_w, row_h),
+            );
+            let response = ui
+                .interact(
+                    cell,
+                    ui.scope_id().with(("home_most", slot)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if response.hovered() {
+                ui.painter()
+                    .rect_filled(cell, theme::RADIUS_CTRL, p.card_hover);
+            }
+            let cover = Rect::from_min_size(cell.min + vec2(4.0, 5.0), Vec2::splat(row_h - 10.0));
+            self.draw_cover(ui, cover, index, 6);
+            let tx = cell.left() + row_h + 2.0;
+            let tw = (cell.width() - row_h - 10.0).max(30.0);
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(pos2(tx, cell.center().y - 11.0), vec2(tw, 20.0)),
+                &self.track_title(index),
+                12.5,
+                if self.current == Some(index) {
+                    accent
+                } else {
+                    p.text
+                },
+            );
+            theme::text_in(
+                ui.painter(),
+                ui,
+                Rect::from_min_size(pos2(tx, cell.center().y + 9.0), vec2(tw, 16.0)),
+                &self.track_artist(index),
+                10.2,
+                p.text_dim,
+            );
+            if response.double_clicked() {
+                self.play_single_immediate(index);
+            }
+        }
     }
 }

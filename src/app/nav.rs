@@ -12,6 +12,11 @@ const ROW_H: f32 = 40.0;
 const ROW_GAP: f32 = 2.0;
 /// 行距（行 + 间距）
 const ROW_STEP: f32 = ROW_H + ROW_GAP;
+/// 顶部主功能项（首页 / 音乐库 / 最近播放 / 我的喜欢）行高与字号：
+/// 这四项是导航主体，按用户反馈放大，区别于歌单与底部次级项。
+const MAIN_ROW_H: f32 = 48.0;
+const MAIN_LABEL_SIZE: f32 = 16.0;
+const MAIN_ROW_STEP: f32 = MAIN_ROW_H + ROW_GAP;
 
 /// 右键菜单里收集的动作，闭包结束后统一执行，避免与 UI 借用冲突。
 enum NavAction {
@@ -37,13 +42,22 @@ impl MusicApp {
 
         // ---------------- 首页（UI-121）
         {
-            let row = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, ROW_H));
+            let row = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, MAIN_ROW_H));
             let selected = self.body_view() == View::Home;
-            if self.nav_row(ui, row, Icon::Home, "首页", None, selected, collapsed) {
+            if self.nav_row(
+                ui,
+                row,
+                Icon::Home,
+                "首页",
+                None,
+                selected,
+                collapsed,
+                MAIN_LABEL_SIZE,
+            ) {
                 self.view = View::Home;
                 self.home_focus_search = false;
             }
-            y += ROW_STEP;
+            y += MAIN_ROW_STEP;
         }
 
         // ---------------- 主集合
@@ -63,12 +77,21 @@ impl MusicApp {
             ),
         ];
         for (collection, icon, label, count) in items {
-            let row = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, ROW_H));
+            let row = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(width, MAIN_ROW_H));
             let selected = self.body_view() == View::Library && self.collection == collection;
-            if self.nav_row(ui, row, icon, label, Some(count), selected, collapsed) {
+            if self.nav_row(
+                ui,
+                row,
+                icon,
+                label,
+                Some(count),
+                selected,
+                collapsed,
+                MAIN_LABEL_SIZE,
+            ) {
                 self.set_collection(collection);
             }
-            y += ROW_STEP;
+            y += MAIN_ROW_STEP;
         }
 
         // ---------------- 歌单标题
@@ -113,6 +136,7 @@ impl MusicApp {
             None,
             stats_selected,
             collapsed,
+            12.8,
         ) {
             self.view = View::Stats;
         }
@@ -125,6 +149,7 @@ impl MusicApp {
             None,
             selected,
             collapsed,
+            12.8,
         ) {
             self.view = View::Settings;
         }
@@ -714,6 +739,7 @@ impl MusicApp {
         count: Option<usize>,
         selected: bool,
         collapsed: bool,
+        label_size: f32,
     ) -> bool {
         let p = self.p();
         let accent = self.accent();
@@ -781,7 +807,7 @@ impl MusicApp {
                 vec2((rect.width() - 78.0).max(40.0), 20.0),
             ),
             label,
-            12.8,
+            label_size,
             color,
         );
         if let Some(count) = count
