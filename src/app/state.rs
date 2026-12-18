@@ -113,7 +113,8 @@ impl Collection {
 }
 
 /// 歌单顺序规则：最近播放固定按播放时间倒序，不参与表头排序；
-/// 音乐库未显式排序时默认标题升序，喜欢与歌单保持用户的自然顺序。
+/// 三态排序（升序 / 降序 / 最新添加）：`sort=None` 表示「最新添加」，保持集合天然顺序
+/// （乐库为扫描顺序，喜欢 / 歌单为添加顺序），不再强制回落到标题升序。
 pub(crate) fn apply_list_order(
     tracks: &[Track],
     indices: &mut [usize],
@@ -125,9 +126,8 @@ pub(crate) fn apply_list_order(
     }
     if let Some(sort) = sort {
         crate::sort::sort_indices(tracks, indices, sort);
-    } else if collection == Collection::All {
-        crate::sort::sort_indices(tracks, indices, Sort::default());
     }
+    // None = 最新添加：保持天然顺序，不排序。
 }
 
 /// 浮层遮挡判定：点击位置落在任一浮层内时，由该浮层自己处理右键菜单。

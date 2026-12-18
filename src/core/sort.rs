@@ -153,8 +153,11 @@ impl Sort {
     }
 }
 
+/// 排序归一化键：中文按全拼（无声调），英文 / 数字按小写。
+/// 这样「蒲公英」(pugongying) 排在「知我」(zhiwo) 之前，符合用户对「拼音升序」的预期，
+/// 而不是 Unicode 码点序。拼音相同再用原字符串兜底，保证稳定。
 fn normalized(value: &str) -> String {
-    value.trim().to_lowercase()
+    crate::search::pinyin_full(value.trim())
 }
 
 fn title_of(track: &Track) -> String {
@@ -226,6 +229,17 @@ mod tests {
     }
 
     #[test]
+    fn chinese_titles_sort_by_pinyin_not_codepoint() {
+        // 用户反馈「知我不该排在蒲公英的约定前」：码点序里「知」(U+77E5) <「蒲」(U+84B2)，
+        // 会给出错误顺序；拼音序 pugongying < zhiwo 才是正确结果。
+        let tracks = vec![track("知我", "甲", "一"), track("蒲公英的约定", "乙", "二")];
+        let mut indices: Vec<usize> = (0..tracks.len()).collect();
+        sort_indices(&tracks, &mut indices, Sort::default());
+        let titles: Vec<&str> = indices.iter().map(|&i| tracks[i].title.as_str()).collect();
+        assert_eq!(titles, ["蒲公英的约定", "知我"], "中文标题按拼音升序");
+    }
+
+    #[test]
     fn clicking_same_column_flips_direction() {
         let sort = Sort::default();
         assert_eq!(sort.toggled(SortKey::Title).dir, SortDir::Desc);
@@ -248,7 +262,7 @@ mod tests {
             Sort::new(SortKey::Artist, SortDir::Asc),
         );
         let artists: Vec<&str> = indices.iter().map(|&i| tracks[i].artist.as_str()).collect();
-        assert_eq!(artists, ["丙", "乙", "甲"], "丙 < 乙 < 甲 按 Unicode 排序");
+        assert_eq!(artists, ["丙", "甲", "乙"], "拼音升序：bing < jia < yi");
 
         sort_indices(
             &tracks,
@@ -256,7 +270,7 @@ mod tests {
             Sort::new(SortKey::Album, SortDir::Desc),
         );
         let albums: Vec<&str> = indices.iter().map(|&i| tracks[i].album.as_str()).collect();
-        assert_eq!(albums, ["二", "三", "一"], "Unicode 降序：二 > 三 > 一");
+        assert_eq!(albums, ["一", "三", "二"], "拼音降序：yi > san > er");
     }
 
     #[test]

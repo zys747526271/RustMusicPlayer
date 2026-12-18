@@ -29,7 +29,7 @@ impl MusicApp {
             "音乐库",
             "外观与动效",
             "播放与队列",
-            "音效",
+            "快捷键",
             "歌词",
             "在线匹配",
             "存储与缓存",
@@ -70,7 +70,7 @@ impl MusicApp {
                             0 => self.section_library(ui, width),
                             1 => self.section_appearance(ui, width),
                             2 => self.section_playback(ui, width),
-                            3 => self.section_effect(ui, width),
+                            3 => self.section_keymap(ui, width),
                             4 => self.section_lyric(ui, width),
                             5 => self.section_online(ui, width),
                             6 => self.section_cache(ui, width),
@@ -83,7 +83,8 @@ impl MusicApp {
     }
 
     // ---------------------------------------------------------------- 音效设置
-
+    // 设置页的音效卡片已按要求移除（播放页常驻 EQ 面板仍是音效入口），保留备用。
+    #[allow(dead_code)]
     fn section_effect(&mut self, ui: &mut egui::Ui, width: f32) {
         let p = self.p();
         let accent = self.accent();
@@ -794,9 +795,14 @@ impl MusicApp {
                 self.toggle_nav();
             }
         });
+    }
 
-        // 快捷键改键（UI-125）：应用内作用域，不注册全局热键，改完即时生效。
-        ui.add_space(14.0);
+    // ---------------------------------------------------------------- 快捷键
+
+    /// 快捷键卡片：应用内作用域，不注册全局热键，改完即时生效。
+    fn section_keymap(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = self.p();
+        let accent = self.accent();
         widgets::card(ui, p, width, |ui| {
             card_heading(
                 ui,
@@ -1633,35 +1639,6 @@ impl MusicApp {
                 ui.label(theme::rich("· MIT OR Apache-2.0 开源", 10.2, p.text_dim));
             });
             ui.add_space(12.0);
-
-            // 快捷键：从 keymap 动态生成，反映改键结果（UI-125）
-            ui.horizontal(|ui| {
-                ui.label(theme::rich("快捷键", 11.6, p.text_muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(theme::rich("改键 →", 10.4, accent)).frame(false))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.settings_tab = 2; // 播放与队列
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            for action in crate::keymap::Action::ALL {
-                let binding = crate::keymap::binding_for(&self.config.keymap, action);
-                ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(p.card_active)
-                        .corner_radius(5.0)
-                        .inner_margin(egui::Margin::symmetric(7, 3))
-                        .show(ui, |ui| {
-                            ui.label(theme::rich(binding.display(), 10.4, p.text_muted));
-                        });
-                    ui.label(theme::rich(action.label(), 10.6, p.text_dim));
-                });
-            }
-            ui.add_space(8.0);
 
             // 目录项改为「打开文件夹」动作按钮（UI-125）
             ui.label(theme::rich("目录", 11.6, p.text_muted));
