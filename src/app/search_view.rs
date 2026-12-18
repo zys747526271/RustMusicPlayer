@@ -25,38 +25,42 @@ impl MusicApp {
             return;
         }
 
-        // ---- 搜索概览头（QQ 音乐式）：搜索词大字 + 命中统计 + 播放全部 ----
-        let header_h = 96.0;
+        // ---- 搜索概览头（与首页同源的克制式卡片头）：小徽章 + 搜索词 + 命中数 + 播放全部 ----
+        // 不再使用大面积粉红渐变（与首页「深色底 + 小面积强调」的质感冲突，且重复搜索词）。
+        let header_h = 76.0;
         let (head, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
         ui.painter().rect_filled(head, theme::RADIUS_CARD, p.card);
-        let (top, bottom) = (
-            theme::mix(accent, Color32::WHITE, 0.72),
-            theme::mix(accent, p.card, 0.78),
+        ui.painter().rect_stroke(
+            head,
+            theme::RADIUS_CARD,
+            egui::Stroke::new(1.0, p.hairline),
+            egui::StrokeKind::Inside,
         );
-        theme::horizontal_gradient_rounded(ui.painter(), head, theme::RADIUS_CARD, top, bottom);
         let badge =
-            Rect::from_center_size(pos2(head.left() + 34.0, head.center().y), Vec2::splat(52.0));
+            Rect::from_center_size(pos2(head.left() + 34.0, head.center().y), Vec2::splat(42.0));
         ui.painter()
-            .circle_filled(badge.center(), 26.0, theme::with_alpha(Color32::WHITE, 210));
+            .rect_filled(badge, theme::RADIUS_CTRL, theme::with_alpha(accent, 38));
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(badge.center(), Vec2::splat(24.0)),
+            Rect::from_center_size(badge.center(), Vec2::splat(20.0)),
             Icon::Search,
             accent,
         );
-        let tx = badge.right() + 18.0;
-        ui.painter().text(
-            pos2(tx, head.top() + 30.0),
-            egui::Align2::LEFT_CENTER,
-            format!("搜索 “{}”", self.home_search),
-            FontId::proportional(18.0),
+        let tx = badge.right() + 16.0;
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(pos2(tx, head.top() + 14.0), vec2(width - 200.0, 22.0)),
+            &format!("搜索 “{}”", self.home_search),
+            17.0,
             p.text,
         );
-        ui.painter().text(
-            pos2(tx, head.top() + 58.0),
-            egui::Align2::LEFT_CENTER,
-            format!("“{}” 的搜索结果", self.home_search),
-            FontId::proportional(11.5),
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(pos2(tx, head.top() + 40.0), vec2(width - 200.0, 18.0)),
+            &format!("找到 {} 首相关结果", self.home_results.len()),
+            11.0,
             p.text_dim,
         );
         // 播放全部：把命中的歌曲按结果顺序整份入队播放。
@@ -170,28 +174,13 @@ impl MusicApp {
         doc.matches(&terms)
     }
 
-    /// 歌曲 Tab：命中曲目列表，显示歌词命中摘要，双击播放，歌手/专辑可点进详情。
+    /// 歌曲 Tab：卡片化命中列表。
+    /// 列布局（表头与数据行共用同一组 x，严格对齐）：序号 | 封面 | 歌名/歌手 | 专辑 | 时长。
     fn draw_search_songs(&mut self, ui: &mut egui::Ui, width: f32, p: Palette, accent: Color32) {
-        // 结果表头（QQ 音乐式：歌名/歌手 · 专辑 · 时长）
-        ui.painter().text(
-            pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 6.0),
-            egui::Align2::LEFT_TOP,
-            "歌名 / 歌手",
-            FontId::proportional(10.5),
-            p.text_dim,
-        );
-        ui.painter().text(
-            pos2(ui.cursor().min.x + width - 4.0, ui.cursor().min.y + 6.0),
-            egui::Align2::RIGHT_TOP,
-            "专辑 · 时长",
-            FontId::proportional(10.5),
-            p.text_dim,
-        );
-        ui.add_space(18.0);
         let results = self.home_results.clone();
         let terms = search_terms(&self.home_search);
         // 搜索意图判定：元数据命中说明是在找歌名 / 歌手 / 专辑，不联想歌词；
-        // 只有歌词命中且元数据没命中（或长句带虚词）时，才在歌曲下方显示「词：…」。
+        // 只有歌词命中且元数据没命中（或长句带虚词）时，才在歌曲副行显示「词：…」。
         let query = self.home_search.trim().to_lowercase();
         let mut metadata_exact = false;
         let mut lyric_hits = 0usize;
@@ -203,13 +192,67 @@ impl MusicApp {
                 {
                     metadata_exact = true;
                 }
-            }
-            if search::lyric_match(&self.tracks[index].lyrics, &terms).is_some() {
-                lyric_hits += 1;
+                if search::lyric_match(&track.lyrics, &terms).is_some() {
+                    lyric_hits += 1;
+                }
             }
         }
         let show_lyric = search::is_lyric_intent(&self.home_search, metadata_exact, lyric_hits);
-        let row_h = 54.0;
+
+        // ---- 列布局：表头与数据行共用，保证严格对齐、填满宽度 ----
+        let cover_size = 44.0;
+        let cover_off = 36.0;
+        let name_off = cover_off + cover_size + 14.0; // 94
+        let duration_w = 52.0;
+        let album_w = 180.0;
+        let duration_off = width - duration_w - 10.0;
+        let album_off = duration_off - album_w - 18.0;
+        let name_w = (album_off - name_off - 12.0).max(140.0);
+
+        // 表头
+        let (hdr, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(hdr.left() + name_off, hdr.top() + 4.0),
+                vec2(name_w, 16.0),
+            ),
+            "歌名 / 歌手",
+            10.5,
+            p.text_dim,
+        );
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(hdr.left() + album_off, hdr.top() + 4.0),
+                vec2(album_w, 16.0),
+            ),
+            "专辑",
+            10.5,
+            p.text_dim,
+        );
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(hdr.left() + duration_off, hdr.top() + 4.0),
+                vec2(duration_w, 16.0),
+            ),
+            "时长",
+            10.5,
+            p.text_dim,
+        );
+        ui.painter().line_segment(
+            [
+                pos2(hdr.left(), hdr.bottom() - 2.0),
+                pos2(hdr.right(), hdr.bottom() - 2.0),
+            ],
+            egui::Stroke::new(1.0, p.divider),
+        );
+
+        let row_h = 60.0;
         if results.is_empty() {
             widgets::empty_state(
                 ui,
@@ -232,20 +275,57 @@ impl MusicApp {
                     };
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                    if response.hovered() {
+                    let hovered = response.hovered();
+                    if hovered {
                         ui.painter()
                             .rect_filled(rect, theme::RADIUS_SM, p.card_hover);
                     }
-                    let cover =
-                        Rect::from_min_size(rect.min + vec2(4.0, 5.0), Vec2::splat(row_h - 10.0));
-                    self.draw_cover(ui, cover, index, 6);
+                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
 
-                    let tx = rect.left() + row_h + 4.0;
-                    let tw = (rect.width() - row_h - 12.0).max(40.0);
+                    // 序号（hover 时变为红色播放按钮）
+                    let seq_center = pos2(rect.left() + 18.0, rect.center().y);
+                    let seq_hit = Rect::from_center_size(seq_center, Vec2::splat(30.0));
+                    let play = ui
+                        .interact(seq_hit, ui.scope_id().with(("s_play", row)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if hovered {
+                        ui.painter().circle_filled(seq_center, 14.0, accent);
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(seq_center, Vec2::splat(13.0)),
+                            Icon::Play,
+                            Color32::WHITE,
+                        );
+                    } else {
+                        theme::text_center(
+                            ui.painter(),
+                            ui,
+                            seq_hit,
+                            &format!("{:02}", row + 1),
+                            11.0,
+                            p.text_dim,
+                        );
+                    }
+                    if play.clicked() {
+                        self.play_single_immediate(index);
+                    }
+
+                    // 圆角封面
+                    let cover = Rect::from_min_size(
+                        pos2(rect.left() + cover_off, rect.center().y - cover_size / 2.0),
+                        Vec2::splat(cover_size),
+                    );
+                    self.draw_cover(ui, cover, index, 8);
+
+                    // 歌名
+                    let name_rect = Rect::from_min_size(
+                        pos2(rect.left() + name_off, rect.top() + 9.0),
+                        vec2(name_w, 18.0),
+                    );
                     theme::text_in(
                         ui.painter(),
                         ui,
-                        Rect::from_min_size(pos2(tx, rect.top() + 5.0), vec2(tw, 18.0)),
+                        name_rect,
                         &self.track_title(index),
                         12.8,
                         if self.current == Some(index) {
@@ -254,20 +334,10 @@ impl MusicApp {
                             p.text
                         },
                     );
-                    // 副行：歌手 · 专辑（可点进详情）+ 歌词命中摘要
+
+                    // 副行：歌手（可点进详情）+ 歌词命中摘要（歌词意图时显示）
                     let artist = self.track_artist(index);
-                    let album = self
-                        .tracks
-                        .get(index)
-                        .map(|t| {
-                            if t.album.trim().is_empty() {
-                                "未知专辑"
-                            } else {
-                                t.album.as_str()
-                            }
-                        })
-                        .unwrap_or("未知专辑");
-                    let mut sub = format!("{artist} · {album}");
+                    let mut sub = artist.clone();
                     if show_lyric
                         && let Some(hit) = search::lyric_match(&self.tracks[index].lyrics, &terms)
                         && let Some(text) = self.tracks[index].lyrics.get(hit.line)
@@ -283,21 +353,22 @@ impl MusicApp {
                         } else {
                             lyric
                         };
-                        sub = format!("{sub}  ·  词：{preview}");
+                        sub = format!("{artist}  ·  词：{preview}");
                     }
                     theme::text_in(
                         ui.painter(),
                         ui,
-                        Rect::from_min_size(pos2(tx, rect.top() + 25.0), vec2(tw, 15.0)),
+                        Rect::from_min_size(
+                            pos2(rect.left() + name_off, rect.top() + 33.0),
+                            vec2(name_w, 15.0),
+                        ),
                         &sub,
                         10.2,
                         p.text_dim,
                     );
-
-                    // 歌手 / 专辑名命中区：点击进详情页
                     let artist_rect = Rect::from_min_size(
-                        pos2(tx, rect.top() + 23.0),
-                        vec2(artist.chars().count() as f32 * 11.0, 18.0),
+                        pos2(rect.left() + name_off, rect.top() + 31.0),
+                        vec2((artist.chars().count() as f32 * 11.0).min(name_w), 18.0),
                     );
                     if ui
                         .interact(
@@ -310,7 +381,55 @@ impl MusicApp {
                     {
                         self.queue_detail(DetailKind::Artist, &artist);
                     }
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+
+                    // 专辑列（可点进详情）
+                    let album = self
+                        .tracks
+                        .get(index)
+                        .map(|t| {
+                            if t.album.trim().is_empty() {
+                                "未知专辑"
+                            } else {
+                                t.album.as_str()
+                            }
+                        })
+                        .unwrap_or("未知专辑")
+                        .to_string();
+                    let album_rect = Rect::from_min_size(
+                        pos2(rect.left() + album_off, rect.center().y - 9.0),
+                        vec2(album_w, 18.0),
+                    );
+                    theme::text_in(ui.painter(), ui, album_rect, &album, 11.0, p.text_muted);
+                    if ui
+                        .interact(
+                            album_rect,
+                            ui.scope_id().with(("s_album", row)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.queue_detail(DetailKind::Album, &album);
+                    }
+
+                    // 时长列
+                    let dur = self
+                        .tracks
+                        .get(index)
+                        .map(|t| format_time(t.duration))
+                        .unwrap_or_default();
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        Rect::from_min_size(
+                            pos2(rect.left() + duration_off, rect.center().y - 9.0),
+                            vec2(duration_w, 18.0),
+                        ),
+                        &dur,
+                        11.0,
+                        p.text_dim,
+                    );
+
                     if response.double_clicked() {
                         self.play_single_immediate(index);
                     }
@@ -558,7 +677,7 @@ impl MusicApp {
         ui: &mut egui::Ui,
         width: f32,
         count: usize,
-        _p: Palette,
+        p: Palette,
         accent: Color32,
         mut paint: F,
     ) where
@@ -581,6 +700,23 @@ impl MusicApp {
                     grid.min.y + r as f32 * (cell + 40.0 + gap),
                 ),
                 Vec2::splat(cell),
+            );
+            // 统一圆角卡片底 + hover 浮起反馈（与歌曲卡片同源）
+            let card_rect = Rect::from_min_max(
+                rect.min - vec2(7.0, 7.0),
+                pos2(rect.right() + 7.0, rect.bottom() + 40.0),
+            );
+            let hovered = ui
+                .interact(
+                    card_rect,
+                    ui.scope_id().with(("entity_card", i)),
+                    Sense::hover(),
+                )
+                .hovered();
+            ui.painter().rect_filled(
+                card_rect,
+                theme::RADIUS_CARD,
+                if hovered { p.card_hover } else { p.card },
             );
             paint(self, ui, rect, i);
         }
