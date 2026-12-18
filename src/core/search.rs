@@ -150,6 +150,95 @@ fn push_field_forms(field: &str, forms: &mut Vec<String>) {
     }
 }
 
+/// 搜索意图：本次输入是「找歌词」还是「找歌名 / 歌手 / 专辑」。
+///
+/// 主流音乐软件会先判定意图：只有明显是歌词片段时才在歌曲结果下挂「词：…」摘要；
+/// 搜歌名 / 歌手 / 拼音缩写时不做歌词联想，避免满屏无关歌词。
+///
+/// 判定优先级：
+/// 1. 元数据（标题 / 歌手 / 专辑）整串命中且查询不长 → 实体意图，不显示歌词；
+/// 2. 元数据未命中但歌词命中 → 歌词意图，显示摘要；
+/// 3. 元数据命中但不完整 / 两边都命中时，用启发式兜底（虚词 / 标点 / 长句）。
+pub fn is_lyric_intent(query: &str, metadata_exact: bool, lyric_hits: usize) -> bool {
+    let q = query.trim();
+    if q.is_empty() || lyric_hits == 0 {
+        return false;
+    }
+    let len = q.chars().count();
+    // 短查询整串命中歌名 / 歌手 / 专辑：几乎必然是实体检索，不做歌词联想。
+    // 「蒲公英的约定」「晴天」「zhoujielun」这类即使歌词里也有，也不该挂歌词摘要。
+    if metadata_exact && len <= 7 {
+        return false;
+    }
+    if !metadata_exact && len <= 4 {
+        // 短词且元数据没有整串命中：可能只是模糊命中，仍不联想歌词
+        return false;
+    }
+    // 靠句式特征区分长句。
+    const MARKERS: &[&str] = &[
+        "的",
+        "了",
+        "着",
+        "过",
+        "我",
+        "你",
+        "他",
+        "她",
+        "我们",
+        "你们",
+        "是",
+        "在",
+        "有",
+        "不",
+        "就",
+        "还",
+        "都",
+        "也",
+        "要",
+        "会",
+        "能",
+        "可",
+        "把",
+        "被",
+        "让",
+        "给",
+        "和",
+        "与",
+        "而",
+        "但",
+        "却",
+        "所以",
+        "因为",
+        "如果",
+        "什么",
+        "怎么",
+        "为什么",
+        "i love",
+        "you are",
+        "never",
+        "i'm",
+        "don't",
+        "my heart",
+    ];
+    let lower = q.to_lowercase();
+    if len >= 5 && MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if len >= 5
+        && q.chars()
+            .any(|c| matches!(c, '，' | '。' | '！' | '？' | '；' | '：' | ',' | '!' | '?'))
+    {
+        return true;
+    }
+    if len >= 9 && has_cjk(q) {
+        return true;
+    }
+    if lower.split_whitespace().count() >= 3 && len >= 14 {
+        return true;
+    }
+    false
+}
+
 /// 限制上限的编辑距离判定：超过 `max` 即提前返回 false。
 /// 按 char 计，兼容中文与英文。
 pub fn edit_distance_leq(a: &str, b: &str, max: usize) -> bool {
@@ -386,6 +475,31 @@ mod tests {
         // 「刮风这天我试过」= 7 个 char，命中从第 7 个开始
         assert_eq!(hit.start, 7);
         assert_eq!(hit.end, 11);
+    }
+
+    #[test]
+    fn lyric_intent_prefers_metadata_over_lyric() {
+        // 搜歌名：即使歌词里也有这几个字，也不该联想歌词摘要
+        assert!(!is_lyric_intent("蒲公英的约定", true, 3));
+        assert!(!is_lyric_intent("晴天", true, 4));
+        assert!(!is_lyric_intent("周杰伦", true, 2));
+    }
+
+    #[test]
+    fn lyric_intent_shows_snippet_for_lyric_only_query() {
+        // 元数据没整串命中、歌词命中且带句式：歌词意图
+        assert!(is_lyric_intent("刮风这天我试过握着你手", false, 2));
+        // 两边都命中但带明显歌词虚词 / 长句：仍判为歌词
+        assert!(is_lyric_intent("爱情是什么形状的", false, 5));
+        assert!(is_lyric_intent("你是我想要珍惜的人", false, 5));
+    }
+
+    #[test]
+    fn lyric_intent_no_lyric_hit_never_shows_snippet() {
+        assert!(!is_lyric_intent("随便一句歌词", false, 0));
+        assert!(!is_lyric_intent("", false, 3));
+        // 拼音缩写属于实体检索
+        assert!(!is_lyric_intent("zhoujielun", false, 0));
     }
 
     #[test]

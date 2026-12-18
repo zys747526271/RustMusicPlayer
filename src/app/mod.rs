@@ -18,6 +18,7 @@ mod nav;
 mod player_bar;
 mod playing_view;
 mod queue;
+mod recommend_view;
 mod search_view;
 mod settings_view;
 mod state;
@@ -226,6 +227,11 @@ pub struct MusicApp {
     view: View,
     /// 退出播放页后回到的视图
     previous_view: View,
+    /// 全局页面导航历史：标题栏前进 / 后退按钮使用（不含播放页开合）
+    nav_back: Vec<View>,
+    nav_forward: Vec<View>,
+    /// 前进 / 后退刚切到的目标 body，下一帧据此跳过历史记录，避免自记录
+    nav_suppress: Option<View>,
     view_mode: ViewMode,
     collection: Collection,
     covers: CoverCache,
@@ -351,6 +357,12 @@ pub struct MusicApp {
     play_queue: Vec<usize>,
     play_cursor: usize,
     play_seed: u64,
+    /// 推荐列表二级页当前种类
+    recommend_kind: RecommendKind,
+    /// 进入推荐二级页前的视图，返回时恢复
+    recommend_from: View,
+    /// 猜你喜欢接力：算法候选池（按序消费）与已入队曲目，剩余 ≤5 首时再补 5 首。
+    guess_flow: Option<GuessFlow>,
     /// 随机跳转的权重缓存（与 play_queue 对齐）；每播 JUMP_RECALC 首才重算，省算力。
     jump_weights: Vec<f32>,
     /// 距离上次重算权重已经跳过的曲数。
@@ -572,6 +584,9 @@ impl MusicApp {
             resume_pos: None,
             view: View::Home,
             previous_view: View::Home,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            nav_suppress: None,
             view_mode,
             collection: Collection::All,
             covers: CoverCache::new(),
@@ -650,6 +665,9 @@ impl MusicApp {
             play_queue: Vec::new(),
             play_cursor: 0,
             play_seed: 0x1234_5678,
+            recommend_kind: RecommendKind::Daily,
+            recommend_from: View::Home,
+            guess_flow: None,
             jump_weights: Vec::new(),
             jump_since_recalc: 0,
             play_next_override: None,
@@ -713,6 +731,42 @@ impl MusicApp {
         } else {
             view
         }
+    }
+
+    /// 标题栏全局后退：回到上一个访问过的视图。播放页开合不算一次导航。
+    fn nav_go_back(&mut self) {
+        let Some(target) = self.nav_back.pop() else {
+            return;
+        };
+        let current = self.body_view();
+        self.nav_forward.push(current);
+        self.nav_suppress = Some(target);
+        self.apply_nav_target(target);
+    }
+
+    /// 标题栏全局前进：重新进入后退前的视图。
+    fn nav_go_forward(&mut self) {
+        let Some(target) = self.nav_forward.pop() else {
+            return;
+        };
+        let current = self.body_view();
+        self.nav_back.push(current);
+        self.nav_suppress = Some(target);
+        self.apply_nav_target(target);
+    }
+
+    /// 应用导航目标视图；详情页已经被关闭时退回音乐库，避免空页。
+    fn apply_nav_target(&mut self, target: View) {
+        let target = if target == View::Detail && self.detail.is_none() {
+            View::Library
+        } else if target == View::Search && self.home_search.trim().is_empty() {
+            View::Home
+        } else {
+            target
+        };
+        self.view = target;
+        self.zoom_target = 0.0;
+        self.nav_suppress = Some(target);
     }
 
     fn p(&self) -> Palette {
@@ -1042,6 +1096,56 @@ impl MusicApp {
         self.select_mode = false;
         self.selection.clear();
         self.selected = None;
+        self.rebuild_visible();
+    }
+
+    /// 打开推荐列表二级页：把推荐曲目直接作为 visible 展示，复用乐库曲目表。
+    fn open_recommend(&mut self, kind: RecommendKind) {
+        self.ensure_recommendations();
+        let keys = match kind {
+            RecommendKind::GuessLike => &self.store.recommend_cache.guess_like,
+            RecommendKind::Daily => &self.store.recommend_cache.daily,
+            RecommendKind::NewSongs => &self.store.recommend_cache.new_songs,
+        };
+        let indices = self.keys_to_indices(keys);
+        if indices.is_empty() {
+            self.notify("这个推荐列表还没有曲目，先多听几首吧");
+            return;
+        }
+        self.recommend_from = self.body_view();
+        self.recommend_kind = kind;
+        self.visible = indices;
+        self.detail = None;
+        self.sort = None;
+        self.search.clear();
+        self.view = View::Recommend;
+        self.zoom_target = 0.0;
+        self.select_mode = false;
+        self.selection.clear();
+        self.selected = None;
+    }
+
+    /// 推荐页「播放全部」：直接把当前推荐列表加入队列并播放。
+    fn play_recommend_all(&mut self) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let source = self.visible.clone();
+        let first = source[0];
+        self.play_queue = source.clone();
+        self.queue_source = source;
+        self.queue_scope = None;
+        self.queue_removed.clear();
+        self.play_cursor = 0;
+        self.play_next_override = None;
+        self.guess_flow = None;
+        self.recalc_jump_weights();
+        self.start_track(first);
+    }
+
+    /// 关闭推荐二级页，恢复进入前的视图。
+    fn close_recommend(&mut self) {
+        self.view = self.recommend_from;
         self.rebuild_visible();
     }
 
@@ -1534,12 +1638,75 @@ impl MusicApp {
         }
     }
 
+    /// 猜你喜欢接力：按算法候选建立 5 首初始队列并开始播放。
+    /// 候选池按推荐序保存，剩余不足 5 首时自动再补 5 首（滚动接力）。
+    fn start_guess_flow(&mut self) {
+        self.ensure_recommendations();
+        let keys = self.store.recommend_cache.guess_like.clone();
+        let candidates: Vec<usize> = self.keys_to_indices(&keys);
+        if candidates.is_empty() {
+            self.notify("还没有足够的听歌数据，先多听几首吧");
+            return;
+        }
+        let first_batch: Vec<usize> = candidates.iter().copied().take(5).collect();
+        let batch_len = first_batch.len().min(5);
+        let used: HashSet<usize> = first_batch.iter().copied().collect();
+        let first = first_batch[0];
+        self.play_queue = first_batch;
+        self.queue_source = candidates.clone();
+        self.queue_scope = None;
+        self.queue_removed.clear();
+        self.play_cursor = 0;
+        self.play_next_override = None;
+        self.guess_flow = Some(GuessFlow {
+            candidates,
+            cursor: batch_len,
+            used,
+        });
+        self.recalc_jump_weights();
+        self.start_track(first);
+        self.notify("猜你喜欢已开始 · 播完会自动续上");
+    }
+
+    /// 猜你喜欢滚动补位：当前曲目之后剩余不足 5 首时，从算法候选里再取 5 首追加。
+    /// 已入队的曲目不会重复；候选耗尽则结束接力。
+    fn refill_guess_flow(&mut self) {
+        let Some(flow) = self.guess_flow.as_mut() else {
+            return;
+        };
+        let position = self
+            .current
+            .and_then(|index| self.play_queue.iter().position(|&item| item == index))
+            .unwrap_or(self.play_cursor);
+        let remaining = self.play_queue.len().saturating_sub(position + 1);
+        if remaining > 5 {
+            return;
+        }
+        let mut added = 0usize;
+        while added < 5 && flow.cursor < flow.candidates.len() {
+            let candidate = flow.candidates[flow.cursor];
+            flow.cursor += 1;
+            if flow.used.insert(candidate) {
+                self.play_queue.push(candidate);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            tracing::info!(added, "猜你喜欢滚动补位");
+        }
+        if flow.cursor >= flow.candidates.len() {
+            // 候选耗尽：保留已追加的队列，但停止接力
+            self.guess_flow = None;
+        }
+    }
+
     /// 集合型数据源点播：把当前可见列表整份刷新进队列，保持其自然顺序（不洗牌）。
     ///
     /// 点播第 N 首，队列里它仍在第 N 位，并从它开始按自然顺序往后播。
     /// 乐库不走这里（`activates_single_track`），只注入单曲，避免整库物化。
     /// 随机模式也沿用这条自然队列，切曲时用 `pick_jump` 加权跳转。
     fn build_queue(&mut self, anchor: Option<usize>) {
+        self.guess_flow = None;
         let source = self.current_scope();
         let queue = source.clone();
         self.queue_source = source;
@@ -1675,6 +1842,7 @@ impl MusicApp {
         if index >= self.tracks.len() {
             return;
         }
+        self.guess_flow = None;
         if self.play_queue.is_empty() {
             // 冷启动无队列：退化为仅此一曲的最小队列，不物化整个乐库。
             self.queue_source = vec![index];
@@ -2514,6 +2682,17 @@ impl MusicApp {
         // 主视图切换淡入（曲库 ↔ 设置 / 进入播放页前）
         let body = self.body_view();
         if body != self.last_body_view {
+            // 全局前进 / 后退历史：播放页开合不改变 body，不会被记录进来。
+            // 自己触发的跳转用 nav_suppress 标记跳过，避免来回自记录。
+            if self.nav_suppress == Some(body) {
+                self.nav_suppress = None;
+            } else {
+                self.nav_back.push(self.last_body_view);
+                if self.nav_back.len() > 64 {
+                    self.nav_back.remove(0);
+                }
+                self.nav_forward.clear();
+            }
             self.last_body_view = body;
             self.view_fade = 0.0;
         } else if self.view_fade < 1.0 {
@@ -2597,6 +2776,11 @@ impl MusicApp {
             if engine_loaded {
                 self.seek_secs = advance_play_clock(self.seek_secs, dt, self.playing());
             }
+        }
+
+        // 猜你喜欢滚动接力：剩余不足 5 首时按算法再补 5 首，避免播完断档。
+        if self.guess_flow.is_some() && self.playing() {
+            self.refill_guess_flow();
         }
 
         // 累计真实收听秒数：暂停 / 缓冲期间不增长，seek 不影响（按听歌时长计次）。
@@ -2847,6 +3031,22 @@ impl MusicApp {
                 i.modifiers.alt,
             )
         });
+        // 全局页面前进 / 后退：Alt+←/→，独立于可改键表（浏览器式页面导航，不与播放切曲混用）。
+        if alt
+            && !ctrl
+            && !shift
+            && self.rebinding.is_none()
+            && !ctx.memory(|m| m.focused().is_some())
+        {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.nav_go_back();
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                self.nav_go_forward();
+                return;
+            }
+        }
         // 改键捕获（UI-125）：等待新按键时，Esc 取消，其它键写成该动作的新绑定。
         if let Some(action) = self.rebinding {
             if let Some(name) = pressed {
@@ -4185,6 +4385,7 @@ impl MusicApp {
                         View::Stats => self.draw_stats(ui),
                         View::Detail => self.draw_detail(ui),
                         View::Search => self.draw_search_page(ui),
+                        View::Recommend => self.draw_recommend_page(ui),
                         View::Playing => {}
                     }
                 });

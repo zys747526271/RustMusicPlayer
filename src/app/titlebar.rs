@@ -26,7 +26,8 @@ impl MusicApp {
 
         let buttons_w = 44.0 * 3.0;
         // 顶部常驻全局搜索框（短），占据标题区中段；拖动区从其右侧开始，互不抢交互。
-        let search_left = bar.left() + 150.0;
+        // 左侧为前进/后退预留 68px，避免与全局导航按钮重叠。
+        let search_left = bar.left() + 218.0;
         let search_w = 220.0;
         let drag_rect = Rect::from_min_max(
             pos2(search_left + search_w + 8.0, bar.top()),
@@ -46,6 +47,52 @@ impl MusicApp {
         }
         if drag.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        }
+
+        // ---- 左侧：全局前进 / 后退（非播放页）
+        if !playing {
+            for (index, (enabled, icon, tooltip)) in [
+                (!self.nav_back.is_empty(), Icon::ChevronLeft, "后退 (Alt+←)"),
+                (
+                    !self.nav_forward.is_empty(),
+                    Icon::ChevronRight,
+                    "前进 (Alt+→)",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let center = pos2(bar.left() + 74.0 + index as f32 * 30.0, bar.center().y);
+                let hit = Rect::from_center_size(center, Vec2::splat(28.0));
+                let response = ui
+                    .interact(hit, Id::unique(("nav_hist", index)), Sense::click())
+                    .on_hover_cursor(if enabled {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::Default
+                    })
+                    .on_hover_text(tooltip);
+                if enabled && response.hovered() {
+                    ui.painter().rect_filled(hit, 6.0, p.hover_wash());
+                }
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(center, Vec2::splat(16.0)),
+                    icon,
+                    if enabled {
+                        p.text
+                    } else {
+                        theme::mix(p.text_muted, p.bg, 0.35)
+                    },
+                );
+                if enabled && response.clicked() {
+                    if index == 0 {
+                        self.nav_go_back();
+                    } else {
+                        self.nav_go_forward();
+                    }
+                }
+            }
         }
 
         // ---- 左侧
@@ -91,8 +138,10 @@ impl MusicApp {
         }
 
         let title = if playing { "正在播放" } else { APP_TITLE };
+        // 非播放页时标题放到导航按钮之后，避免与前进/后退重叠。
+        let title_x = if playing { x } else { bar.left() + 122.0 };
         ui.painter().text(
-            pos2(x, bar.center().y),
+            pos2(title_x, bar.center().y),
             egui::Align2::LEFT_CENTER,
             title,
             FontId::proportional(12.6),

@@ -4,6 +4,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod config;
+pub(crate) mod greeting;
 pub(crate) mod heat;
 pub(crate) mod keymap;
 pub(crate) mod library;

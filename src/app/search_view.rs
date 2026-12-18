@@ -89,6 +89,25 @@ impl MusicApp {
         ui.add_space(6.0);
         let results = self.home_results.clone();
         let terms = search_terms(&self.home_search);
+        // 搜索意图判定：元数据命中说明是在找歌名 / 歌手 / 专辑，不联想歌词；
+        // 只有歌词命中且元数据没命中（或长句带虚词）时，才在歌曲下方显示「词：…」。
+        let query = self.home_search.trim().to_lowercase();
+        let mut metadata_exact = false;
+        let mut lyric_hits = 0usize;
+        for &index in &results {
+            if let Some(track) = self.tracks.get(index) {
+                if [&track.title, &track.artist, &track.album]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&query))
+                {
+                    metadata_exact = true;
+                }
+            }
+            if search::lyric_match(&self.tracks[index].lyrics, &terms).is_some() {
+                lyric_hits += 1;
+            }
+        }
+        let show_lyric = search::is_lyric_intent(&self.home_search, metadata_exact, lyric_hits);
         let row_h = 54.0;
         if results.is_empty() {
             widgets::empty_state(
@@ -148,7 +167,8 @@ impl MusicApp {
                         })
                         .unwrap_or("未知专辑");
                     let mut sub = format!("{artist} · {album}");
-                    if let Some(hit) = search::lyric_match(&self.tracks[index].lyrics, &terms)
+                    if show_lyric
+                        && let Some(hit) = search::lyric_match(&self.tracks[index].lyrics, &terms)
                         && let Some(text) = self.tracks[index].lyrics.get(hit.line)
                     {
                         let lyric: String = text

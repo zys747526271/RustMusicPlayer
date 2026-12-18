@@ -14,8 +14,8 @@ mod ui;
 // 避免几十处调用点因目录调整而改动。
 #[allow(unused_imports)]
 pub(crate) use core::{
-    cache, config, heat, keymap, library, lyrics, marquee, paging, paths, persist, recommend,
-    search, shuffle, sort, stats, store, text, word_lyrics,
+    cache, config, greeting, heat, keymap, library, lyrics, marquee, paging, paths, persist,
+    recommend, search, shuffle, sort, stats, store, text, word_lyrics,
 };
 #[allow(unused_imports)]
 pub(crate) use media::{apo, artifacts, audio, cover, effects, embed, md5, smtc};

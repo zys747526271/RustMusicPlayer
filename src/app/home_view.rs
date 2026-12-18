@@ -154,19 +154,9 @@ impl MusicApp {
         let total_h = 196.0;
         let (row, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
 
-        // 大卡：猜你喜欢
+        // 大卡：猜你喜欢（时段问候 + 黑胶胶片 + 协调渐变 + 一键接力播放）
         let big = Rect::from_min_size(row.min, vec2(big_w, total_h));
-        self.draw_feature_card(
-            ui,
-            big,
-            "猜你喜欢",
-            "按你的口味为你推荐",
-            guess,
-            true,
-            p,
-            accent,
-            "card_guess",
-        );
+        self.draw_guess_card(ui, big, guess, p, accent);
 
         // 右侧两张小卡
         let small_h = (total_h - gap) / 2.0;
@@ -180,7 +170,7 @@ impl MusicApp {
             "每日推荐",
             "每天 20 首 · 试新",
             &daily,
-            false,
+            RecommendKind::Daily,
             p,
             accent,
             "card_daily",
@@ -195,14 +185,161 @@ impl MusicApp {
             "新歌推荐",
             "最近没听过的曲目",
             &new_songs,
-            false,
+            RecommendKind::NewSongs,
             p,
             accent,
             "card_new",
         );
     }
 
-    /// 单张推荐卡：大卡用大封面铺底+底部渐变标题，小卡用左侧封面+右侧标题。
+    /// 猜你喜欢大卡：时段问候大标题 + 应景短句 + 黑胶胶片（推荐曲目封面）
+    /// + 从封面主色生成的协调渐变背景 + 左下角一键播放（按算法滚动接力）。
+    fn draw_guess_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        keys: &[String],
+        p: Palette,
+        accent: Color32,
+    ) {
+        use crate::greeting::{self, Period};
+
+        // 时段问候：按本地时间取时段，按自然日选应景短句（一周不重样）
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let local = now as i64 + 8 * 3600; // 东八区本地秒；软件面向中文用户
+        let hour = ((local / 3600) % 24) as u32;
+        let period = Period::from_hour(hour);
+        let title = period.title();
+        let line = greeting::pick_line(period, local as u64);
+
+        let indices = self.keys_to_indices(keys);
+        let anchor = indices.first().copied();
+        let response = ui
+            .interact(rect, ui.scope_id().with("card_guess"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+
+        // 背景渐变：从推荐曲目封面主色派生，和封面协调；无封面时回落强调色。
+        let (top, bottom) = anchor
+            .and_then(|index| self.tracks.get(index))
+            .and_then(|track| {
+                self.covers
+                    .colors_for(&track.path, track.cover_bytes.as_deref())
+                    .map(|colors| colors.colors)
+            })
+            .map(|colors| {
+                let base = colors[0];
+                (
+                    theme::mix(base, Color32::WHITE, 0.42),
+                    theme::mix(colors[2], theme::mix(base, accent, 0.25), 0.35),
+                )
+            })
+            .unwrap_or((
+                theme::mix(accent, Color32::WHITE, 0.55),
+                theme::mix(accent, p.bg, 0.25),
+            ));
+        ui.painter().rect_filled(rect, theme::RADIUS_CARD, top);
+        theme::horizontal_gradient(ui.painter(), rect, top, bottom);
+        ui.painter().rect_stroke(
+            rect,
+            theme::RADIUS_CARD,
+            egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 28)),
+            egui::StrokeKind::Inside,
+        );
+
+        if response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                theme::RADIUS_CARD,
+                theme::with_alpha(Color32::WHITE, 16),
+            );
+        }
+
+        // 左侧文案：问候大标题 + 应景短句，深色文字保证浅色渐变上可读。
+        let text_color = Color32::from_rgb(28, 30, 40);
+        let sub_color = Color32::from_rgb(58, 62, 76);
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(rect.left() + 16.0, rect.top() + 24.0),
+                vec2(rect.width() * 0.48, 34.0),
+            ),
+            title,
+            26.0,
+            text_color,
+        );
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(rect.left() + 16.0, rect.top() + 62.0),
+                vec2(rect.width() * 0.48, 44.0),
+            ),
+            line,
+            12.5,
+            sub_color,
+        );
+
+        // 左下角播放按钮：一键拉起猜你喜欢算法（5 首 + 滚动补位接力）。
+        let btn = Rect::from_center_size(
+            pos2(rect.left() + 38.0, rect.bottom() - 30.0),
+            Vec2::splat(38.0),
+        );
+        let play = ui
+            .interact(btn, ui.scope_id().with("guess_play"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("播放猜你喜欢（自动接力）");
+        let btn_hover = play.hovered();
+        ui.painter().circle_filled(
+            btn.center(),
+            19.0,
+            if btn_hover {
+                accent.gamma_multiply(0.85)
+            } else {
+                accent
+            },
+        );
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(btn.center(), Vec2::splat(16.0)),
+            Icon::Play,
+            Color32::WHITE,
+        );
+        if play.clicked() {
+            self.start_guess_flow();
+        }
+
+        // 右侧黑胶胶片：外圈唱片 + 中心贴推荐曲目封面 + 中心孔。
+        let disc_r = rect.height() * 0.36;
+        let disc_center = pos2(rect.right() - disc_r - 22.0, rect.center().y + 6.0);
+        ui.painter()
+            .circle_filled(disc_center, disc_r, Color32::from_rgb(24, 24, 28));
+        for r in [0.82, 0.66, 0.5] {
+            ui.painter().circle_stroke(
+                disc_center,
+                disc_r * r,
+                egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 26)),
+            );
+        }
+        if let Some(index) = anchor {
+            let label_r = disc_r * 0.36;
+            let label = Rect::from_center_size(disc_center, Vec2::splat(label_r * 2.0));
+            self.draw_cover(ui, label, index, label_r as u8);
+            ui.painter()
+                .circle_filled(disc_center, 4.0, Color32::from_rgb(24, 24, 28));
+        }
+
+        // 点卡片本体（非播放按钮）：进入猜你喜欢独立二级页。
+        if response.clicked() && !play.clicked() {
+            self.open_recommend(RecommendKind::GuessLike);
+        }
+    }
+
+    /// 小卡：左侧封面 + 右侧标题/副标题。
+    /// 悬停压暗并显示播放按钮：点播放直接加入队列播放，点卡片进入推荐二级页。
     fn draw_feature_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -210,7 +347,7 @@ impl MusicApp {
         title: &str,
         desc: &str,
         keys: &[String],
-        big: bool,
+        kind: RecommendKind,
         p: Palette,
         accent: Color32,
         id: &str,
@@ -221,8 +358,52 @@ impl MusicApp {
         let response = ui
             .interact(rect, ui.scope_id().with(id), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("双击播放「{title}」"));
-        if response.hovered() {
+            .on_hover_text(format!("进入「{title}」"));
+        let hovered = response.hovered();
+        let mut play_clicked = false;
+
+        if let Some(index) = anchor {
+            let cover =
+                Rect::from_min_size(rect.min + vec2(8.0, 8.0), Vec2::splat(rect.height() - 16.0));
+            self.draw_cover(ui, cover, index, 8);
+            // 悬停态：封面压暗 + 中央播放按钮
+            if hovered {
+                ui.painter()
+                    .rect_filled(cover, 8.0, theme::with_alpha(Color32::BLACK, 96));
+                let btn = Rect::from_center_size(cover.center(), Vec2::splat(30.0));
+                ui.painter().circle_filled(btn.center(), 15.0, accent);
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(btn.center(), Vec2::splat(13.0)),
+                    Icon::Play,
+                    Color32::WHITE,
+                );
+                // 播放按钮独立命中区，优先于卡片点击
+                if ui
+                    .interact(btn, ui.scope_id().with((id, "play")), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    play_clicked = true;
+                    // 直接把这份推荐加入队列并播放首曲
+                    let source = indices.clone();
+                    if !source.is_empty() {
+                        let first = source[0];
+                        self.play_queue = source.clone();
+                        self.queue_source = source;
+                        self.queue_scope = None;
+                        self.queue_removed.clear();
+                        self.play_cursor = 0;
+                        self.play_next_override = None;
+                        self.guess_flow = None;
+                        self.recalc_jump_weights();
+                        self.start_track(first);
+                    }
+                }
+            }
+        }
+
+        if hovered {
             ui.painter().rect_stroke(
                 rect,
                 theme::RADIUS_CARD,
@@ -230,81 +411,31 @@ impl MusicApp {
                 egui::StrokeKind::Inside,
             );
         }
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(rect.left() + rect.height() + 4.0, rect.center().y - 12.0),
+                vec2(rect.width() - rect.height() - 12.0, 20.0),
+            ),
+            title,
+            15.0,
+            p.text,
+        );
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(
+                pos2(rect.left() + rect.height() + 4.0, rect.center().y + 8.0),
+                vec2(rect.width() - rect.height() - 12.0, 16.0),
+            ),
+            desc,
+            10.0,
+            p.text_dim,
+        );
 
-        if let Some(index) = anchor {
-            if big {
-                // 大卡：封面铺满整张，底部叠一层渐变承载标题
-                self.draw_cover(ui, rect, index, theme::RADIUS_CARD as u8);
-                let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 58.0), rect.max);
-                ui.painter()
-                    .rect_filled(band, 0.0, theme::with_alpha(Color32::BLACK, 150));
-            } else {
-                let cover = Rect::from_min_size(
-                    rect.min + vec2(8.0, 8.0),
-                    Vec2::splat(rect.height() - 16.0),
-                );
-                self.draw_cover(ui, cover, index, 8);
-            }
-        }
-
-        let text_color = if big { Color32::WHITE } else { p.text };
-        let sub_color = if big {
-            theme::with_alpha(Color32::WHITE, 210)
-        } else {
-            p.text_dim
-        };
-        if big {
-            theme::text_in(
-                ui.painter(),
-                ui,
-                Rect::from_min_size(
-                    pos2(rect.left() + 14.0, rect.bottom() - 48.0),
-                    vec2(rect.width() - 28.0, 24.0),
-                ),
-                title,
-                20.0,
-                text_color,
-            );
-            theme::text_in(
-                ui.painter(),
-                ui,
-                Rect::from_min_size(
-                    pos2(rect.left() + 14.0, rect.bottom() - 24.0),
-                    vec2(rect.width() - 28.0, 18.0),
-                ),
-                desc,
-                11.0,
-                sub_color,
-            );
-        } else {
-            theme::text_in(
-                ui.painter(),
-                ui,
-                Rect::from_min_size(
-                    pos2(rect.left() + rect.height() + 4.0, rect.center().y - 12.0),
-                    vec2(rect.width() - rect.height() - 12.0, 20.0),
-                ),
-                title,
-                15.0,
-                text_color,
-            );
-            theme::text_in(
-                ui.painter(),
-                ui,
-                Rect::from_min_size(
-                    pos2(rect.left() + rect.height() + 4.0, rect.center().y + 8.0),
-                    vec2(rect.width() - rect.height() - 12.0, 16.0),
-                ),
-                desc,
-                10.0,
-                sub_color,
-            );
-        }
-
-        if response.double_clicked()
-            && let Some(index) = anchor
-        {
-            self.play_single_immediate(index);
+        if response.clicked() && !play_clicked {
+            self.open_recommend(kind);
         }
     }
 

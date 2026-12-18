@@ -42,6 +42,34 @@ pub(crate) enum View {
     Detail,
     /// 全局搜索独立结果页（Tab 分面）
     Search,
+    /// 推荐列表独立二级页（猜你喜欢 / 每日推荐 / 新歌推荐）
+    Recommend,
+}
+
+/// 推荐二级页的种类：决定标题、说明与数据源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecommendKind {
+    GuessLike,
+    Daily,
+    NewSongs,
+}
+
+impl RecommendKind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            RecommendKind::GuessLike => "猜你喜欢",
+            RecommendKind::Daily => "每日推荐",
+            RecommendKind::NewSongs => "新歌推荐",
+        }
+    }
+
+    pub(crate) fn desc(self) -> &'static str {
+        match self {
+            RecommendKind::GuessLike => "按你的口味为你推荐 · 持续更新",
+            RecommendKind::Daily => "每天 20 首 · 试新不重样",
+            RecommendKind::NewSongs => "最近没听过的曲目 · 保持新鲜",
+        }
+    }
 }
 
 /// 曲库呈现方式（UI-004）
@@ -289,6 +317,17 @@ impl DetailKind {
 pub(crate) struct TrackDetail {
     pub(crate) kind: DetailKind,
     pub(crate) name: String,
+}
+
+/// 猜你喜欢接力流的游标状态：候选池按推荐算法排序，分批追加进播放队列。
+#[derive(Clone, Debug)]
+pub(crate) struct GuessFlow {
+    /// 算法候选（曲库索引），已按猜你喜欢权重排序
+    pub(crate) candidates: Vec<usize>,
+    /// 下一个待消费的候选位置
+    pub(crate) cursor: usize,
+    /// 已经进入过队列的曲目，避免接力重复
+    pub(crate) used: std::collections::HashSet<usize>,
 }
 
 /// 曲目信息编辑对话框缓冲。
