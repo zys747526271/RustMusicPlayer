@@ -1,16 +1,89 @@
-//! 缓存治理（UI-117）。
+//! 缓存治理（UI-117 / 批次 5）。
 //!
-//! 所有衍生数据统一落在应用根目录下：
-//! - `data/artwork/<key>/cover.*`：歌手 / 专辑 / 单曲封面图；
-//! - `data/artwork/<key>/lyrics.lrc`：已匹配歌词；
-//! - `data/artwork/<key>/meta.toml`：在线匹配元数据覆盖；
-//! - `data/match_cache.toml`：搜索映射与歌词文本缓存；
-//! - `data/library.toml`：资料库（含过期最近播放、死链等无效数据）。
+//! 缓存分两类落盘，**互不相混**：
+//! - 历史 `data/`：`data/artwork/<key>/{cover.*,lyrics.lrc,meta.toml}`、
+//!   `data/match_cache.toml`、`data/library.toml`。改缓存目录时不迁移这些资料。
+//! - 派生缓存（可重建）：默认落在 `data/cache`，可在设置里改到任意目录：
+//!   - `covers/{60,240,640}/<key>.jpg` —— 三档封面，按显示尺寸取用，避免大图反复解码；
+//!   - `lyrics/<key>.json` —— 解析后的逐字歌词时间轴，附源文件指纹，避免每次启动
+//!     都从音频文件重新读取 / 解码内嵌歌词；
+//!   - `recommend.json` / `shuffle.json` —— 每日推荐结果与随机权重快照。
 //!
-//! 本模块扫描各类占用（文件数 + 字节数），并提供逐类清理动作。
-//! 扫描/清理接受显式根目录，便于单元测试在临时目录里跑，绝不触碰真实资料。
+//! 容量策略：手动阈值（默认 512MB），超限后按类别轮流淘汰最旧文件
+//! （[`lru_eviction_plan`]），保证不会因为某一类暴涨就把其它缓存全清掉。
+//!
+//! 所有扫描 / 清理都接受显式根目录，单元测试在临时目录里跑，绝不触碰真实资料。
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::SystemTime;
+
+use crate::lyrics::LyricLine;
+
+// ---------------------------------------------------------------- 三档封面
+
+/// 封面尺寸档（像素边长）：小图标 / 列表缩略图 / 播放页大图。
+pub const COVER_TIERS: [u32; 3] = [60, 240, 640];
+
+/// 按显示边长选最小够用的档位，避免列表里给 40px 图标解码 640px 大图。
+pub fn cover_tier_for(max_side: f32) -> u32 {
+    if max_side <= COVER_TIERS[0] as f32 {
+        COVER_TIERS[0]
+    } else if max_side <= COVER_TIERS[1] as f32 {
+        COVER_TIERS[1]
+    } else {
+        COVER_TIERS[2]
+    }
+}
+
+/// 某档封面的落盘路径：`<root>/covers/<tier>/<key>.jpg`。
+pub fn cover_tier_path(root: &Path, tier: u32, key: &str) -> PathBuf {
+    root.join("covers")
+        .join(tier.to_string())
+        .join(format!("{key}.jpg"))
+}
+
+/// 解析歌词缓存路径：`<root>/lyrics/<key>.json`。
+pub fn lyrics_cache_path(root: &Path, key: &str) -> PathBuf {
+    root.join("lyrics").join(format!("{key}.json"))
+}
+
+/// 推荐结果快照路径。
+pub fn recommend_path(root: &Path) -> PathBuf {
+    root.join("recommend.json")
+}
+
+/// 随机权重快照路径。
+pub fn shuffle_path(root: &Path) -> PathBuf {
+    root.join("shuffle.json")
+}
+
+// ---------------------------------------------------------------- 派生缓存根
+
+/// 全局派生缓存根：由启动时读取 config 设置；默认 `data/cache`。
+static CACHE_ROOT: OnceLock<RwLock<PathBuf>> = OnceLock::new();
+
+fn root_slot() -> &'static RwLock<PathBuf> {
+    CACHE_ROOT.get_or_init(|| RwLock::new(crate::paths::default_cache_dir()))
+}
+
+/// 更新派生缓存根（设置页改目录后调用；不迁移历史 data）。
+pub fn set_root(dir: &Path) {
+    if let Ok(mut slot) = root_slot().write() {
+        *slot = dir.to_path_buf();
+    }
+}
+
+/// 当前派生缓存根。
+pub fn root() -> PathBuf {
+    root_slot()
+        .read()
+        .map(|slot| slot.clone())
+        .unwrap_or_else(|_| crate::paths::default_cache_dir())
+}
+
+// ---------------------------------------------------------------- 缓存分类
 
 /// 缓存分类
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,22 +92,40 @@ pub enum CacheKind {
     StaleRecent,
     /// 元数据覆盖（artwork/meta.toml + library.toml 的 overrides）
     Metadata,
-    /// 歌手 / 专辑 / 单曲封面图
+    /// 封面图缓存（历史 artwork + 派生三档）
     CoverArt,
-    /// 已匹配歌词（artwork/lyrics.lrc + 匹配缓存文本）
+    /// 歌词缓存（匹配 .lrc / match_cache + 解析后的逐字时间轴）
     MatchedLyrics,
     /// 无效数据（死链、孤儿 artwork 目录）
     InvalidData,
+    /// 每日推荐结果快照
+    Recommend,
+    /// 随机播放权重快照（每 10 首重算）
+    ShuffleWeights,
 }
 
 impl CacheKind {
-    pub const ALL: [CacheKind; 5] = [
+    pub const ALL: [CacheKind; 7] = [
         Self::StaleRecent,
         Self::Metadata,
         Self::CoverArt,
         Self::MatchedLyrics,
         Self::InvalidData,
+        Self::Recommend,
+        Self::ShuffleWeights,
     ];
+
+    /// 是否属于磁盘占用（可 LRU 淘汰）。过期最近 / 无效数据只是资料条目。
+    pub fn on_disk(self) -> bool {
+        matches!(
+            self,
+            Self::Metadata
+                | Self::CoverArt
+                | Self::MatchedLyrics
+                | Self::Recommend
+                | Self::ShuffleWeights
+        )
+    }
 
     /// 面向用户的分类名
     pub fn label(self) -> &'static str {
@@ -42,8 +133,10 @@ impl CacheKind {
             Self::StaleRecent => "过期最近播放",
             Self::Metadata => "元数据覆盖",
             Self::CoverArt => "封面图缓存",
-            Self::MatchedLyrics => "已匹配歌词",
+            Self::MatchedLyrics => "歌词缓存",
             Self::InvalidData => "无效数据",
+            Self::Recommend => "每日推荐缓存",
+            Self::ShuffleWeights => "随机权重缓存",
         }
     }
 
@@ -52,9 +145,11 @@ impl CacheKind {
         match self {
             Self::StaleRecent => "30 天前的播放记录，以及指向已删除歌曲的条目",
             Self::Metadata => "在线匹配写下的标题 / 歌手 / 专辑覆盖（不改原音乐文件）",
-            Self::CoverArt => "data/artwork 下解码缓存的封面图",
-            Self::MatchedLyrics => "匹配下载的 .lrc 歌词与搜索映射缓存",
+            Self::CoverArt => "封面图缓存：60 / 240 / 640 三档 + 历史 artwork 图片",
+            Self::MatchedLyrics => "匹配下载的 .lrc、搜索映射，以及解析后的逐字歌词时间轴",
             Self::InvalidData => "已失效的链接曲目与没有对应歌曲的孤儿缓存目录",
+            Self::Recommend => "每日推荐 / 猜你喜欢的结果快照，同一自然日不重算",
+            Self::ShuffleWeights => "随机播放的加权跳转表，每播 10 首才重算一次",
         }
     }
 
@@ -63,9 +158,11 @@ impl CacheKind {
         match self {
             Self::StaleRecent => "最近播放列表变短；曲库、歌单不受影响",
             Self::Metadata => "曲目信息回到音频文件内嵌标签；封面与歌词保留",
-            Self::CoverArt => "下次显示封面需重新解码 / 下载，曲库不受影响",
-            Self::MatchedLyrics => "匹配过的歌词需重新下载；已嵌入文件的歌词保留",
+            Self::CoverArt => "下次显示封面需重新解码，曲库不受影响",
+            Self::MatchedLyrics => "歌词需重新解析 / 下载；已嵌入文件的歌词保留",
             Self::InvalidData => "仅清理死链与孤儿目录，不影响有效曲目",
+            Self::Recommend => "下次打开首页重算一次推荐，内容不变",
+            Self::ShuffleWeights => "下次随机切曲重算权重表，播放习惯不变",
         }
     }
 }
@@ -123,7 +220,23 @@ fn is_meta(path: &Path) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("meta.toml"))
 }
 
-/// 扫描磁盘缓存：封面 / 歌词 / 元数据文件占用。
+fn is_json(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+/// 单文件占用（不存在时 0 项 0 字节）。
+fn file_usage(path: PathBuf) -> CacheUsage {
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    CacheUsage {
+        kind: CacheKind::Recommend, // 由调用方覆盖 kind
+        files: usize::from(bytes > 0),
+        bytes,
+    }
+}
+
+/// 扫描磁盘缓存：历史 `data/artwork` + 匹配缓存。
 /// 传入统一缓存根（`data/artwork`）与匹配缓存文件（`data/match_cache.toml`）。
 pub fn scan_disk(artwork_dir: &Path, match_cache: &Path) -> Vec<CacheUsage> {
     let (cover_files, cover_bytes) = measure_files(artwork_dir, &is_cover);
@@ -150,6 +263,51 @@ pub fn scan_disk(artwork_dir: &Path, match_cache: &Path) -> Vec<CacheUsage> {
     ]
 }
 
+/// 扫描派生缓存目录（三档封面 / 歌词解析 / 推荐 / 权重）。
+pub fn scan_derived(derived: &Path) -> Vec<CacheUsage> {
+    let (cover_files, cover_bytes) = measure_files(&derived.join("covers"), &is_cover);
+    let (lyric_files, lyric_bytes) = measure_files(&derived.join("lyrics"), &is_json);
+    let mut recommend = file_usage(recommend_path(derived));
+    recommend.kind = CacheKind::Recommend;
+    let mut shuffle = file_usage(shuffle_path(derived));
+    shuffle.kind = CacheKind::ShuffleWeights;
+    vec![
+        CacheUsage {
+            kind: CacheKind::CoverArt,
+            files: cover_files,
+            bytes: cover_bytes,
+        },
+        CacheUsage {
+            kind: CacheKind::MatchedLyrics,
+            files: lyric_files,
+            bytes: lyric_bytes,
+        },
+        recommend,
+        shuffle,
+    ]
+}
+
+/// 合并两份扫描结果（同类相加），供缓存面板一次拿到全部占用。
+pub fn merge_usage(groups: &[Vec<CacheUsage>]) -> Vec<CacheUsage> {
+    let mut out: Vec<CacheUsage> = CacheKind::ALL
+        .iter()
+        .map(|&kind| CacheUsage {
+            kind,
+            files: 0,
+            bytes: 0,
+        })
+        .collect();
+    for group in groups {
+        for usage in group {
+            if let Some(total) = out.iter_mut().find(|u| u.kind == usage.kind) {
+                total.files += usage.files;
+                total.bytes += usage.bytes;
+            }
+        }
+    }
+    out
+}
+
 /// 删除目录下符合谓词的文件，返回（删除数，回收字节）。
 pub fn remove_files<F: Fn(&Path) -> bool>(dir: &Path, accept: &F) -> (usize, u64) {
     let mut removed = 0usize;
@@ -171,18 +329,28 @@ pub fn remove_files<F: Fn(&Path) -> bool>(dir: &Path, accept: &F) -> (usize, u64
     (removed, reclaimed)
 }
 
-/// 清理封面图缓存。
-pub fn clean_cover_art(artwork_dir: &Path) -> (usize, u64) {
-    remove_files(artwork_dir, &is_cover)
+/// 清理封面图缓存（历史 + 派生三档）。
+pub fn clean_cover_art(artwork_dir: &Path, derived: &Path) -> (usize, u64) {
+    let a = remove_files(artwork_dir, &is_cover);
+    let b = remove_files(&derived.join("covers"), &is_cover);
+    (a.0 + b.0, a.1 + b.1)
 }
 
-/// 清理已匹配歌词（含匹配缓存文本）。
-pub fn clean_matched_lyrics(artwork_dir: &Path, match_cache: &Path) -> (usize, u64) {
-    let (n, b) = remove_files(artwork_dir, &is_lyric);
+/// 清理歌词缓存（历史 .lrc / 匹配文本 + 派生解析缓存）。
+pub fn clean_matched_lyrics(
+    artwork_dir: &Path,
+    match_cache: &Path,
+    derived: &Path,
+) -> (usize, u64) {
+    let (mut n, mut b) = remove_files(artwork_dir, &is_lyric);
+    let parsed = remove_files(&derived.join("lyrics"), &is_json);
+    n += parsed.0;
+    b += parsed.1;
     if let Ok(len) = std::fs::metadata(match_cache).map(|m| m.len())
         && std::fs::remove_file(match_cache).is_ok()
     {
-        return (n + 1, b + len);
+        n += 1;
+        b += len;
     }
     (n, b)
 }
@@ -190,6 +358,19 @@ pub fn clean_matched_lyrics(artwork_dir: &Path, match_cache: &Path) -> (usize, u
 /// 清理元数据覆盖文件。
 pub fn clean_metadata_files(artwork_dir: &Path) -> (usize, u64) {
     remove_files(artwork_dir, &is_meta)
+}
+
+/// 清空一个派生快照文件，返回（删除数，回收字节）。
+pub fn clean_snapshot(path: &Path) -> (usize, u64) {
+    match std::fs::metadata(path) {
+        Ok(meta) if std::fs::remove_file(path).is_ok() => (1, meta.len()),
+        _ => (0, 0),
+    }
+}
+
+/// 清空整个派生缓存目录（一键清理）。保留目录骨架，只删文件。
+pub fn clear_derived(derived: &Path) -> (usize, u64) {
+    remove_files(derived, &|_| true)
 }
 
 /// 回收空目录：artwork 下没有任何文件的子目录视为孤儿。
@@ -213,6 +394,233 @@ pub fn prune_empty_dirs(dir: &Path) -> usize {
         }
     }
     removed
+}
+
+// ---------------------------------------------------------------- 容量治理 / 分类 LRU
+
+/// 一个可淘汰的缓存文件条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvictEntry {
+    pub path: PathBuf,
+    /// 类别 = 派生根下的第一层目录名（covers / lyrics / recommend.json / shuffle.json）。
+    pub category: String,
+    pub bytes: u64,
+    pub modified: SystemTime,
+}
+
+/// 收集派生缓存目录下的全部文件，供 LRU 决策。
+pub fn collect_evictable(root: &Path) -> Vec<EvictEntry> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<EvictEntry>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let category = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .and_then(|part| part.as_os_str().to_str())
+                .unwrap_or("other")
+                .to_string();
+            out.push(EvictEntry {
+                path,
+                category,
+                bytes: meta.len(),
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// 分类 LRU 淘汰计划（纯函数，便于测试）。
+///
+/// - 总量不超过 `target` 时不淘汰；
+/// - 超限后每轮从「剩余字节最多」的类别里挑最旧的一个文件淘汰，
+///   类别字节数相同按类别名字典序，保证结果稳定；
+/// - 这样某一类暴涨不会把其它类别全部挤掉，符合「按类别 LRU」的治理预期。
+pub fn lru_eviction_plan(entries: Vec<EvictEntry>, target: u64) -> Vec<PathBuf> {
+    let mut total: u64 = entries.iter().map(|entry| entry.bytes).sum();
+    if total <= target {
+        return Vec::new();
+    }
+
+    let mut groups: BTreeMap<String, Vec<EvictEntry>> = BTreeMap::new();
+    for entry in entries {
+        let category = entry.category.clone();
+        groups.entry(category).or_default().push(entry);
+    }
+    for files in groups.values_mut() {
+        files.sort_by(|a, b| {
+            a.modified
+                .cmp(&b.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+
+    let mut plan = Vec::new();
+    while total > target {
+        let pick = groups
+            .iter()
+            .filter(|(_, files)| !files.is_empty())
+            .max_by(|(name_a, files_a), (name_b, files_b)| {
+                let size_a: u64 = files_a.iter().map(|file| file.bytes).sum();
+                let size_b: u64 = files_b.iter().map(|file| file.bytes).sum();
+                // max_by 取「更大」；名字用反序比较，让字典序小者在平局时胜出。
+                size_a.cmp(&size_b).then_with(|| name_b.cmp(name_a))
+            })
+            .map(|(name, _)| name.clone());
+        let Some(category) = pick else {
+            break;
+        };
+        let entry = groups
+            .get_mut(&category)
+            .expect("pick 来自 groups")
+            .remove(0);
+        total = total.saturating_sub(entry.bytes);
+        plan.push(entry.path);
+    }
+    plan
+}
+
+/// 执行容量治理：超限后按类别 LRU 淘汰，返回（删除数，回收字节）。
+pub fn enforce_limit(root: &Path, limit_bytes: u64) -> (usize, u64) {
+    let plan = lru_eviction_plan(collect_evictable(root), limit_bytes);
+    let mut removed = 0usize;
+    let mut reclaimed = 0u64;
+    for path in plan {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            reclaimed += meta.len();
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        prune_empty_dirs(root);
+    }
+    (removed, reclaimed)
+}
+
+/// 派生缓存总占用（字节）。
+pub fn derived_bytes(root: &Path) -> u64 {
+    measure_files(root, &|_| true).1
+}
+
+// ---------------------------------------------------------------- 歌词解析缓存
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LyricCacheFile {
+    fingerprint: String,
+    lines: Vec<LyricLine>,
+}
+
+/// 单文件指纹（修改时间纳秒 + 字节数）。
+fn file_fingerprint(path: &Path) -> String {
+    let meta = std::fs::metadata(path).ok();
+    let stamp = meta
+        .as_ref()
+        .and_then(|info| info.modified().ok())
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let len = meta.map(|info| info.len()).unwrap_or(0);
+    format!("{stamp}:{len}")
+}
+
+/// 歌词来源指纹：音频文件 + 所有可能的 sidecar（.lrc/.krc/.qrc）与应用内歌词。
+/// 任一来源变化都会让解析缓存失效，避免「改了外置歌词却还在用旧缓存」。
+pub fn lyric_source_fingerprint(path: &Path) -> String {
+    let mut sources = vec![path.to_path_buf(), path.with_extension("lrc")];
+    let krc = path.with_extension("krc");
+    let qrc = path.with_extension("qrc");
+    sources.push(krc);
+    sources.push(qrc);
+    sources.push(crate::artifacts::dir(path).join("lyrics.lrc"));
+    sources
+        .iter()
+        .map(|source| file_fingerprint(source))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// 读解析歌词缓存；指纹不匹配或文件损坏返回 None。
+pub fn read_lyric_cache(root: &Path, key: &str, fingerprint: &str) -> Option<Vec<LyricLine>> {
+    let path = lyrics_cache_path(root, key);
+    let text = crate::persist::read_text(&path)?;
+    let file: LyricCacheFile = serde_json::from_str(&text).ok()?;
+    (file.fingerprint == fingerprint).then_some(file.lines)
+}
+
+/// 写解析歌词缓存（原子写）。
+pub fn write_lyric_cache(root: &Path, key: &str, fingerprint: &str, lines: &[LyricLine]) {
+    let path = lyrics_cache_path(root, key);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let file = LyricCacheFile {
+        fingerprint: fingerprint.to_string(),
+        lines: lines.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&file) {
+        if let Err(reason) = crate::persist::write_atomic(&path, &text) {
+            tracing::warn!(error = %reason, "写入歌词解析缓存失败");
+        }
+    }
+}
+
+/// 写任意 JSON 快照（推荐 / 随机权重）。
+pub fn write_snapshot(path: &Path, value: &impl serde::Serialize) {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(value)
+        && let Err(reason) = crate::persist::write_atomic(path, &text)
+    {
+        tracing::warn!(error = %reason, "写入缓存快照失败");
+    }
+}
+
+/// 读 JSON 快照；文件缺失或损坏返回 None。
+pub fn read_snapshot<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = crate::persist::read_text(path)?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 推荐结果快照：带自然日，跨天自动失效。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RecommendSnapshot {
+    pub day: String,
+    pub cache: crate::store::RecommendCache,
+}
+
+/// 随机权重快照：曲目 key 序列 + 对应权重，序列变化时失效。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ShuffleSnapshot {
+    pub keys: Vec<String>,
+    pub weights: Vec<f32>,
+}
+
+impl ShuffleSnapshot {
+    /// 与当前队列 key 对齐才可用，避免曲库变化后拿旧权重。
+    pub fn matches(&self, keys: &[String]) -> bool {
+        self.keys == keys && self.weights.len() == keys.len()
+    }
 }
 
 /// 把字节数格式化为可读大小（1024 进制）。
@@ -251,6 +659,7 @@ fn make_layout(root: &Path) -> std::path::PathBuf {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("rmp_cache_{}_{}", name, std::process::id()));
@@ -259,14 +668,38 @@ mod tests {
         root
     }
 
+    fn entry(path: &Path, category: &str, bytes: u64, age_secs: u64) -> EvictEntry {
+        EvictEntry {
+            path: path.to_path_buf(),
+            category: category.to_string(),
+            bytes,
+            modified: UNIX_EPOCH + Duration::from_secs(age_secs),
+        }
+    }
+
     #[test]
     fn kind_metadata_is_complete() {
-        assert_eq!(CacheKind::ALL.len(), 5);
+        assert_eq!(CacheKind::ALL.len(), 7);
         for kind in CacheKind::ALL {
             assert!(!kind.label().is_empty());
             assert!(!kind.description().is_empty());
             assert!(!kind.impact().is_empty());
         }
+    }
+
+    #[test]
+    fn cover_tier_picks_smallest_sufficient() {
+        assert_eq!(cover_tier_for(32.0), 60);
+        assert_eq!(cover_tier_for(60.0), 60);
+        assert_eq!(cover_tier_for(120.0), 240);
+        assert_eq!(cover_tier_for(240.0), 240);
+        assert_eq!(cover_tier_for(400.0), 640);
+    }
+
+    #[test]
+    fn cover_tier_path_contains_size() {
+        let path = cover_tier_path(Path::new(r"D:\cache"), 240, "abc");
+        assert_eq!(path, PathBuf::from(r"D:\cache\covers\240\abc.jpg"));
     }
 
     #[test]
@@ -295,19 +728,133 @@ mod tests {
     }
 
     #[test]
+    fn scan_derived_counts_tiers_and_snapshots() {
+        let root = temp_root("scan_derived");
+        for tier in COVER_TIERS {
+            let dir = root.join("covers").join(tier.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.jpg"), b"cover").unwrap();
+        }
+        std::fs::create_dir_all(root.join("lyrics")).unwrap();
+        std::fs::write(root.join("lyrics").join("a.json"), b"[]").unwrap();
+        std::fs::write(recommend_path(&root), b"rec").unwrap();
+        let usage = scan_derived(&root);
+        let cover = usage
+            .iter()
+            .find(|u| u.kind == CacheKind::CoverArt)
+            .unwrap();
+        assert_eq!(cover.files, 3, "三档各一张");
+        let lyric = usage
+            .iter()
+            .find(|u| u.kind == CacheKind::MatchedLyrics)
+            .unwrap();
+        assert_eq!(lyric.files, 1);
+        let rec = usage
+            .iter()
+            .find(|u| u.kind == CacheKind::Recommend)
+            .unwrap();
+        assert_eq!(rec.files, 1);
+        let shuffle = usage
+            .iter()
+            .find(|u| u.kind == CacheKind::ShuffleWeights)
+            .unwrap();
+        assert_eq!(shuffle.files, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_usage_sums_same_kind() {
+        let a = vec![CacheUsage {
+            kind: CacheKind::CoverArt,
+            files: 2,
+            bytes: 10,
+        }];
+        let b = vec![CacheUsage {
+            kind: CacheKind::CoverArt,
+            files: 3,
+            bytes: 20,
+        }];
+        let merged = merge_usage(&[a, b]);
+        let cover = merged
+            .iter()
+            .find(|u| u.kind == CacheKind::CoverArt)
+            .unwrap();
+        assert_eq!((cover.files, cover.bytes), (5, 30));
+        assert_eq!(merged.len(), CacheKind::ALL.len());
+    }
+
+    #[test]
+    fn lru_plan_noop_under_limit() {
+        let files = vec![entry(Path::new("a"), "covers", 10, 1)];
+        assert!(lru_eviction_plan(files, 100).is_empty());
+    }
+
+    #[test]
+    fn lru_plan_evicts_oldest_across_categories() {
+        // covers 两类字节不同；超限时先从字节最多的类里淘汰最旧文件。
+        let files = vec![
+            entry(Path::new("cover-old"), "covers", 40, 1),
+            entry(Path::new("cover-new"), "covers", 40, 9),
+            entry(Path::new("lyric-old"), "lyrics", 20, 2),
+            entry(Path::new("lyric-new"), "lyrics", 20, 8),
+            entry(Path::new("rec"), "recommend.json", 10, 3),
+        ];
+        // 总 130，目标 60，需回收 70。
+        let plan = lru_eviction_plan(files, 60);
+        assert_eq!(plan.first().unwrap(), &PathBuf::from("cover-old"));
+        // 两轮后 covers 剩 40、lyrics 剩 20，合计 60 达标，不应动 recommend。
+        assert!(!plan.contains(&PathBuf::from("rec")));
+        assert!(
+            plan.contains(&PathBuf::from("cover-new"))
+                || plan.contains(&PathBuf::from("lyric-old"))
+        );
+        assert!(plan.iter().all(|path| path != &PathBuf::from("lyric-new")));
+    }
+
+    #[test]
+    fn enforce_limit_removes_files_and_prunes() {
+        let root = temp_root("enforce");
+        let covers = root.join("covers").join("60");
+        std::fs::create_dir_all(&covers).unwrap();
+        std::fs::write(covers.join("a.jpg"), b"12345").unwrap();
+        std::fs::write(covers.join("b.jpg"), b"12345").unwrap();
+        let (removed, reclaimed) = enforce_limit(&root, 5);
+        assert_eq!(removed, 1);
+        assert_eq!(reclaimed, 5);
+        assert_eq!(derived_bytes(&root), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyric_cache_round_trip_and_fingerprint_miss() {
+        use crate::lyrics::LyricLine;
+        let root = temp_root("lyric_cache");
+        let key = "abc";
+        let lines = vec![LyricLine {
+            time: Duration::from_secs(1),
+            text: "你好".to_string(),
+            char_times: vec![Duration::from_secs(1), Duration::from_millis(1500)],
+        }];
+        write_lyric_cache(&root, key, "fp1", &lines);
+        assert_eq!(read_lyric_cache(&root, key, "fp1"), Some(lines.clone()));
+        assert_eq!(read_lyric_cache(&root, key, "fp2"), None, "指纹变化应失效");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn clean_and_prune_empty_dirs() {
         let root = temp_root("clean");
         let artwork = make_layout(&root);
         let match_cache = root.join("data").join("match_cache.toml");
-        let (n, _) = clean_cover_art(&artwork);
+        let derived = root.join("data").join("cache");
+        let (n, _) = clean_cover_art(&artwork, &derived);
         assert_eq!(n, 2);
         assert_eq!(scan_disk(&artwork, &match_cache)[0].files, 0);
-        let (n, _) = clean_matched_lyrics(&artwork, &match_cache);
+        let (n, _) = clean_matched_lyrics(&artwork, &match_cache, &derived);
         assert_eq!(n, 3);
         assert!(!match_cache.exists());
         let (n, _) = clean_metadata_files(&artwork);
         assert_eq!(n, 2);
-        // 三类文件都被清掉后，a/b/orphan 三个子目录均为空，全部回收
         assert_eq!(prune_empty_dirs(&artwork), 3);
         assert!(!artwork.join("a").exists());
         assert!(!artwork.join("orphan").exists());

@@ -394,6 +394,14 @@ pub struct MusicApp {
     stats_tab: usize,
     /// 缓存治理：待二次确认的清理分类
     cache_confirm: Option<crate::cache::CacheKind>,
+    /// 缓存治理：一键清空二次确认
+    cache_clear_all_confirm: bool,
+    /// 缓存治理：缓存目录输入缓冲（应用后写回 config.cache_dir）
+    cache_dir_edit: String,
+    /// 缓存治理：容量上限输入缓冲（MB）
+    cache_limit_edit: String,
+    /// 缓存治理：超限 LRU 清理二次确认
+    cache_lru_confirm: bool,
     /// 首页全局大搜索输入（UI-121）
     home_search: String,
     /// 首页搜索命中曲目索引（与 home_search 同步重算）
@@ -431,6 +439,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
 impl MusicApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut config = Config::load();
+        // 派生缓存根随配置走：改目录后新缓存落新位置，历史 data 不迁移。
+        crate::cache::set_root(&config.cache_root());
+        if let Err(reason) = std::fs::create_dir_all(crate::cache::root()) {
+            tracing::warn!(error = %reason, "创建派生缓存目录失败");
+        }
         // 首次启动：在应用根目录创建 music/，并把默认曲库指过去
         let default_dir = paths::default_music_dir();
         paths::ensure_music_dir(&default_dir);
@@ -454,6 +467,8 @@ impl MusicApp {
 
         let store = Store::load();
         let bg_path_edit = config.background_image.clone();
+        let initial_cache_dir = config.cache_dir.clone();
+        let initial_cache_limit = config.cache_limit_mb.to_string();
         // 冷启动首扫放到后台：先用空曲库把骨架 UI 立起来，扫描完成再落库并恢复续播。
         // 这样冷启动不再被逐首解析封面 / 标签的 IO 卡住，窗口第一帧就能显示。
         let scan_dir = config.music_dir.clone();
@@ -660,6 +675,10 @@ impl MusicApp {
             page_index: 0,
             stats_tab: 0,
             cache_confirm: None,
+            cache_clear_all_confirm: false,
+            cache_dir_edit: initial_cache_dir,
+            cache_limit_edit: initial_cache_limit,
+            cache_lru_confirm: false,
             home_search: String::new(),
             home_results: Vec::new(),
             search_tab: 0,
@@ -865,6 +884,20 @@ impl MusicApp {
         if self.store.recommend_cache.day == today {
             return;
         }
+        // 先查派生缓存里的结果快照：同一天直接复用，省掉标签装配与全库排序。
+        let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
+        if let Some(snapshot) =
+            crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
+            && snapshot.day == today
+        {
+            self.store.recommend_cache = snapshot.cache;
+            self.store.save();
+            tracing::info!(
+                daily = self.store.recommend_cache.daily.len(),
+                "命中每日推荐缓存快照"
+            );
+            return;
+        }
         let stats = self.store.stats_within_window(Store::now_secs());
         let labels: Vec<recommend::TrackLabel> = self
             .tracks
@@ -886,7 +919,7 @@ impl MusicApp {
         let facts = recommend::assemble_facts(&labels, &stats);
         let ctx = recommend::build_context(&facts);
         let cache = crate::store::RecommendCache {
-            day: today,
+            day: today.clone(),
             daily: recommend::daily(&ctx),
             guess_like: recommend::guess_like(&ctx, recommend::DAILY_COUNT),
             also_listen: recommend::also_listen(&ctx, recommend::DAILY_COUNT),
@@ -895,6 +928,14 @@ impl MusicApp {
         };
         self.store.recommend_cache = cache;
         self.store.save();
+        // 派生缓存里同步留一份快照，下次启动可直接命中。
+        crate::cache::write_snapshot(
+            &crate::cache::recommend_path(&crate::cache::root()),
+            &crate::cache::RecommendSnapshot {
+                day: today,
+                cache: self.store.recommend_cache.clone(),
+            },
+        );
         tracing::info!(
             daily = self.store.recommend_cache.daily.len(),
             "刷新每日推荐缓存"
@@ -1518,9 +1559,31 @@ impl MusicApp {
     }
 
     /// 重新计算随机跳转权重表并清零计数。
+    /// 先查派生缓存快照（队列 key 序列一致才可用），命中则免于全队列扫描。
     fn recalc_jump_weights(&mut self) {
-        self.jump_weights =
-            shuffle::jump_weights(&self.play_queue, &self.tracks, &self.store.plays);
+        let keys: Vec<String> = self
+            .play_queue
+            .iter()
+            .filter_map(|&index| self.tracks.get(index))
+            .map(|track| track.path.to_string_lossy().into_owned())
+            .collect();
+        let snapshot_path = crate::cache::shuffle_path(&crate::cache::root());
+        let cached = crate::cache::read_snapshot::<crate::cache::ShuffleSnapshot>(&snapshot_path);
+        if let Some(snapshot) = cached
+            && snapshot.matches(&keys)
+        {
+            self.jump_weights = snapshot.weights;
+        } else {
+            self.jump_weights =
+                shuffle::jump_weights(&self.play_queue, &self.tracks, &self.store.plays);
+            crate::cache::write_snapshot(
+                &snapshot_path,
+                &crate::cache::ShuffleSnapshot {
+                    keys,
+                    weights: self.jump_weights.clone(),
+                },
+            );
+        }
         self.jump_since_recalc = 0;
     }
 
@@ -3687,7 +3750,9 @@ impl MusicApp {
         };
         let path = track.path.clone();
         let bytes = track.cover_bytes.as_deref();
-        let texture = self.covers.get_or_load(ui.ctx(), &path, bytes);
+        // 高分屏按物理像素选档：小图标只解 60 档，播放页大封面才解 640 档。
+        let max_side = rect.width().max(rect.height()) * ui.pixels_per_point();
+        let texture = self.covers.get_or_load(ui.ctx(), &path, bytes, max_side);
         match texture {
             Some(texture) => {
                 egui::Image::new(&texture)

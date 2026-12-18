@@ -332,11 +332,14 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color32 {
     Color32::from_rgb(channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0))
 }
 
-/// 封面纹理缓存。key 为曲目路径，value 为已上传的 GPU 纹理。
+/// 封面纹理缓存。key 为（曲目路径，尺寸档），value 为已上传的 GPU 纹理。
+/// 同一首歌在列表里用 60 档、播放页用 640 档，各自只解码一次。
 pub struct CoverCache {
-    textures: HashMap<PathBuf, egui::TextureHandle>,
+    textures: HashMap<(PathBuf, u32), egui::TextureHandle>,
+    /// 在线匹配候选图：没有本地文件，只在内存里按 URL key 缓存，不落盘。
+    inline: HashMap<String, egui::TextureHandle>,
     colors: HashMap<PathBuf, DominantColors>,
-    insertion_order: Vec<PathBuf>,
+    insertion_order: Vec<(PathBuf, u32)>,
 }
 
 impl Default for CoverCache {
@@ -349,28 +352,71 @@ impl CoverCache {
     pub fn new() -> Self {
         Self {
             textures: HashMap::new(),
+            inline: HashMap::new(),
             colors: HashMap::new(),
             insertion_order: Vec::new(),
         }
     }
 
-    /// 取得曲目封面纹理；字节为 None 或解码失败时返回 None（由调用方画占位图）。
+    /// 取得曲目封面纹理，按显示边长选尺寸档（60 / 240 / 640）。
+    ///
+    /// 优先读派生缓存里已落盘的同档图片；未命中则用传入的封面字节缩放后落盘，
+    /// 下次启动（甚至同一进程换视图）都不必再从原始大图重复解码。
     pub fn get_or_load(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         bytes: Option<&[u8]>,
+        max_side: f32,
     ) -> Option<egui::TextureHandle> {
-        if let Some(texture) = self.textures.get(path) {
+        let tier = crate::cache::cover_tier_for(max_side);
+        let key = (path.to_path_buf(), tier);
+        if let Some(texture) = self.textures.get(&key) {
             return Some(texture.clone());
         }
-        let bytes = bytes?;
-        let texture = decode_texture(ctx, path, bytes)?;
+        let tier_bytes = self.load_or_build_tier(path, bytes, tier)?;
+        let texture = decode_texture(ctx, path, &tier_bytes)?;
 
         self.evict_if_needed();
-        self.insertion_order.push(path.to_path_buf());
-        self.textures.insert(path.to_path_buf(), texture.clone());
+        self.insertion_order.push(key.clone());
+        self.textures.insert(key, texture.clone());
         Some(texture)
+    }
+
+    /// 在线匹配候选缩略图：按 URL key 做内存缓存，不写派生目录。
+    pub fn get_or_load_inline(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        bytes: &[u8],
+    ) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.inline.get(key) {
+            return Some(texture.clone());
+        }
+        let texture = decode_texture(ctx, Path::new(key), bytes)?;
+        self.inline.insert(key.to_string(), texture.clone());
+        Some(texture)
+    }
+
+    /// 读 / 生成某档封面的磁盘字节。
+    fn load_or_build_tier(&self, path: &Path, bytes: Option<&[u8]>, tier: u32) -> Option<Vec<u8>> {
+        let root = crate::cache::root();
+        let art_key = crate::artifacts::key(path);
+        let tier_path = crate::cache::cover_tier_path(&root, tier, &art_key);
+        if let Ok(bytes) = std::fs::read(&tier_path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+        // 列表小档可以直接从已驻留的 640 字节缩放；没有源字节就放弃（画占位图）。
+        let source = bytes?;
+        let scaled = downscale_bytes(source.to_vec(), tier);
+        if let Some(parent) = tier_path.parent()
+            && std::fs::create_dir_all(parent).is_ok()
+        {
+            let _ = std::fs::write(&tier_path, &scaled);
+        }
+        Some(scaled)
     }
 
     /// 取得封面取色结果（供极光 / 光晕）。无封面时返回 None。
@@ -383,19 +429,26 @@ impl CoverCache {
         Some(colors)
     }
 
-    /// 换封面后清掉旧缓存，下一帧会重新解码。
+    /// 换封面后清掉旧缓存（含所有尺寸档），下一帧会重新解码。
     pub fn invalidate(&mut self, path: &Path) {
-        self.textures.remove(path);
+        self.textures.retain(|(p, _), _| p != path);
+        self.inline.clear();
         self.colors.remove(path);
-        self.insertion_order.retain(|entry| entry != path);
+        self.insertion_order.retain(|(p, _)| p != path);
+        // 同步删除派生缓存里已落盘的三档，避免旧图被重新读回。
+        let root = crate::cache::root();
+        let art_key = crate::artifacts::key(path);
+        for tier in crate::cache::COVER_TIERS {
+            let _ = std::fs::remove_file(crate::cache::cover_tier_path(&root, tier, &art_key));
+        }
     }
 
     fn evict_if_needed(&mut self) {
         for oldest in eviction_plan(self.textures.len(), &self.insertion_order) {
             self.textures.remove(&oldest);
             // 取色缓存必须与纹理同步淘汰，否则它无上限增长，抵消纹理缓存的收益。
-            self.colors.remove(&oldest);
-            self.insertion_order.retain(|p| p != &oldest);
+            self.colors.remove(&oldest.0);
+            self.insertion_order.retain(|key| key != &oldest);
         }
     }
 }
@@ -433,7 +486,7 @@ fn decode_texture(ctx: &egui::Context, path: &Path, bytes: &[u8]) -> Option<egui
 
 /// 纯函数：给定当前缓存数量与插入顺序，返回应淘汰的 key 列表。
 /// 当数量达到上限时，淘汰最早的项，为新项腾出位置。
-fn eviction_plan(current_len: usize, order: &[PathBuf]) -> Vec<PathBuf> {
+fn eviction_plan(current_len: usize, order: &[(PathBuf, u32)]) -> Vec<(PathBuf, u32)> {
     let mut to_evict = Vec::new();
     let mut count = current_len;
     let mut index = 0;
@@ -451,23 +504,25 @@ mod tests {
 
     #[test]
     fn eviction_plan_removes_oldest_when_full() {
-        let order: Vec<PathBuf> = (0..MAX_CACHED)
-            .map(|i| PathBuf::from(format!("t{i}")))
+        let order: Vec<(PathBuf, u32)> = (0..MAX_CACHED)
+            .map(|i| (PathBuf::from(format!("t{i}")), 240))
             .collect();
         let plan = eviction_plan(MAX_CACHED, &order);
-        assert_eq!(plan, vec![PathBuf::from("t0")]);
+        assert_eq!(plan, vec![(PathBuf::from("t0"), 240)]);
     }
 
     #[test]
     fn eviction_plan_noop_below_limit() {
-        let order: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("t{i}"))).collect();
+        let order: Vec<(PathBuf, u32)> = (0..3)
+            .map(|i| (PathBuf::from(format!("t{i}")), 60))
+            .collect();
         assert!(eviction_plan(3, &order).is_empty());
     }
 
     #[test]
     fn eviction_plan_keeps_cache_bounded() {
-        let order: Vec<PathBuf> = (0..MAX_CACHED + 5)
-            .map(|i| PathBuf::from(format!("t{i}")))
+        let order: Vec<(PathBuf, u32)> = (0..MAX_CACHED + 5)
+            .map(|i| (PathBuf::from(format!("t{i}")), 640))
             .collect();
         let plan = eviction_plan(MAX_CACHED, &order);
         assert_eq!(plan.len(), 1, "达到上限时只淘汰一项，腾出一个位置");

@@ -142,6 +142,18 @@ pub struct Config {
     /// 写入这份配置时的应用根目录。整个应用文件夹搬走后，用它把曲库等路径一起迁过去。
     #[serde(default)]
     pub saved_root: Option<PathBuf>,
+    /// 派生缓存目录（歌词解析 / 三档封面 / 推荐 / 随机权重）。
+    /// 空串表示用默认 `data/cache`；改目录不迁移历史 data。
+    #[serde(default)]
+    pub cache_dir: String,
+    /// 缓存容量上限（MB）。超限后按类别 LRU 淘汰最旧的派生缓存。
+    #[serde(default = "default_cache_limit_mb")]
+    pub cache_limit_mb: u64,
+}
+
+/// 缓存容量默认上限 512 MB。
+pub fn default_cache_limit_mb() -> u64 {
+    512
 }
 
 fn default_half() -> f32 {
@@ -275,11 +287,27 @@ impl Default for Config {
             background_image: String::new(),
             background_opacity: default_background_opacity(),
             saved_root: Some(paths::app_root()),
+            cache_dir: String::new(),
+            cache_limit_mb: default_cache_limit_mb(),
         }
     }
 }
 
 impl Config {
+    /// 解析派生缓存根目录：空串用默认 `data/cache`；相对路径按当前应用根解释。
+    pub fn cache_root(&self) -> PathBuf {
+        let raw = self.cache_dir.trim();
+        if raw.is_empty() {
+            return paths::default_cache_dir();
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            paths::app_root().join(path)
+        }
+    }
+
     pub fn path() -> PathBuf {
         paths::data_dir().join("config.toml")
     }
@@ -319,6 +347,7 @@ impl Config {
                     .iter()
                     .map(|entry| paths::relocate_str(entry, old, root))
                     .collect();
+                self.cache_dir = paths::relocate_str(&self.cache_dir, old, root);
                 tracing::info!(from = %old.display(), to = %root.display(), "配置路径已随应用目录迁移");
             }
             None => {
@@ -339,6 +368,7 @@ impl Config {
             .iter()
             .map(|entry| paths::relocate_str(entry, root, root))
             .collect();
+        self.cache_dir = paths::relocate_str(&self.cache_dir, root, root);
         self.saved_root = Some(root.to_path_buf());
     }
 
@@ -354,6 +384,7 @@ impl Config {
             .iter()
             .map(|entry| paths::portable_str(entry, &root))
             .collect();
+        out.cache_dir = paths::portable_str(&self.cache_dir, &root);
         out.saved_root = Some(root);
         match toml::to_string_pretty(&out) {
             Ok(text) => {
@@ -401,6 +432,13 @@ mode = "one"
         assert_eq!(cfg.list_mode, "infinite", "旧配置默认无限滚动");
         assert_eq!(cfg.page_size, 0, "旧配置页大小默认自适应");
         assert!(cfg.stats_playlist_duration, "旧配置默认统计歌单时长");
+        assert_eq!(cfg.cache_dir, "", "旧配置缓存目录默认随应用根");
+        assert_eq!(cfg.cache_limit_mb, 512, "旧配置缓存上限默认 512MB");
+        assert_eq!(
+            cfg.cache_root(),
+            paths::default_cache_dir(),
+            "空缓存目录解析为默认 data/cache"
+        );
     }
 
     #[test]
@@ -431,6 +469,8 @@ mode = "one"
         cfg.list_mode = "paged".to_string();
         cfg.page_size = 26;
         cfg.stats_playlist_duration = false;
+        cfg.cache_dir = r"D:\cache\rhythm".to_string();
+        cfg.cache_limit_mb = 256;
         let text = toml::to_string_pretty(&cfg).unwrap();
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded.accent, "blue");
@@ -457,6 +497,9 @@ mode = "one"
         assert_eq!(loaded.list_mode, "paged");
         assert_eq!(loaded.page_size, 26);
         assert!(!loaded.stats_playlist_duration);
+        assert_eq!(loaded.cache_dir, r"D:\cache\rhythm");
+        assert_eq!(loaded.cache_limit_mb, 256);
+        assert_eq!(loaded.cache_root(), PathBuf::from(r"D:\cache\rhythm"));
     }
 
     #[test]

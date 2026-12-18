@@ -207,27 +207,38 @@ fn read_track(path: &Path) -> Option<Track> {
         duration
     };
 
-    // 歌词优先级：应用内存储 > 内嵌标签 > 同名 .lrc / .krc / .qrc。
+    // 歌词优先级：解析缓存 > 应用内存储 > 内嵌标签 > 同名 .lrc / .krc / .qrc。
+    // 解析结果按「音频 + 所有 sidecar」指纹缓存，重复启动不再逐首解码歌词；
     // KRC / QRC 先转成增强 LRC，逐字信息就能被现有解析器直接消费。
-    let lyric_lines = artifacts::read_lyrics(path)
-        .or_else(|| embed::read_embedded_lyrics(path))
-        .or_else(|| crate::text::read_file(&path.with_extension("lrc")))
-        .or_else(|| {
-            read_word_sidecar(
-                &path.with_extension("krc"),
-                crate::word_lyrics::decode_krc_text,
-                crate::word_lyrics::krc_to_lrc,
-            )
-        })
-        .or_else(|| {
-            read_word_sidecar(
-                &path.with_extension("qrc"),
-                crate::word_lyrics::decode_qrc_text,
-                crate::word_lyrics::qrc_to_lrc,
-            )
-        })
-        .map(|text| lyrics::parse_lrc(&text))
-        .unwrap_or_default();
+    let cache_key = artifacts::key(path);
+    let cache_root = crate::cache::root();
+    let fingerprint = crate::cache::lyric_source_fingerprint(path);
+    let lyric_lines = crate::cache::read_lyric_cache(&cache_root, &cache_key, &fingerprint)
+        .unwrap_or_else(|| {
+            let lines = artifacts::read_lyrics(path)
+                .or_else(|| embed::read_embedded_lyrics(path))
+                .or_else(|| crate::text::read_file(&path.with_extension("lrc")))
+                .or_else(|| {
+                    read_word_sidecar(
+                        &path.with_extension("krc"),
+                        crate::word_lyrics::decode_krc_text,
+                        crate::word_lyrics::krc_to_lrc,
+                    )
+                })
+                .or_else(|| {
+                    read_word_sidecar(
+                        &path.with_extension("qrc"),
+                        crate::word_lyrics::decode_qrc_text,
+                        crate::word_lyrics::qrc_to_lrc,
+                    )
+                })
+                .map(|text| lyrics::parse_lrc(&text))
+                .unwrap_or_default();
+            if !lines.is_empty() {
+                crate::cache::write_lyric_cache(&cache_root, &cache_key, &fingerprint, &lines);
+            }
+            lines
+        });
 
     Some(Track {
         path: path.to_path_buf(),

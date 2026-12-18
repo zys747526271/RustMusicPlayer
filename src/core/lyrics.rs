@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     pub time: Duration,
     pub text: String,

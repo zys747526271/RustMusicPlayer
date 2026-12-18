@@ -292,15 +292,15 @@ impl MusicApp {
                                                     std::collections::hash_map::DefaultHasher::new(
                                                     );
                                                 item.cover_url.hash(&mut hasher);
-                                                let fake_path = PathBuf::from(format!(
+                                                let cache_key = format!(
                                                     "match://{}/{:x}",
                                                     item.source.label(),
                                                     hasher.finish()
-                                                ));
-                                                self.covers.get_or_load(
+                                                );
+                                                self.covers.get_or_load_inline(
                                                     ui.ctx(),
-                                                    &fake_path,
-                                                    Some(bytes),
+                                                    &cache_key,
+                                                    bytes,
                                                 )
                                             });
                                             if let Some(texture) = texture {

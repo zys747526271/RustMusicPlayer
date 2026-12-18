@@ -73,9 +73,18 @@ pub fn data_dir() -> PathBuf {
     app_root().join("data")
 }
 
-/// 在线同步的链接曲目附属资产目录。
+/// 在线同步的链接曲目附属资产目录（历史 data，不随缓存目录迁移）。
 pub fn artwork_dir() -> PathBuf {
     data_dir().join("artwork")
+}
+
+/// 派生缓存默认目录：`data/cache`。
+///
+/// 歌词解析结果、三档封面、推荐结果、随机权重等可重建的数据都落在这里。
+/// 用户可在设置里改到其它目录；历史 `data/artwork`、`match_cache.toml`、
+/// `library.toml` 仍留在原处，改目录时不迁移。
+pub fn default_cache_dir() -> PathBuf {
+    data_dir().join("cache")
 }
 
 /// 日志目录（跟随应用，不能写回编译期项目根）。
