@@ -1,0 +1,320 @@
+//! 推荐热度算法（多因子、可复用）。
+//!
+//! 这里只做纯计算：输入统计特征与用户口味画像，输出分值、排序、分层选曲。
+//! 随机跳转（`shuffle`）、首页推荐、统计卡片（常听榜）共用这一套，
+//! 避免每个功能各写一份热度算法。所有函数都不依赖 UI / IO，可独立单测。
+
+use std::collections::HashMap;
+
+/// 统计窗口：近 30 天（秒）
+pub const WINDOW_SECS: i64 = 30 * 24 * 3600;
+/// 长曲阈值（秒）：超过该时长才要求听满一半才计数
+pub const SCROBBLE_MIN_SECS: f32 = 30.0;
+/// 长曲计入所需的最低收听比例
+pub const SCROBBLE_HALF: f32 = 0.5;
+
+/// 一次收听是否计入「播放次数 + 累计时长」。
+///
+/// - 曲长 < 30 秒：播放即计（这类音频极罕见，不做听满要求）；
+/// - 曲长 ≥ 30 秒：听满一半才计，切歌试听前奏不计次也不计时。
+pub fn is_valid_scrobble(track_secs: f32, listened_secs: f32) -> bool {
+    if !track_secs.is_finite() || track_secs <= 0.0 {
+        return false;
+    }
+    if !listened_secs.is_finite() || listened_secs <= 0.0 {
+        return false;
+    }
+    if track_secs < SCROBBLE_MIN_SECS {
+        return true;
+    }
+    listened_secs >= track_secs * SCROBBLE_HALF
+}
+
+/// 单曲在统计窗口内的聚合特征
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackStats {
+    /// 有效播放次数（已过滤短播放）
+    pub count: u32,
+    /// 有效累计收听秒数
+    pub listened: f32,
+    /// 最近一次有效收听的 Unix 时间戳（秒）
+    pub last_play: i64,
+}
+
+impl TrackStats {
+    /// 合并一次有效收听事件。
+    pub fn absorb(&mut self, listened: f32, at: i64) {
+        self.count = self.count.saturating_add(1);
+        self.listened += listened.max(0.0);
+        self.last_play = self.last_play.max(at);
+    }
+}
+
+/// 参与热度计算的单曲事实（路径 + 内容标签 + 统计特征）
+#[derive(Clone, Debug)]
+pub struct TrackFact {
+    pub key: String,
+    pub artist: String,
+    pub album: String,
+    pub stats: TrackStats,
+}
+
+/// 用户口味画像：从近 30 天热门曲目聚合出的歌手 / 专辑权重。
+/// 「类型」维度当前以专辑近似（`Track` 暂无独立 genre 字段），预留扩展位。
+#[derive(Clone, Debug, Default)]
+pub struct TasteProfile {
+    pub artists: HashMap<String, f32>,
+    pub albums: HashMap<String, f32>,
+}
+
+/// 从一批曲目事实构建口味画像：权重 = 该标签下所有曲目的有效次数之和。
+pub fn build_taste(facts: &[TrackFact]) -> TasteProfile {
+    let mut profile = TasteProfile::default();
+    for fact in facts {
+        let weight = fact.stats.count as f32;
+        if weight <= 0.0 {
+            continue;
+        }
+        if !fact.artist.is_empty() {
+            *profile.artists.entry(fact.artist.clone()).or_insert(0.0) += weight;
+        }
+        if !fact.album.is_empty() {
+            *profile.albums.entry(fact.album.clone()).or_insert(0.0) += weight;
+        }
+    }
+    profile
+}
+
+/// 单曲与用户口味的内容亲和度（0..1）。
+/// 歌手 / 专辑命中按画像内最大权重归一化，两者取较大者：
+/// 同一歌手的冷门曲也会得到认可，避免只推完全相同的专辑。
+pub fn affinity_of(profile: &TasteProfile, fact: &TrackFact) -> f32 {
+    let artist_max = profile.artists.values().copied().fold(0.0_f32, f32::max);
+    let album_max = profile.albums.values().copied().fold(0.0_f32, f32::max);
+    let artist = artist_max
+        .max(0.0)
+        .gt(&0.0)
+        .then(|| profile.artists.get(&fact.artist).copied().unwrap_or(0.0) / artist_max)
+        .unwrap_or(0.0);
+    let album = album_max
+        .max(0.0)
+        .gt(&0.0)
+        .then(|| profile.albums.get(&fact.album).copied().unwrap_or(0.0) / album_max)
+        .unwrap_or(0.0);
+    artist.max(album).clamp(0.0, 1.0)
+}
+
+/// 热度权重：次数 / 时长 / 内容亲和。
+/// 次数与时长都做对数压缩，防止一首循环播放的歌长期霸榜。
+const W_COUNT: f32 = 0.45;
+const W_LISTENED: f32 = 0.35;
+const W_AFFINITY: f32 = 0.20;
+
+/// 计算单曲热度分（0..1）。
+///
+/// `max_count` / `max_listened` 由同批次候选的峰值给出，用于组内归一化；
+/// `affinity` 是 [`affinity_of`] 的内容修正因子。
+pub fn heat_score(stats: &TrackStats, max_count: u32, max_listened: f32, affinity: f32) -> f32 {
+    let count = if max_count == 0 {
+        0.0
+    } else {
+        (1.0 + stats.count as f32).ln() / (1.0 + max_count as f32).ln()
+    };
+    let listened = if max_listened <= 0.0 {
+        0.0
+    } else {
+        (1.0 + stats.listened.max(0.0)).ln() / (1.0 + max_listened).ln()
+    };
+    let score = W_COUNT * count + W_LISTENED * listened + W_AFFINITY * affinity.clamp(0.0, 1.0);
+    score.clamp(0.0, 1.0)
+}
+
+/// 推荐配方：不同功能对「熟悉 / 陌生」的配比不同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recipe {
+    /// 每日推荐：偏探索，常听 1/3、冷门 2/3，引导试新
+    Daily,
+    /// 猜你喜欢：偏利用，常听 1/2、冷门 1/2
+    GuessLike,
+    /// 听了又听：强熟悉，常听 80%、陌生 20%
+    AlsoListen,
+}
+
+impl Recipe {
+    /// 常听组在结果中的占比
+    pub fn familiar_ratio(self) -> f32 {
+        match self {
+            Self::Daily => 1.0 / 3.0,
+            Self::GuessLike => 0.5,
+            Self::AlsoListen => 0.8,
+        }
+    }
+
+    /// 常听组在候选中的切分点（按热度排序后前 1/3 算常听）
+    pub fn familiar_cut(self) -> f32 {
+        match self {
+            Self::Daily | Self::GuessLike => 1.0 / 3.0,
+            Self::AlsoListen => 0.5,
+        }
+    }
+}
+
+/// 按热度降序排列的候选项（键 + 分值）
+pub type Ranked = Vec<(String, f32)>;
+
+/// 生成排序后的候选列表。分值相同时按 key 排，保证按自然日固定的推荐可复现。
+pub fn rank(facts: &[TrackFact], profile: &TasteProfile) -> Ranked {
+    let max_count = facts.iter().map(|fact| fact.stats.count).max().unwrap_or(0);
+    let max_listened = facts
+        .iter()
+        .map(|fact| fact.stats.listened)
+        .fold(0.0_f32, f32::max);
+    let mut scored: Ranked = facts
+        .iter()
+        .map(|fact| {
+            let affinity = affinity_of(profile, fact);
+            let score = heat_score(&fact.stats, max_count, max_listened, affinity);
+            (fact.key.clone(), score)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+}
+
+/// 从排序候选中按配方分层抽取 `want` 首。
+///
+/// 常听组 = 前 `familiar_cut` 段，冷门组 = 其余。两组各自按热度顺序取，
+/// 不足时从另一组补齐，保证结果数量尽量满足 `want`。
+pub fn select(recipe: Recipe, ranked: &Ranked, want: usize) -> Vec<String> {
+    if want == 0 || ranked.is_empty() {
+        return Vec::new();
+    }
+    let cut = (ranked.len() as f32 * recipe.familiar_cut()).round() as usize;
+    let cut = cut.clamp(1, ranked.len());
+    let (familiar, cold) = ranked.split_at(cut);
+    let familiar_want = (want as f32 * recipe.familiar_ratio()).round() as usize;
+    let mut out = Vec::with_capacity(want.min(ranked.len()));
+    let mut fi = 0;
+    let mut ci = 0;
+    while out.len() < want.min(ranked.len()) {
+        let take_familiar = fi < familiar.len()
+            && (out.len() - ci.min(cold.len()) < familiar_want || ci >= cold.len());
+        if take_familiar {
+            out.push(familiar[fi].0.clone());
+            fi += 1;
+        } else if ci < cold.len() {
+            out.push(cold[ci].0.clone());
+            ci += 1;
+        } else if fi < familiar.len() {
+            out.push(familiar[fi].0.clone());
+            fi += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// 常听榜 Top N（按热度分降序）。
+pub fn top_ranked(ranked: &Ranked, n: usize) -> Vec<String> {
+    ranked.iter().take(n).map(|(key, _)| key.clone()).collect()
+}
+
+/// 过滤出统计窗口内的事件索引边界（事件按时间升序存储）。
+pub fn window_start(now: i64) -> i64 {
+    now.saturating_sub(WINDOW_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(key: &str, artist: &str, album: &str, count: u32, listened: f32) -> TrackFact {
+        TrackFact {
+            key: key.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            stats: TrackStats {
+                count,
+                listened,
+                last_play: 1_700_000_000,
+            },
+        }
+    }
+
+    #[test]
+    fn scrobble_rule_matches_industry_standard() {
+        // 短曲播放即计
+        assert!(is_valid_scrobble(20.0, 0.5));
+        assert!(is_valid_scrobble(20.0, 20.0));
+        // 长曲听满一半才计
+        assert!(!is_valid_scrobble(200.0, 60.0));
+        assert!(is_valid_scrobble(200.0, 100.0));
+        assert!(is_valid_scrobble(200.0, 150.0));
+        // 非法输入不计
+        assert!(!is_valid_scrobble(0.0, 10.0));
+        assert!(!is_valid_scrobble(200.0, -1.0));
+        assert!(!is_valid_scrobble(f32::NAN, 10.0));
+    }
+
+    #[test]
+    fn heat_prefers_count_and_listened_but_is_log_compressed() {
+        let cold = fact("cold", "A", "X", 1, 60.0);
+        let hot = fact("hot", "B", "Y", 100, 6000.0);
+        let profile = build_taste(&[cold.clone(), hot.clone()]);
+        let ranked = rank(&[cold, hot], &profile);
+        assert_eq!(ranked[0].0, "hot");
+        // 分值归一化到 0..1
+        assert!(ranked.iter().all(|(_, score)| (0.0..=1.0).contains(score)));
+    }
+
+    #[test]
+    fn affinity_rewards_familiar_artist_and_album() {
+        let listener = fact("a", "周杰伦", "叶惠美", 10, 1000.0);
+        let profile = build_taste(&[listener]);
+        let same_artist = fact("b", "周杰伦", "七里香", 0, 0.0);
+        let same_album = fact("c", "其他", "叶惠美", 0, 0.0);
+        let stranger = fact("d", "孙燕姿", "遇见", 0, 0.0);
+        assert!(affinity_of(&profile, &same_artist) > 0.0);
+        assert!(affinity_of(&profile, &same_album) > 0.0);
+        assert_eq!(affinity_of(&profile, &stranger), 0.0);
+    }
+
+    #[test]
+    fn recipe_ratios_match_confirmed_spec() {
+        assert!((Recipe::Daily.familiar_ratio() - 1.0 / 3.0).abs() < f32::EPSILON);
+        assert!((Recipe::GuessLike.familiar_ratio() - 0.5).abs() < f32::EPSILON);
+        assert!((Recipe::AlsoListen.familiar_ratio() - 0.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn select_respects_familiar_ratio_and_fills_shortfall() {
+        let ranked: Ranked = (0..12)
+            .map(|i| (format!("t{i}"), 1.0 - i as f32 * 0.05))
+            .collect();
+        // 12 首，前 4 首常听；每日推荐 6 首 → 常听 2、冷门 4
+        let daily = select(Recipe::Daily, &ranked, 6);
+        assert_eq!(daily.len(), 6);
+        assert_eq!(
+            daily
+                .iter()
+                .filter(|k| ranked[..4].iter().any(|(r, _)| r == *k))
+                .count(),
+            2
+        );
+        // 常听组不够时从冷门补齐
+        let also = select(Recipe::AlsoListen, &ranked, 10);
+        assert_eq!(also.len(), 10);
+    }
+
+    #[test]
+    fn top_ranked_takes_head() {
+        let ranked: Ranked = vec![("a".into(), 0.9), ("b".into(), 0.8), ("c".into(), 0.7)];
+        assert_eq!(top_ranked(&ranked, 2), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn window_start_is_thirty_days() {
+        assert_eq!(window_start(1_000_000) + WINDOW_SECS, 1_000_000);
+    }
+}

@@ -3,10 +3,12 @@
 //! 该层不依赖任何 UI / 网络代码，可独立测试与复用。
 
 pub(crate) mod config;
+pub(crate) mod heat;
 pub(crate) mod library;
 pub(crate) mod lyrics;
 pub(crate) mod paths;
 pub(crate) mod persist;
+pub(crate) mod recommend;
 pub(crate) mod shuffle;
 pub(crate) mod sort;
 pub(crate) mod store;

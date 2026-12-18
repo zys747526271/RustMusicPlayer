@@ -39,6 +39,7 @@ use crate::library::{self, ImportMode, Track};
 use crate::lyrics;
 use crate::online;
 use crate::paths;
+use crate::recommend;
 use crate::shuffle;
 use crate::smtc;
 use crate::sort::{Sort, SortKey};
@@ -95,6 +96,15 @@ fn remap_indices_by_path(
         .and_then(|index| queue.iter().position(|&item| item == index))
         .unwrap_or(0);
     (current, queue, source, removed, cursor)
+}
+
+/// 当前曲目的收听会话：累计真实播放秒数（暂停不计、seek 不影响），
+/// 切歌 / 停止时交给 Store 按听满规则结算为有效播放。
+#[derive(Clone, Debug)]
+struct ListenSession {
+    key: String,
+    track_secs: f32,
+    listened: f32,
 }
 
 /// 单曲注入：把目标曲移到「当前曲之后」的下一首位，返回新队列与插入位置。
@@ -165,6 +175,8 @@ pub struct MusicApp {
     mode: LoopMode,
     config: Config,
     store: Store,
+    /// 当前曲目的收听会话，切歌 / 停止时结算为有效播放
+    listen_session: Option<ListenSession>,
     toast: Option<Toast>,
     was_empty: bool,
     seek_secs: f32,
@@ -467,6 +479,7 @@ impl MusicApp {
             mode,
             config,
             store,
+            listen_session: None,
             toast,
             was_empty: true,
             seek_secs: 0.0,
@@ -763,6 +776,49 @@ impl MusicApp {
                 }
             })
             .unwrap_or_default()
+    }
+
+    /// 确保首页推荐缓存是「今天」的：同一自然日直接复用，跨天重算一次。
+    /// 装配曲目内容标签 + 近 30 天收听统计，交给 recommend 编排层生成各功能列表。
+    fn ensure_recommendations(&mut self) {
+        let today = crate::store::today_key();
+        if self.store.recommend_cache.day == today {
+            return;
+        }
+        let stats = self.store.stats_within_window(Store::now_secs());
+        let labels: Vec<recommend::TrackLabel> = self
+            .tracks
+            .iter()
+            .map(|track| recommend::TrackLabel {
+                key: track.path.to_string_lossy().into_owned(),
+                artist: if track.artist.trim().is_empty() {
+                    "未知艺术家".to_string()
+                } else {
+                    track.artist.clone()
+                },
+                album: if track.album.trim().is_empty() {
+                    "未知专辑".to_string()
+                } else {
+                    track.album.clone()
+                },
+            })
+            .collect();
+        let facts = recommend::assemble_facts(&labels, &stats);
+        let ctx = recommend::build_context(&facts);
+        let cache = crate::store::RecommendCache {
+            day: today,
+            daily: recommend::daily(&ctx),
+            guess_like: recommend::guess_like(&ctx, recommend::DAILY_COUNT),
+            also_listen: recommend::also_listen(&ctx, recommend::DAILY_COUNT),
+            new_songs: recommend::new_songs(&facts, recommend::DAILY_COUNT),
+            most_played: recommend::most_played(&ctx),
+        };
+        self.store.recommend_cache = cache;
+        self.store.save();
+        tracing::info!(
+            daily = self.store.recommend_cache.daily.len(),
+            "刷新每日推荐缓存"
+        );
     }
 
     /// 当前集合名称（内容区标题）
@@ -1123,6 +1179,7 @@ impl MusicApp {
         };
 
         self.rebuild_visible();
+        self.ensure_recommendations();
         let count = self.tracks.len();
         tracing::info!(count, "冷启动曲库已就绪");
     }
@@ -1191,6 +1248,9 @@ impl MusicApp {
             }
         }
         self.rebuild_visible();
+        // 曲库内容变了：即使还在同一自然日也强制重算推荐，避免指向已移除的曲目。
+        self.store.recommend_cache.day.clear();
+        self.ensure_recommendations();
     }
 
     /// 每帧轮询后台曲库任务，完成后在 UI 线程统一应用，期间显示进度。
@@ -1422,6 +1482,41 @@ impl MusicApp {
         }
     }
 
+    /// 开始一首曲目的收听会话（在 `start_track` 播放成功后调用）。
+    fn begin_listen(&mut self, index: usize) {
+        let key = self.tracks[index].path.to_string_lossy().into_owned();
+        let track_secs = self.tracks[index].duration.as_secs_f32();
+        self.listen_session = Some(ListenSession {
+            key,
+            track_secs,
+            listened: 0.0,
+        });
+    }
+
+    /// 结算当前收听会话：把累计的真实播放秒数交给 Store 按听满规则判定。
+    /// 切歌 / 停止 / 退出前都会调用，避免试听前奏被误计为一次播放。
+    fn settle_listen(&mut self) {
+        if let Some(session) = self.listen_session.take()
+            && self.store.settle_listen(
+                &session.key,
+                session.track_secs,
+                session.listened,
+                Store::now_secs(),
+            )
+        {
+            self.store.save();
+        }
+    }
+
+    /// 播放中累计真实收听秒数（暂停 / 缓冲时不计），由 tick 调用。
+    fn accrue_listen(&mut self, dt: f32) {
+        if self.playing()
+            && let Some(session) = self.listen_session.as_mut()
+        {
+            session.listened += dt;
+        }
+    }
+
     /// 真正载入并开始播放一首曲目（不涉及队列顺序）。
     fn start_track(&mut self, index: usize) {
         // 切歌极光：在 current 改写前留下旧配色，方向由 advance 指定（上一曲为 -1）。
@@ -1444,6 +1539,8 @@ impl MusicApp {
                 }
             }
         }
+        // 切歌前先结算上一首的收听会话（试听前奏不计次），再开新会话。
+        self.settle_listen();
         let path = self.tracks[index].path.clone();
         tracing::info!(index, path = %path.display(), "播放曲目");
         let mut abort_after_failures = false;
@@ -1471,8 +1568,10 @@ impl MusicApp {
                     self.lyric_rebounding = false;
                     self.bar_scroll = 0.0;
                     let key = path.to_string_lossy().into_owned();
+                    // 最近播放即时置顶；有效次数 / 时长等会话结束再按听满规则结算。
                     self.store.record_play(&key);
                     self.store.save();
+                    self.begin_listen(index);
                     // 最近播放按真实播放时间即时置顶：正在浏览该集合时立即重排，
                     // 不改动播放队列，也不影响其它集合的排序偏好。
                     if self.collection == Collection::Recent {
@@ -1677,6 +1776,7 @@ impl MusicApp {
     /// 「清空队列」「移除正在播放的曲目」都走这里，不再出现音频还在响、
     /// 界面却显示没有队列的错位状态。
     fn stop_playback(&mut self) {
+        self.settle_listen();
         if let Some(engine) = self.audio.as_mut() {
             engine.stop();
         }
@@ -2237,6 +2337,9 @@ impl MusicApp {
             }
         }
 
+        // 累计真实收听秒数：暂停 / 缓冲期间不增长，seek 不影响（按听歌时长计次）。
+        self.accrue_listen(dt);
+
         let empty = self
             .audio
             .as_ref()
@@ -2258,6 +2361,7 @@ impl MusicApp {
                         .is_some_and(|position| position + 1 >= self.play_queue.len());
                     if at_end {
                         tracing::info!("顺序播放：队列已播完，停止");
+                        self.settle_listen();
                         self.pause_pending = false;
                         if let Some(engine) = self.audio.as_mut() {
                             engine.stop();
@@ -3591,6 +3695,8 @@ impl eframe::App for MusicApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 正常关闭时把进度写到最后一刻，而不是停留在上一次 5 秒快照
         self.persist_position();
+        // 结算本次收听：退出前的播放也算进 30 天热度统计。
+        self.settle_listen();
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
