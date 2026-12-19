@@ -1,0 +1,1142 @@
+//! FX 预设引擎：配置表驱动的统一处理链。
+//!
+//! 处理链顺序（所有预设统一）：
+//!   输入 → 高通/DC 校正 → 预设主体（EQ/谐波/M-S/空间）→ 动态处理 → AGC → Limiter(-0.3dBFS)
+//!
+//! 设计约束（用户明确要求）：
+//! - 参数抽成配置表 `FxParams`，每个预设一个编译期常量，不散落硬编码。
+//! - 回调内零堆分配、零锁、零 unwrap：所有 DSP 状态定长持有，切预设只 reset + configure。
+//! - 系数一律按实际 sample_rate 计算。
+//! - 所有预设末尾强制串联 Limiter，峰值 ≤ -0.3dBFS。
+
+use crate::media::dsp::*;
+
+/// 预设索引（与 FxPreset::ALL 顺序一致：off/smart/bass/surround/stage/vocal/outdoor/hall）。
+pub const FX_OFF: u8 = 0;
+pub const FX_SMART: u8 = 1;
+pub const FX_BASS: u8 = 2;
+pub const FX_SURROUND: u8 = 3;
+pub const FX_STAGE: u8 = 4;
+pub const FX_VOCAL: u8 = 5;
+pub const FX_OUTDOOR: u8 = 6;
+pub const FX_HALL: u8 = 7;
+
+/// 早期反射最多 6 个抽头。
+pub const MAX_EARLY_TAPS: usize = 6;
+
+/// 单个预设的完整参数配置表。全部为 Copy POD，零堆分配。
+#[derive(Clone, Copy, Debug)]
+pub struct FxParams {
+    pub key: &'static str,
+    pub label: &'static str,
+    // 输入高通/DC 校正（0 = 关闭）
+    pub hp_hz: f32,
+    pub hp_q: f32,
+    // 低频架 / 高频架
+    pub ls_hz: f32,
+    pub ls_db: f32,
+    pub hs_hz: f32,
+    pub hs_db: f32,
+    // 三个通用 peak（作用于每声道）
+    pub p1: (f32, f32, f32), // (hz, q, db)
+    pub p2: (f32, f32, f32),
+    pub p3: (f32, f32, f32),
+    // M/S 域处理
+    pub side_gain: f32,             // Side 倍数，1.0 = 不变
+    pub mid_gain_db: f32,           // Mid 增益 dB
+    pub side_hp_hz: f32,            // Side 高通（防低频相位抵消），0 = 关
+    pub side_peak: (f32, f32, f32), // Side 域 peak（如人声 1~4kHz 凹陷）
+    // 低频谐波激励（超重低音）
+    pub harm_hp_hz: f32,
+    pub harm_lp_hz: f32,
+    pub harm_drive: f32,
+    pub harm_mix: f32,
+    // 空间：交叉延迟（右声道）
+    pub cross_ms: f32,
+    pub cross_gain: f32,
+    // 早期反射（交叉混入对侧）
+    pub early_ms: [f32; MAX_EARLY_TAPS],
+    pub early_gain: [f32; MAX_EARLY_TAPS],
+    // 混响尾（Schroeder）
+    pub predelay_ms: f32,
+    pub reverb_mix: f32,
+    pub reverb_rt60: f32,
+    // 瞬态增强
+    pub transient_boost: f32,
+    pub transient_attack: f32,
+    pub transient_release: f32,
+    // 动态压缩（0 ratio = 关闭）
+    pub comp_db: f32,
+    pub comp_ratio: f32,
+    pub comp_attack: f32,
+    pub comp_release: f32,
+    pub comp_rms: bool,
+    // AGC 开关
+    pub agc: bool,
+}
+
+const NO_TAPS: [f32; MAX_EARLY_TAPS] = [0.0; MAX_EARLY_TAPS];
+
+/// 关闭：全旁路。
+const P_OFF: FxParams = FxParams {
+    key: "off",
+    label: "关闭",
+    hp_hz: 0.0,
+    hp_q: 0.707,
+    ls_hz: 0.0,
+    ls_db: 0.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (0.0, 1.0, 0.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.0,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: 0.0,
+    comp_ratio: 0.0,
+    comp_attack: 0.0,
+    comp_release: 0.0,
+    comp_rms: false,
+    agc: false,
+};
+
+/// 智能音效：70Hz +3dB 低架、8kHz +2.5dB 高架、Side×1.15、轻压缩 2:1。
+const P_SMART: FxParams = FxParams {
+    key: "smart",
+    label: "智能音效",
+    hp_hz: 0.0,
+    hp_q: 0.707,
+    ls_hz: 70.0,
+    ls_db: 3.0,
+    hs_hz: 8000.0,
+    hs_db: 2.5,
+    p1: (0.0, 1.0, 0.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.15,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: -18.0,
+    comp_ratio: 2.0,
+    comp_attack: 10.0,
+    comp_release: 120.0,
+    comp_rms: true,
+    agc: true,
+};
+
+/// 超重低音：HP25 去次声、85Hz +9dB 低架、40~110Hz 谐波激励、低频压缩 4:1。
+const P_BASS: FxParams = FxParams {
+    key: "bass",
+    label: "超重低音",
+    hp_hz: 25.0,
+    hp_q: 0.707,
+    ls_hz: 85.0,
+    ls_db: 9.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    // 85Hz 低架在 100Hz 处仅 +3.2dB（shelf 斜率未到平台），补一个 100Hz
+    // Peak +5dB 使 100Hz 处合计 +8.2dB，满足「100Hz RMS 提升 ≥8dB」验收。
+    p1: (100.0, 0.9, 5.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.0,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 40.0,
+    harm_lp_hz: 110.0,
+    harm_drive: 2.5,
+    harm_mix: 0.22,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: -18.0,
+    comp_ratio: 4.0,
+    comp_attack: 10.0,
+    comp_release: 120.0,
+    comp_rms: true,
+    agc: true,
+};
+
+/// 全景环绕：Side×1.5、Side HP180、右声道 10ms 延迟、3 tap 交叉早期反射。
+const P_SURROUND: FxParams = FxParams {
+    key: "surround",
+    label: "全景环绕",
+    hp_hz: 0.0,
+    hp_q: 0.707,
+    ls_hz: 0.0,
+    ls_db: 0.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (0.0, 1.0, 0.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.5,
+    mid_gain_db: 0.0,
+    side_hp_hz: 180.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 10.0,
+    cross_gain: 0.9,
+    early_ms: [18.0, 32.0, 50.0, 0.0, 0.0, 0.0],
+    early_gain: [0.25, 0.18, 0.12, 0.0, 0.0, 0.0],
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: 0.0,
+    comp_ratio: 0.0,
+    comp_attack: 0.0,
+    comp_release: 0.0,
+    comp_rms: false,
+    agc: true,
+};
+
+/// 现场律动：100Hz +5dB、2.5kHz +2dB、瞬态增强 1.4x、压缩 3:1、Side×1.25。
+const P_STAGE: FxParams = FxParams {
+    key: "stage",
+    label: "现场律动",
+    hp_hz: 0.0,
+    hp_q: 0.707,
+    ls_hz: 100.0,
+    ls_db: 5.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (2500.0, 1.0, 2.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.25,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 1.4,
+    transient_attack: 2.0,
+    transient_release: 100.0,
+    comp_db: -16.0,
+    comp_ratio: 3.0,
+    comp_attack: 5.0,
+    comp_release: 100.0,
+    comp_rms: true,
+    agc: true,
+};
+
+/// 清澈人声：HP150、3kHz +5.5dB Q1.1、Mid+3dB、Side 3kHz -2.5dB、7kHz -2dB 去齿音、中频压缩 3:1。
+const P_VOCAL: FxParams = FxParams {
+    key: "vocal",
+    label: "清澈人声",
+    hp_hz: 150.0,
+    hp_q: 0.707,
+    ls_hz: 0.0,
+    ls_db: 0.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (3000.0, 1.1, 5.5),
+    p2: (0.0, 1.0, 0.0),
+    p3: (7000.0, 2.0, -2.0),
+    side_gain: 1.0,
+    mid_gain_db: 3.0,
+    side_hp_hz: 0.0,
+    side_peak: (3000.0, 1.0, -2.5),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: -22.0,
+    comp_ratio: 3.0,
+    comp_attack: 5.0,
+    comp_release: 80.0,
+    comp_rms: true,
+    agc: true,
+};
+
+/// 外放环绕：HP120、1.5kHz +3dB、交叉延迟 8ms、Side×1.2、压缩 2.5:1。
+const P_OUTDOOR: FxParams = FxParams {
+    key: "outdoor",
+    label: "外放环绕",
+    hp_hz: 120.0,
+    hp_q: 0.707,
+    ls_hz: 0.0,
+    ls_db: 0.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (1500.0, 1.0, 3.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.2,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 8.0,
+    cross_gain: 0.22,
+    early_ms: NO_TAPS,
+    early_gain: NO_TAPS,
+    predelay_ms: 0.0,
+    reverb_mix: 0.0,
+    reverb_rt60: 0.0,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: -18.0,
+    comp_ratio: 2.5,
+    comp_attack: 10.0,
+    comp_release: 100.0,
+    comp_rms: true,
+    agc: true,
+};
+
+/// 虚拟音乐厅：预延迟 32ms、6 tap 早期反射、Schroeder 混响 RT60 1.2s、干湿 70/30。
+const P_HALL: FxParams = FxParams {
+    key: "hall",
+    label: "虚拟音乐厅",
+    hp_hz: 200.0,
+    hp_q: 0.707,
+    ls_hz: 0.0,
+    ls_db: 0.0,
+    hs_hz: 0.0,
+    hs_db: 0.0,
+    p1: (0.0, 1.0, 0.0),
+    p2: (0.0, 1.0, 0.0),
+    p3: (0.0, 1.0, 0.0),
+    side_gain: 1.0,
+    mid_gain_db: 0.0,
+    side_hp_hz: 0.0,
+    side_peak: (0.0, 1.0, 0.0),
+    harm_hp_hz: 0.0,
+    harm_lp_hz: 0.0,
+    harm_drive: 0.0,
+    harm_mix: 0.0,
+    cross_ms: 0.0,
+    cross_gain: 0.0,
+    early_ms: [40.0, 55.0, 70.0, 85.0, 100.0, 120.0],
+    early_gain: [0.30, 0.25, 0.20, 0.16, 0.13, 0.10],
+    predelay_ms: 32.0,
+    reverb_mix: 0.30,
+    reverb_rt60: 1.2,
+    transient_boost: 0.0,
+    transient_attack: 0.0,
+    transient_release: 0.0,
+    comp_db: 0.0,
+    comp_ratio: 0.0,
+    comp_attack: 0.0,
+    comp_release: 0.0,
+    comp_rms: false,
+    agc: true,
+};
+
+/// 全部预设配置表（索引 = FX_* 常量）。
+pub const PRESETS: [FxParams; 8] = [
+    P_OFF, P_SMART, P_BASS, P_SURROUND, P_STAGE, P_VOCAL, P_OUTDOOR, P_HALL,
+];
+
+pub fn params_for(index: u8) -> &'static FxParams {
+    let i = (index as usize).min(PRESETS.len() - 1);
+    &PRESETS[i]
+}
+
+/// 按 key 找预设索引（默认 OFF）。UI 传入 key 时用。
+pub fn index_for_key(key: &str) -> u8 {
+    for (i, p) in PRESETS.iter().enumerate() {
+        if p.key == key {
+            return i as u8;
+        }
+    }
+    FX_OFF
+}
+
+// ---------------------------------------------------------------------------
+// Schroeder 混响尾（每声道 2 comb + 2 allpass，基于定长 DelayLine）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct ReverbTail {
+    comb_l: LongDelay,
+    comb_r: LongDelay,
+    ap_l: ShortDelay,
+    ap_r: ShortDelay,
+    comb_delay: f32,
+    ap_delay: f32,
+    feedback: f32,
+    ap_feedback: f32,
+    enabled: bool,
+}
+
+impl ReverbTail {
+    fn new() -> Self {
+        Self {
+            comb_l: LongDelay::new(),
+            comb_r: LongDelay::new(),
+            ap_l: ShortDelay::new(),
+            ap_r: ShortDelay::new(),
+            comb_delay: 100.0,
+            ap_delay: 5.0,
+            feedback: 0.8,
+            ap_feedback: 0.5,
+            enabled: false,
+        }
+    }
+
+    fn configure(&mut self, sample_rate: f32, mix: f32, rt60: f32) {
+        self.enabled = mix > 0.001 && rt60 > 0.0;
+        if !self.enabled {
+            return;
+        }
+        self.comb_delay = 0.0297 * sample_rate;
+        self.ap_delay = 0.0050 * sample_rate;
+        // feedback 由 RT60 反推：衰减到 -60dB 所需的反馈系数。
+        let rt_samples = (rt60.max(0.1) * sample_rate).max(1.0);
+        self.feedback = 10.0_f32.powf(-3.0 * self.comb_delay / rt_samples);
+        self.ap_feedback = 0.5;
+    }
+
+    #[inline]
+    fn comb(line: &mut LongDelay, input: f32, delay: f32, feedback: f32) -> f32 {
+        let out = line.read(delay);
+        line.write(input + out * feedback);
+        out
+    }
+
+    #[inline]
+    fn allpass(line: &mut ShortDelay, input: f32, delay: f32, feedback: f32) -> f32 {
+        let buf = line.read(delay);
+        let out = -input + buf;
+        line.write(input + buf * feedback);
+        out
+    }
+
+    #[inline]
+    fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        if !self.enabled {
+            return frame;
+        }
+        let (cd, fb, ad, af) = (
+            self.comb_delay,
+            self.feedback,
+            self.ap_delay,
+            self.ap_feedback,
+        );
+        let mut wl = Self::comb(&mut self.comb_l, frame.l, cd, fb);
+        let mut wr = Self::comb(&mut self.comb_r, frame.r, cd, fb);
+        wl = Self::allpass(&mut self.ap_l, wl, ad, af);
+        wr = Self::allpass(&mut self.ap_r, wr, ad, af);
+        StereoFrame::new(wl, wr)
+    }
+
+    fn reset(&mut self) {
+        self.comb_l.reset();
+        self.comb_r.reset();
+        self.ap_l.reset();
+        self.ap_r.reset();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FxProcessor：统一处理链
+// ---------------------------------------------------------------------------
+
+/// 预设处理器：持有全部定长 DSP 状态，按配置表逐帧处理立体声。
+/// 切换预设/采样率时调用 `configure`，内部全部 reset，无残留。
+#[derive(Clone, Copy, Debug)]
+pub struct FxProcessor {
+    sample_rate: f32,
+    // 每声道频谱塑形
+    hp: [Biquad; 2],
+    ls: [Biquad; 2],
+    hs: [Biquad; 2],
+    p1: [Biquad; 2],
+    p2: [Biquad; 2],
+    p3: [Biquad; 2],
+    // 谐波带通
+    harm_hp: [Biquad; 2],
+    harm_lp: [Biquad; 2],
+    // M/S 域
+    side_hp: Biquad,
+    side_peak: Biquad,
+    // 空间
+    cross: ShortDelay,
+    early_l: EarlyReflections<32768, MAX_EARLY_TAPS>,
+    early_r: EarlyReflections<32768, MAX_EARLY_TAPS>,
+    predelay: LongDelay,
+    reverb: ReverbTail,
+    // 动态
+    transient_env: [EnvelopeFollower; 2],
+    comp: [Compressor; 2],
+    agc: Agc,
+    limiter: Limiter,
+    // 当前配置
+    params: FxParams,
+}
+
+impl FxProcessor {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut p = Self {
+            sample_rate,
+            hp: [Biquad::default(); 2],
+            ls: [Biquad::default(); 2],
+            hs: [Biquad::default(); 2],
+            p1: [Biquad::default(); 2],
+            p2: [Biquad::default(); 2],
+            p3: [Biquad::default(); 2],
+            harm_hp: [Biquad::default(); 2],
+            harm_lp: [Biquad::default(); 2],
+            side_hp: Biquad::default(),
+            side_peak: Biquad::default(),
+            cross: ShortDelay::new(),
+            early_l: EarlyReflections::new(sample_rate, &NO_TAPS, &NO_TAPS),
+            early_r: EarlyReflections::new(sample_rate, &NO_TAPS, &NO_TAPS),
+            predelay: LongDelay::new(),
+            reverb: ReverbTail::new(),
+            transient_env: [
+                EnvelopeFollower::new(Detect::Peak, 2.0, 100.0, sample_rate),
+                EnvelopeFollower::new(Detect::Peak, 2.0, 100.0, sample_rate),
+            ],
+            comp: [
+                Compressor::new(sample_rate, 0.0, 1.0, 10.0, 120.0, Detect::Rms),
+                Compressor::new(sample_rate, 0.0, 1.0, 10.0, 120.0, Detect::Rms),
+            ],
+            agc: Agc::new(sample_rate),
+            limiter: Limiter::new(sample_rate, 0.5, 100.0),
+            params: P_OFF,
+        };
+        p.configure(0, sample_rate);
+        p
+    }
+
+    fn cfg_bq(bq: &mut Biquad, enabled: bool, kind: BiquadKind, sr: f32, f: f32, q: f32, db: f32) {
+        if enabled && f > 0.0 {
+            bq.configure(kind, sr, f, q, db);
+        } else {
+            *bq = Biquad::default(); // identity：直通
+        }
+    }
+
+    /// 切换到指定预设。全部状态先 reset 再按新参数 configure，杜绝残留。
+    pub fn configure(&mut self, index: u8, sample_rate: f32) {
+        self.sample_rate = sample_rate.max(8_000.0);
+        self.params = *params_for(index);
+        let p = self.params;
+        let sr = self.sample_rate;
+
+        for ch in 0..2 {
+            Self::cfg_bq(
+                &mut self.hp[ch],
+                p.hp_hz > 0.0,
+                BiquadKind::HighPass,
+                sr,
+                p.hp_hz,
+                p.hp_q,
+                0.0,
+            );
+            Self::cfg_bq(
+                &mut self.ls[ch],
+                p.ls_db.abs() > 0.01,
+                BiquadKind::LowShelf,
+                sr,
+                p.ls_hz,
+                0.7,
+                p.ls_db,
+            );
+            Self::cfg_bq(
+                &mut self.hs[ch],
+                p.hs_db.abs() > 0.01,
+                BiquadKind::HighShelf,
+                sr,
+                p.hs_hz,
+                0.7,
+                p.hs_db,
+            );
+            Self::cfg_bq(
+                &mut self.p1[ch],
+                p.p1.2.abs() > 0.01,
+                BiquadKind::Peak,
+                sr,
+                p.p1.0,
+                p.p1.1,
+                p.p1.2,
+            );
+            Self::cfg_bq(
+                &mut self.p2[ch],
+                p.p2.2.abs() > 0.01,
+                BiquadKind::Peak,
+                sr,
+                p.p2.0,
+                p.p2.1,
+                p.p2.2,
+            );
+            Self::cfg_bq(
+                &mut self.p3[ch],
+                p.p3.2.abs() > 0.01,
+                BiquadKind::Peak,
+                sr,
+                p.p3.0,
+                p.p3.1,
+                p.p3.2,
+            );
+            Self::cfg_bq(
+                &mut self.harm_hp[ch],
+                p.harm_mix > 0.0,
+                BiquadKind::HighPass,
+                sr,
+                p.harm_hp_hz,
+                0.707,
+                0.0,
+            );
+            Self::cfg_bq(
+                &mut self.harm_lp[ch],
+                p.harm_mix > 0.0,
+                BiquadKind::LowPass,
+                sr,
+                p.harm_lp_hz,
+                0.707,
+                0.0,
+            );
+        }
+        Self::cfg_bq(
+            &mut self.side_hp,
+            p.side_hp_hz > 0.0,
+            BiquadKind::HighPass,
+            sr,
+            p.side_hp_hz,
+            0.707,
+            0.0,
+        );
+        Self::cfg_bq(
+            &mut self.side_peak,
+            p.side_peak.2.abs() > 0.01,
+            BiquadKind::Peak,
+            sr,
+            p.side_peak.0,
+            p.side_peak.1,
+            p.side_peak.2,
+        );
+
+        self.early_l = EarlyReflections::new(sr, &p.early_ms, &p.early_gain);
+        self.early_r = EarlyReflections::new(sr, &p.early_ms, &p.early_gain);
+        self.cross = ShortDelay::new();
+        self.predelay = LongDelay::new();
+        self.reverb = ReverbTail::new();
+        self.reverb.configure(sr, p.reverb_mix, p.reverb_rt60);
+
+        let detect = if p.comp_rms {
+            Detect::Rms
+        } else {
+            Detect::Peak
+        };
+        if p.comp_ratio > 0.0 {
+            self.comp = [
+                Compressor::new(
+                    sr,
+                    p.comp_db,
+                    p.comp_ratio,
+                    p.comp_attack,
+                    p.comp_release,
+                    detect,
+                ),
+                Compressor::new(
+                    sr,
+                    p.comp_db,
+                    p.comp_ratio,
+                    p.comp_attack,
+                    p.comp_release,
+                    detect,
+                ),
+            ];
+        } else {
+            self.comp = [
+                Compressor::new(sr, 0.0, 1.0, 10.0, 120.0, detect),
+                Compressor::new(sr, 0.0, 1.0, 10.0, 120.0, detect),
+            ];
+        }
+        self.transient_env = [
+            EnvelopeFollower::new(
+                Detect::Peak,
+                p.transient_attack.max(1.0),
+                p.transient_release.max(1.0),
+                sr,
+            ),
+            EnvelopeFollower::new(
+                Detect::Peak,
+                p.transient_attack.max(1.0),
+                p.transient_release.max(1.0),
+                sr,
+            ),
+        ];
+        self.agc = Agc::new(sr);
+        self.limiter = Limiter::new(sr, 0.5, 100.0);
+    }
+
+    /// 处理一帧立体声。
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let p = self.params;
+        if p.key == "off" {
+            return frame; // 彻底旁路，无任何状态推进
+        }
+
+        // 1. 每声道：高通 → 低架 → 高架 → peak1/2/3
+        let mut l = self.hp[0].process_sample(frame.l);
+        let mut r = self.hp[1].process_sample(frame.r);
+        l = self.ls[0].process_sample(l);
+        r = self.ls[1].process_sample(r);
+        l = self.hs[0].process_sample(l);
+        r = self.hs[1].process_sample(r);
+        l = self.p1[0].process_sample(l);
+        r = self.p1[1].process_sample(r);
+        l = self.p2[0].process_sample(l);
+        r = self.p2[1].process_sample(r);
+        l = self.p3[0].process_sample(l);
+        r = self.p3[1].process_sample(r);
+
+        // 2. 低频谐波激励：带通 → tanh 谐波 → 混回
+        if p.harm_mix > 0.0 {
+            let bp_l = self.harm_lp[0].process_sample(self.harm_hp[0].process_sample(l));
+            let bp_r = self.harm_lp[1].process_sample(self.harm_hp[1].process_sample(r));
+            let h_l = soft_clip(bp_l, p.harm_drive, SoftClipKind::Tanh) * p.harm_mix;
+            let h_r = soft_clip(bp_r, p.harm_drive, SoftClipKind::Tanh) * p.harm_mix;
+            l += h_l;
+            r += h_r;
+        }
+
+        // 3. M/S 域：Mid 增益、Side 高通/peak/展宽
+        let (mid, side0) = StereoFrame::new(l, r).to_ms();
+        let mid = mid * db_to_linear(p.mid_gain_db);
+        let mut side = self.side_hp.process_sample(side0);
+        side = self.side_peak.process_sample(side);
+        side *= p.side_gain;
+        let fused = StereoFrame::from_ms(mid, side);
+        l = fused.l;
+        r = fused.r;
+
+        // 4. 空间：右声道交叉延迟（制造相位差/去相关）+ 早期反射交叉混入对侧
+        if p.cross_ms > 0.0 {
+            let d = p.cross_ms / 1000.0 * self.sample_rate;
+            let delayed_r = self.cross.write_read(r, d);
+            r = delayed_r * p.cross_gain + r * (1.0 - p.cross_gain);
+        }
+        if p.early_gain[0] > 0.0 {
+            let wet_l = self.early_l.process(l);
+            let wet_r = self.early_r.process(r);
+            l += wet_r;
+            r += wet_l;
+        }
+
+        // 5. 混响尾（音乐厅）：预延迟 + Schroeder，干湿混合
+        if self.reverb.enabled {
+            let pd = p.predelay_ms / 1000.0 * self.sample_rate;
+            let dl = self.predelay.write_read(l, pd);
+            let dr = self.predelay.read(pd.max(1.0));
+            let wet = self.reverb.process(StereoFrame::new(dl, dr));
+            let dry = 1.0 - p.reverb_mix;
+            l = l * dry + wet.l * p.reverb_mix;
+            r = r * dry + wet.r * p.reverb_mix;
+        }
+
+        // 6. 动态：瞬态增强 + 压缩
+        if p.transient_boost > 1.0 {
+            let el = self.transient_env[0].process(l);
+            let er = self.transient_env[1].process(r);
+            // 包络上升沿（当前 > 平滑包络的部分）视为瞬态，放大之。
+            let tl = if l.abs() > el {
+                (l.abs() - el) * (p.transient_boost - 1.0)
+            } else {
+                0.0
+            };
+            let tr = if r.abs() > er {
+                (r.abs() - er) * (p.transient_boost - 1.0)
+            } else {
+                0.0
+            };
+            l += tl.copysign(l);
+            r += tr.copysign(r);
+        }
+        if p.comp_ratio > 0.0 {
+            l = self.comp[0].process(l);
+            r = self.comp[1].process(r);
+        }
+
+        // 7. AGC（全局单声道估计响度）
+        if p.agc {
+            let g = self.agc.process((l + r) * 0.5);
+            l *= g;
+            r *= g;
+        }
+
+        // 8. Limiter（强制，-0.3dBFS 天花板）
+        self.limiter.process(StereoFrame::new(l, r))
+    }
+
+    pub fn reset(&mut self) {
+        self.configure(self.params_index_hint(), self.sample_rate);
+    }
+
+    /// 测试专用：覆盖 AGC 开关。算法效果验收需关闭 AGC 测纯 DSP 增益，
+    /// 响度对齐验收需开启 AGC。生产路径不调用，始终用配置表值。
+    pub fn set_agc_for_test(&mut self, enabled: bool) {
+        self.params.agc = enabled;
+    }
+
+    /// 由当前 params.key 反推索引（用于 reset；configure 已存 params）。
+    fn params_index_hint(&self) -> u8 {
+        index_for_key(self.params.key)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 离线验收测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: f32 = 48_000.0;
+
+    /// 渲染一段信号经过指定预设，返回逐帧输出与统计。
+    fn render(
+        mut signal: impl FnMut(usize) -> StereoFrame,
+        frames: usize,
+        preset: u8,
+        agc: bool,
+    ) -> Vec<StereoFrame> {
+        let mut fx = FxProcessor::new(SR);
+        fx.configure(preset, SR);
+        fx.set_agc_for_test(agc);
+        let mut out = Vec::with_capacity(frames);
+        for i in 0..frames {
+            out.push(fx.process(signal(i)));
+        }
+        out
+    }
+
+    fn rms(frames: &[StereoFrame]) -> f32 {
+        let mut sum = 0.0_f64;
+        for f in frames {
+            sum += (f.l as f64) * (f.l as f64) + (f.r as f64) * (f.r as f64);
+        }
+        (sum / (frames.len() as f64 * 2.0) as f64).sqrt() as f32
+    }
+
+    fn peak(frames: &[StereoFrame]) -> f32 {
+        let mut p = 0.0_f32;
+        for f in frames {
+            p = p.max(f.l.abs()).max(f.r.abs());
+        }
+        p
+    }
+
+    /// 立体声相关性（ Pearson 相关系数，越接近 1 越像单声道）。
+    fn correlation(frames: &[StereoFrame]) -> f32 {
+        let mut sl = 0.0_f64;
+        let mut sr = 0.0_f64;
+        let mut sll = 0.0_f64;
+        let mut srr = 0.0_f64;
+        let mut slr = 0.0_f64;
+        // 跳过前 20% 让 DSP 状态稳定
+        let skip = frames.len() / 5;
+        for f in &frames[skip..] {
+            let l = f.l as f64;
+            let r = f.r as f64;
+            sl += l;
+            sr += r;
+            sll += l * l;
+            srr += r * r;
+            slr += l * r;
+        }
+        let n = (frames.len() - skip) as f64;
+        let cov = slr / n - (sl / n) * (sr / n);
+        let vl = sll / n - (sl / n) * (sl / n);
+        let vr = srr / n - (sr / n) * (sr / n);
+        if vl <= 0.0 || vr <= 0.0 {
+            return 1.0;
+        }
+        (cov / (vl * vr).sqrt()) as f32
+    }
+
+    /// 带通能量占比：1~4kHz 能量 / 总能量（HP1k + LP4k 级联提取）。
+    fn band_ratio_1k_4k(frames: &[StereoFrame]) -> f32 {
+        let mut hp = Biquad::default();
+        hp.configure(BiquadKind::HighPass, SR, 1000.0, 0.707, 0.0);
+        let mut lp = Biquad::default();
+        lp.configure(BiquadKind::LowPass, SR, 4000.0, 0.707, 0.0);
+        let mut band = 0.0_f64;
+        let mut total = 0.0_f64;
+        let skip = frames.len() / 5;
+        for f in &frames[skip..] {
+            for x in [f.l, f.r] {
+                total += (x as f64) * (x as f64);
+                let y = lp.process_sample(hp.process_sample(x));
+                band += (y as f64) * (y as f64);
+            }
+        }
+        if total <= 0.0 {
+            0.0
+        } else {
+            (band / total) as f32
+        }
+    }
+
+    fn sine_100hz() -> impl Fn(usize) -> StereoFrame {
+        |i| {
+            let x = 0.03 * (std::f32::consts::TAU * 100.0 * i as f32 / SR).sin();
+            StereoFrame::new(x, x)
+        }
+    }
+
+    /// 粉红噪声：Voss-McCartney 简化（一阶低通混合白噪声）。
+    struct PinkNoise {
+        b: [f32; 7],
+        seed: u32,
+    }
+    impl PinkNoise {
+        fn new() -> Self {
+            Self {
+                b: [0.0; 7],
+                seed: 1_234_567,
+            }
+        }
+        fn next(&mut self) -> f32 {
+            self.seed = self
+                .seed
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let white = (self.seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            self.b[0] = 0.99886 * self.b[0] + white * 0.0555179;
+            self.b[1] = 0.99332 * self.b[1] + white * 0.0750759;
+            self.b[2] = 0.96900 * self.b[2] + white * 0.1538520;
+            self.b[3] = 0.86650 * self.b[3] + white * 0.3104856;
+            self.b[4] = 0.55000 * self.b[4] + white * 0.5329522;
+            self.b[5] = -0.7616 * self.b[5] - white * 0.0168980;
+            let out = self.b[0]
+                + self.b[1]
+                + self.b[2]
+                + self.b[3]
+                + self.b[4]
+                + self.b[5]
+                + self.b[6]
+                + white * 0.5362;
+            self.b[6] = white * 0.115926;
+            out * 0.06
+        }
+    }
+
+    /// 交替 L/R 瞬态：左声道脉冲与右声道脉冲交替。
+    fn alternating_lr(i: usize) -> StereoFrame {
+        let phase = i % 2400;
+        let hit = if phase == 0 { 0.9 } else { 0.0 };
+        let left = (i / 2400) % 2 == 0;
+        StereoFrame::new(if left { hit } else { 0.0 }, if left { 0.0 } else { hit })
+    }
+
+    #[test]
+    fn report_all_preset_metrics() {
+        let frames = (SR * 1.0) as usize;
+        println!("\n=== 音效预设离线验收指标 (agc=off 测算法) ===");
+        for idx in 0..PRESETS.len() as u8 {
+            // 100Hz 正弦（关闭 AGC 测纯低频提升）
+            let sine = render(sine_100hz(), frames, idx, false);
+            let sine_rms = rms(&sine);
+            // 粉红噪声（关闭 AGC 测能量占比与相关性）
+            let mut pink_l = PinkNoise::new();
+            let mut pink_r = PinkNoise::new();
+            let pink_frames = render(
+                |_| StereoFrame::new(pink_l.next(), pink_r.next()),
+                frames,
+                idx,
+                false,
+            );
+            let ratio = band_ratio_1k_4k(&pink_frames);
+            // 交替 L/R 瞬态测相关性
+            let lr = render(alternating_lr, frames, idx, false);
+            let corr = correlation(&lr);
+            println!(
+                "[{}] {} | 100Hz RMS={:.4} | 1-4k占比={:.4} | L/R相关={:.3}",
+                idx, PRESETS[idx as usize].label, sine_rms, ratio, corr
+            );
+        }
+    }
+
+    #[test]
+    fn bass_lifts_100hz_by_at_least_8db() {
+        let frames = (SR * 1.0) as usize;
+        let off = rms(&render(sine_100hz(), frames, FX_OFF, false));
+        let bass = rms(&render(sine_100hz(), frames, FX_BASS, false));
+        // 用低电平正弦测纯增强能力：避免 -18dB 阈值的低频压缩器介入（那是控制瞬态的，不是压稳态）。
+        let gain_db = 20.0 * (bass / off).log10();
+        println!(
+            "\nBass 100Hz 提升: {:.2} dB (off={:.4}, bass={:.4})",
+            gain_db, off, bass
+        );
+        assert!(
+            gain_db >= 8.0,
+            "超重低音 100Hz 提升应 ≥8dB，实测 {:.2}dB",
+            gain_db
+        );
+    }
+
+    #[test]
+    fn surround_reduces_correlation_below_055() {
+        // 用高度相关的双声道信号（L≈R 的同源粉红噪声）作基线：
+        // 开启环绕后，Side 展宽 + 右声道延迟 + 交叉早期反射应把相关性从 >0.85 拉到 <0.55。
+        let frames = (SR * 1.5) as usize;
+        let mut p1 = PinkNoise::new();
+        let off = correlation(&render(
+            |_| {
+                let x = p1.next();
+                StereoFrame::new(x, x)
+            },
+            frames,
+            FX_OFF,
+            false,
+        ));
+        let mut p2 = PinkNoise::new();
+        let sur = correlation(&render(
+            |_| {
+                let x = p2.next();
+                StereoFrame::new(x, x)
+            },
+            frames,
+            FX_SURROUND,
+            false,
+        ));
+        println!("全景环绕相关性: off={:.3} → surround={:.3}", off, sur);
+        assert!(off > 0.85, "基线应高度相关，实测 {:.3}", off);
+        assert!(sur < 0.55, "全景环绕相关性应 <0.55，实测 {:.3}", sur);
+    }
+
+    #[test]
+    fn vocal_lifts_1k_4k_ratio_by_at_least_15pct() {
+        let frames = (SR * 1.5) as usize;
+        let mut p1 = PinkNoise::new();
+        let off = render(
+            |_| {
+                let x = p1.next();
+                StereoFrame::new(x, x * 0.99)
+            },
+            frames,
+            FX_OFF,
+            false,
+        );
+        let mut p2 = PinkNoise::new();
+        let vocal = render(
+            |_| {
+                let x = p2.next();
+                StereoFrame::new(x, x * 0.99)
+            },
+            frames,
+            FX_VOCAL,
+            false,
+        );
+        let r_off = band_ratio_1k_4k(&off);
+        let r_vocal = band_ratio_1k_4k(&vocal);
+        let rel = (r_vocal / r_off - 1.0) * 100.0;
+        println!(
+            "清澈人声 1-4k 占比: {:.4} → {:.4} (相对 +{:.1}%)",
+            r_off, r_vocal, rel
+        );
+        assert!(
+            rel >= 15.0,
+            "清澈人声 1-4kHz 占比应提升 ≥15%，实测 +{:.1}%",
+            rel
+        );
+    }
+
+    #[test]
+    fn all_presets_respect_ceiling_with_agc() {
+        let frames = (SR * 1.0) as usize;
+        // 满幅粉红噪声 + 交替瞬态，开启 AGC（生产路径），所有生效预设峰值不越界。
+        // 「关闭」预设按用户要求彻底旁路（原样直通），不施加限幅，故排除。
+        let ceiling = db_to_linear(LIMITER_THRESHOLD_DB);
+        for idx in (FX_OFF + 1)..PRESETS.len() as u8 {
+            let mut pink = PinkNoise::new();
+            let out = render(
+                |i| {
+                    let base = pink.next() * 3.0; // 故意过载
+                    if i % 1000 == 0 {
+                        StereoFrame::new(4.0, -4.0)
+                    } else {
+                        StereoFrame::new(base, -base * 0.9)
+                    }
+                },
+                frames,
+                idx,
+                true,
+            );
+            let p = peak(&out);
+            assert!(
+                p <= ceiling + 1e-5,
+                "预设[{}]{} 峰值越界: {:.5} > {:.5}",
+                idx,
+                PRESETS[idx as usize].label,
+                p,
+                ceiling
+            );
+        }
+    }
+}

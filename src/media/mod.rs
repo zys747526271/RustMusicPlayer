@@ -10,6 +10,7 @@ pub(crate) mod cover;
 pub(crate) mod dsp;
 pub(crate) mod effects;
 pub(crate) mod embed;
+pub(crate) mod fx_engine;
 pub(crate) mod md5;
 pub(crate) mod opus_source;
 pub(crate) mod smtc;

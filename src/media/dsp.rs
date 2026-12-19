@@ -497,6 +497,127 @@ impl<const N: usize, const T: usize> EarlyReflections<N, T> {
 }
 
 // ---------------------------------------------------------------------------
+// 8. Compressor（动态压缩：threshold / ratio / attack / release）
+// ---------------------------------------------------------------------------
+
+/// 反馈式动态压缩器：包络超阈值时按 ratio 压低增益，attack/release 平滑。
+/// `rms` 选择 RMS 检测（用于中频/总总线）或 Peak 检测（用于低频瞬态）。
+#[derive(Clone, Copy, Debug)]
+pub struct Compressor {
+    detector: EnvelopeFollower,
+    threshold: f32, // 线性幅度
+    ratio: f32,
+    attack_coef: f32,
+    release_coef: f32,
+    gain: f32,
+}
+
+impl Compressor {
+    pub fn new(
+        sample_rate: f32,
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        detect: Detect,
+    ) -> Self {
+        Self {
+            detector: EnvelopeFollower::new(detect, attack_ms, release_ms, sample_rate),
+            threshold: db_to_linear(threshold_db),
+            ratio: ratio.max(1.0),
+            attack_coef: smoothing_alpha(attack_ms, sample_rate),
+            release_coef: smoothing_alpha(release_ms, sample_rate),
+            gain: 1.0,
+        }
+    }
+
+    /// 输入采样，返回压缩后采样。
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let env = self.detector.process(x);
+        let desired = if env > self.threshold {
+            // dB 域增益衰减：over_db * (1 - 1/ratio)，负分贝。
+            let over_db = 20.0 * (env / self.threshold).log10();
+            db_to_linear(-over_db * (1.0 - 1.0 / self.ratio))
+        } else {
+            1.0
+        };
+        let coef = if desired < self.gain {
+            self.attack_coef
+        } else {
+            self.release_coef
+        };
+        self.gain += (desired - self.gain) * coef;
+        x * self.gain
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.detector.reset();
+        self.gain = 1.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Agc（自动增益补偿：50ms RMS 窗口，目标 -16dBFS）
+// ---------------------------------------------------------------------------
+
+/// 自动增益补偿：以 50ms 时间常数的 RMS 包络估计当前响度，向目标 -16dBFS
+/// 收敛，增益限幅在 -6dB ~ +12dB，attack 20ms / release 250ms 平滑。
+/// 指数加权 RMS 在线性时域等价于短窗 RMS，无滑动窗口缓冲、零分配。
+#[derive(Clone, Copy, Debug)]
+pub struct Agc {
+    detector: EnvelopeFollower,
+    target: f32, // -16dBFS 线性
+    gain: f32,
+    attack_coef: f32,
+    release_coef: f32,
+}
+
+impl Agc {
+    pub const TARGET_DB: f32 = -16.0;
+    pub const MIN_GAIN_DB: f32 = -6.0;
+    pub const MAX_GAIN_DB: f32 = 12.0;
+
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            detector: EnvelopeFollower::new(Detect::Rms, 50.0, 50.0, sample_rate),
+            target: db_to_linear(Self::TARGET_DB),
+            gain: 1.0,
+            attack_coef: smoothing_alpha(20.0, sample_rate),
+            release_coef: smoothing_alpha(250.0, sample_rate),
+        }
+    }
+
+    /// 用立体声混合单声道估计响度，返回应施加的增益（调用方在 Limiter 前施加）。
+    #[inline]
+    pub fn process(&mut self, mono: f32) -> f32 {
+        let env = self.detector.process(mono);
+        let desired = if env > 1e-5 {
+            (self.target / env).clamp(
+                db_to_linear(Self::MIN_GAIN_DB),
+                db_to_linear(Self::MAX_GAIN_DB),
+            )
+        } else {
+            1.0
+        };
+        let coef = if desired > self.gain {
+            self.attack_coef
+        } else {
+            self.release_coef
+        };
+        self.gain += (desired - self.gain) * coef;
+        self.gain
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.detector.reset();
+        self.gain = 1.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 离线单测
 // ---------------------------------------------------------------------------
 
