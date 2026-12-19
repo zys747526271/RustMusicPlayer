@@ -7,6 +7,7 @@ pub(crate) mod apo;
 pub(crate) mod artifacts;
 pub(crate) mod audio;
 pub(crate) mod cover;
+pub(crate) mod dsp;
 pub(crate) mod effects;
 pub(crate) mod embed;
 pub(crate) mod md5;
