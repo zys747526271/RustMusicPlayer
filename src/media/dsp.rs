@@ -258,7 +258,7 @@ impl<const N: usize> DelayLine<N> {
 
 /// 常用延迟线容量别名。
 pub type ShortDelay = DelayLine<4096>; // @48k ≈ 85ms，@192k ≈ 21ms（交叉延迟/相位差够用）
-pub type LongDelay = DelayLine<32768>; // @48k ≈ 682ms，@192k ≈ 170ms（混响/预延迟够用）
+pub type LongDelay = DelayLine<8192>; // @48k ≈ 170ms，@192k ≈ 43ms（混响 comb 最长 28ms、预延迟 24ms 够用）
 
 // ---------------------------------------------------------------------------
 // 3. EnvelopeFollower（RMS / Peak 检测，attack/release）
@@ -559,12 +559,18 @@ impl Compressor {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Agc（自动增益补偿：50ms RMS 窗口，目标 -16dBFS）
+// 9. Agc（自动增益补偿：长时响度对齐，跟不上节拍、无 pumping）
 // ---------------------------------------------------------------------------
 
-/// 自动增益补偿：以 50ms 时间常数的 RMS 包络估计当前响度，向目标 -16dBFS
-/// 收敛，增益限幅在 -6dB ~ +12dB，attack 20ms / release 250ms 平滑。
-/// 指数加权 RMS 在线性时域等价于短窗 RMS，无滑动窗口缓冲、零分配。
+/// 自动增益补偿：用较慢的 RMS 包络估计长时响度，向目标 -16dBFS 收敛。
+///
+/// 听感要点（上一版的问题是 pumping，即"一会儿大一会儿小"）：
+/// - **方向**：信号变响需要压低增益时用快速 attack（防过响），信号变轻需要
+///   恢复增益时用慢速 release（不追着停顿猛拉）。上一版把两者写反了。
+/// - **时间常数**：检测 300ms + attack 200ms / release 2000ms，慢到跟不上
+///   鼓点与句间停顿，只对齐长时响度；快 AGC 会把音乐动态压成呼吸声。
+/// - **增益范围**：-6dB ~ +6dB。上一版 +12dB 上限会在安静处猛拉 4 倍再被
+///   限幅器压住，形成抽吸；±6dB 足够对齐预设间响度又不产生明显喘息。
 #[derive(Clone, Copy, Debug)]
 pub struct Agc {
     detector: EnvelopeFollower,
@@ -577,19 +583,20 @@ pub struct Agc {
 impl Agc {
     pub const TARGET_DB: f32 = -16.0;
     pub const MIN_GAIN_DB: f32 = -6.0;
-    pub const MAX_GAIN_DB: f32 = 12.0;
+    pub const MAX_GAIN_DB: f32 = 6.0;
 
     pub fn new(sample_rate: f32) -> Self {
         Self {
-            detector: EnvelopeFollower::new(Detect::Rms, 50.0, 50.0, sample_rate),
+            detector: EnvelopeFollower::new(Detect::Rms, 300.0, 300.0, sample_rate),
             target: db_to_linear(Self::TARGET_DB),
             gain: 1.0,
-            attack_coef: smoothing_alpha(20.0, sample_rate),
-            release_coef: smoothing_alpha(250.0, sample_rate),
+            // 压低快、恢复慢：这才能避免安静处被快速拉高、音乐进来又被慢压。
+            attack_coef: smoothing_alpha(200.0, sample_rate),
+            release_coef: smoothing_alpha(2_000.0, sample_rate),
         }
     }
 
-    /// 用立体声混合单声道估计响度，返回应施加的增益（调用方在 Limiter 前施加）。
+    /// 用立体声能量均值估计响度，返回应施加的增益（调用方在 Limiter 前施加）。
     #[inline]
     pub fn process(&mut self, mono: f32) -> f32 {
         let env = self.detector.process(mono);
@@ -601,7 +608,9 @@ impl Agc {
         } else {
             1.0
         };
-        let coef = if desired > self.gain {
+        // desired < gain 表示要压低（变响）→ 快 attack；
+        // desired > gain 表示要恢复（变轻）→ 慢 release。
+        let coef = if desired < self.gain {
             self.attack_coef
         } else {
             self.release_coef
@@ -790,7 +799,7 @@ mod tests {
     fn early_reflections_produces_delayed_wet() {
         let taps_ms = [18.0, 32.0, 50.0];
         let gains = [0.25, 0.18, 0.12];
-        let mut er = EarlyReflections::<32768, 3>::new(SR, &taps_ms, &gains);
+        let mut er = EarlyReflections::<8192, 3>::new(SR, &taps_ms, &gains);
         let mut first_wet = 0.0;
         for i in 0..(SR * 0.1) as usize {
             let x = if i == 0 { 1.0 } else { 0.0 };
