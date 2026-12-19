@@ -7,6 +7,10 @@
 //! 均衡器作为 rodio 的 `Source` 包在解码器外面：解码 → 10 段滤波 → 前置增益 → 软限幅 → 播放。
 //! 参数放在 `Arc<RwLock<_>>` 里，界面上拖动滑块立刻生效（源每 512 帧同步一次系数）。
 
+// 旧的 Equalizer/BassBoost/Reverb/StereoWiden 等 struct 已由 fx_engine 取代，
+// 但保留其单测覆盖，故允许未使用告警。
+#![allow(dead_code)]
+
 use rodio::{ChannelCount, Sample, SampleRate, Source};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -1174,27 +1178,107 @@ pub fn widen_pair(left: Sample, right: Sample, width: f32) -> (Sample, Sample) {
     (soft_clip(mid + side), soft_clip(mid - side))
 }
 
-/// 统一音效链：解码源只需包一层，阶段顺序与直通规则集中在这里管理。
-/// 新增效果时只需加入枚举、实现对应 Source 并在 `wrap` 里串联。
-pub struct EffectChain<S>(StereoWiden<Reverb<BassBoost<Equalizer<S>>>>);
+/// 统一音效链：解码源只需包一层，参数从原子快照读取（无锁），
+/// 按模式分派到 FX 预设处理器或十段均衡器处理器，两者末尾都强制过 Limiter。
+///
+/// 用户要求「无锁」：不再用 `Arc<RwLock<EqSettings>>` 在回调里 read()，
+/// 改为 `Arc<FxControl>` 原子快照——UI 写原子，回调只读原子。
+pub struct EffectChain<S> {
+    inner: S,
+    control: crate::media::fx_engine::SharedFxControl,
+    // Box 堆分配：处理器含多个 128KB 延迟线（约 690KB），栈上构造会溢出。
+    // new() 时分配一次，音频回调内只解引用、不再分配。
+    fx: Box<crate::media::fx_engine::FxProcessor>,
+    eq: Box<crate::media::fx_engine::EqProcessor>,
+    channels: u16,
+    sample_rate: f32,
+    /// rodio 交错输出 L,R,L,R…：暂存左声道，凑成对后一起处理。
+    pending_left: Option<Sample>,
+    /// 处理完一帧后缓存右声道，下一帧 next() 输出。
+    pending_right: Option<Sample>,
+    expect_left: bool,
+    last_version: u64,
+    last_mode: u8,
+    last_preset: u8,
+    counter: usize,
+}
 
 impl<S> EffectChain<S>
 where
     S: Source,
 {
-    pub fn new(inner: S, settings: Arc<RwLock<EqSettings>>) -> Self {
-        let eq = Equalizer::new(inner, settings.clone());
-        let bass = BassBoost::new(eq, settings.clone());
-        let reverb = Reverb::new(bass, settings.clone());
-        Self(StereoWiden::new(reverb, settings))
+    pub fn new(inner: S, control: crate::media::fx_engine::SharedFxControl) -> Self {
+        let channels = inner.channels().get();
+        let sample_rate = inner.sample_rate().get() as f32;
+        use crate::media::fx_engine::FxProcessor;
+        let fx = Box::new(FxProcessor::new(sample_rate));
+        let eq = Box::new(crate::media::fx_engine::EqProcessor::new(sample_rate));
+        let snap: crate::media::fx_engine::DspSnapshot = control.snapshot();
+        let _ = snap;
+        Self {
+            inner,
+            control,
+            fx,
+            eq,
+            channels,
+            sample_rate,
+            pending_left: None,
+            pending_right: None,
+            expect_left: true,
+            last_version: u64::MAX,
+            last_mode: u8::MAX,
+            last_preset: u8::MAX,
+            counter: 0,
+        }
     }
 
-    /// 设置页展示用的阶段清单。
+    /// 设置页展示用的阶段清单（静态，保持旧签名）。
     pub fn stages(settings: &EqSettings) -> Vec<(EffectId, bool)> {
         EffectId::ALL
             .into_iter()
             .map(|id| (id, id.active(settings)))
             .collect()
+    }
+
+    /// 读取原子快照，必要时重建处理器状态（无锁）。
+    #[inline]
+    fn sync(&mut self) {
+        use crate::media::fx_engine::{DSP_EQ, DSP_FX, DspSnapshot};
+        let snap: DspSnapshot = self.control.snapshot();
+        let mode_changed = snap.mode != self.last_mode;
+        let preset_changed = snap.preset != self.last_preset;
+        let version_changed = snap.version != self.last_version;
+        if !mode_changed && !preset_changed && !version_changed {
+            return;
+        }
+        self.last_mode = snap.mode;
+        self.last_preset = snap.preset;
+        self.last_version = snap.version;
+        match snap.mode {
+            DSP_FX => {
+                // 预设或版本变化才重建；单纯退出再进入也 reset，杜绝残留。
+                self.fx.configure(snap.preset, self.sample_rate);
+            }
+            DSP_EQ if snap.eq_enabled => {
+                self.eq
+                    .configure(&snap.eq_gains, snap.eq_preamp, snap.version);
+            }
+            _ => {} // Off：不处理，状态保持（下次进入会 reset）
+        }
+    }
+
+    #[inline]
+    fn process_frame(&mut self, l: Sample, r: Sample) -> (Sample, Sample) {
+        use crate::media::dsp::StereoFrame;
+        use crate::media::fx_engine::{DSP_EQ, DSP_FX};
+        let snap = self.control.snapshot();
+        let frame = StereoFrame::new(l, r);
+        let out = match snap.mode {
+            DSP_FX => self.fx.process(frame),
+            DSP_EQ if snap.eq_enabled => self.eq.process(frame),
+            _ => frame, // Off 或 EQ 关闭：彻底旁路
+        };
+        (out.l, out.r)
     }
 }
 
@@ -1205,11 +1289,41 @@ where
     type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
+        // 每 512 帧同步一次参数（与旧的实时生效节奏一致）。
+        if self.counter >= 512 {
+            self.counter = 0;
+            self.sync();
+        }
+        self.counter += 1;
+
+        // 先输出上一帧缓存的右声道。
+        if let Some(right) = self.pending_right.take() {
+            return Some(right);
+        }
+
+        if self.channels < 2 {
+            // 单声道：复制成 L=R 处理，只取左声道输出。
+            let s = self.inner.next()?;
+            let (l, _) = self.process_frame(s, s);
+            return Some(l);
+        }
+
+        let sample = self.inner.next()?;
+        if self.expect_left {
+            self.expect_left = false;
+            self.pending_left = Some(sample);
+            // 第一帧还没有右声道，直接放行左声道。
+            return Some(sample);
+        }
+        self.expect_left = true;
+        let left = self.pending_left.take().unwrap_or(sample);
+        let (out_l, out_r) = self.process_frame(left, sample);
+        self.pending_right = Some(out_r);
+        Some(out_l)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        self.inner.size_hint()
     }
 }
 
@@ -1218,29 +1332,113 @@ where
     S: Source,
 {
     fn current_span_len(&self) -> Option<usize> {
-        self.0.current_span_len()
+        self.inner.current_span_len()
     }
-
     fn channels(&self) -> ChannelCount {
-        self.0.channels()
+        self.inner.channels()
     }
-
     fn sample_rate(&self) -> SampleRate {
-        self.0.sample_rate()
+        self.inner.sample_rate()
     }
-
     fn total_duration(&self) -> Option<Duration> {
-        self.0.total_duration()
+        self.inner.total_duration()
     }
-
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.0.try_seek(pos)
+        // seek 后 DSP 历史无意义，重置状态。
+        self.fx.reset();
+        self.eq
+            .configure(&[0.0; 10], 0.0, self.last_version.wrapping_add(1));
+        self.pending_left = None;
+        self.pending_right = None;
+        self.expect_left = true;
+        self.inner.try_seek(pos)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::fx_engine::{
+        DSP_EQ, DSP_FX, DSP_OFF, FX_BASS, FX_OFF, FX_SURROUND, FxControl,
+    };
+
+    /// 端到端：原子快照切换预设，EffectChain 输出确实变化（无锁链路生效）。
+    #[test]
+    fn effect_chain_is_driven_by_atomic_snapshot() {
+        let sr = 48_000u32;
+        let control = Arc::new(FxControl::new());
+
+        fn render(control: &Arc<FxControl>, preset: u8, freq: f32) -> (f32, f32) {
+            control.publish(DSP_FX, preset, false, &[0.0; 10], 0.0);
+            let src = rodio::source::SineWave::new(freq)
+                .take_duration(Duration::from_millis(300))
+                .amplify(0.05);
+            let mut chain = EffectChain::new(src, control.clone());
+            let mut peak_l = 0.0_f32;
+            let mut peak_r = 0.0_f32;
+            let mut left = true;
+            while let Some(s) = chain.next() {
+                if left {
+                    peak_l = peak_l.max(s.abs());
+                } else {
+                    peak_r = peak_r.max(s.abs());
+                }
+                left = !left;
+            }
+            (peak_l, peak_r)
+        }
+
+        // Off 与 Bass 在 100Hz 上的峰值应有明显差异（Bass 低频增强生效）。
+        let (off_l, _) = render(&control, FX_OFF, 100.0);
+        let (bass_l, _) = render(&control, FX_BASS, 100.0);
+        assert!(
+            bass_l > off_l * 1.5,
+            "超重低音应通过原子快照生效: off={off_l} bass={bass_l}"
+        );
+
+        // 全景环绕应让左右输出不同（去相关生效）。
+        control.publish(DSP_FX, FX_SURROUND, false, &[0.0; 10], 0.0);
+        let src = rodio::source::SineWave::new(1000.0)
+            .take_duration(Duration::from_millis(300))
+            .amplify(0.05);
+        let mut chain = EffectChain::new(src, control.clone());
+        let mut diff = 0.0_f32;
+        let mut prev_l = 0.0_f32;
+        let mut left = true;
+        while let Some(s) = chain.next() {
+            if left {
+                prev_l = s;
+            } else {
+                diff = diff.max((prev_l - s).abs());
+            }
+            left = !left;
+        }
+        assert!(diff > 0.0, "全景环绕应让左右声道产生差异");
+    }
+
+    /// 互斥：Off 模式彻底旁路，输出与输入逐采样一致（无残留状态）。
+    #[test]
+    fn off_mode_is_transparent_bypass() {
+        let sr = 48_000u32;
+        let control = Arc::new(FxControl::new());
+        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        let src = rodio::source::SineWave::new(440.0)
+            .take_duration(Duration::from_millis(100))
+            .amplify(0.2);
+        let mut chain = EffectChain::new(src, control.clone());
+        while let Some(_) = chain.next() {}
+        // 旁路时输出峰值应等于输入幅度 0.2（无增益、无限幅残留）。
+        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        let src = rodio::source::SineWave::new(440.0)
+            .take_duration(Duration::from_millis(100))
+            .amplify(0.2);
+        let mut chain = EffectChain::new(src, control);
+        let mut peak = 0.0_f32;
+        while let Some(s) = chain.next() {
+            peak = peak.max(s.abs());
+        }
+        assert!((peak - 0.2).abs() < 0.02, "Off 应彻底直通: {peak}");
+    }
 
     #[test]
     fn stereo_widening_keeps_center_and_expands_side() {

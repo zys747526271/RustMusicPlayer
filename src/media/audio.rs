@@ -1,5 +1,6 @@
-use crate::effects::{self, EqSettings};
+use crate::effects::{self, DspMode, EqSettings};
 use crate::media::analysis::{AnalysisSnapshot, AnalysisTap, GlowDriver};
+use crate::media::fx_engine::{self, DSP_EQ, DSP_FX, DSP_OFF, FxControl, SharedFxControl};
 use crate::media::opus_source::OpusSource;
 use opus_pure::OggOpusReader;
 use rodio::source::SeekError;
@@ -90,7 +91,8 @@ pub struct AudioEngine {
     _device: MixerDeviceSink,
     player: Player,
     volume: f32,
-    eq: Arc<RwLock<EqSettings>>,
+    /// 无锁参数控制块：UI 写原子，音频回调只读原子。
+    control: SharedFxControl,
     /// 当前曲目，便于重新应用音效 / 恢复播放
     current: Option<PathBuf>,
     /// 呼吸光圈分析结果（音频线程写、UI 线程读）
@@ -109,7 +111,7 @@ impl AudioEngine {
             _device: device,
             player,
             volume: 0.7,
-            eq: Arc::new(RwLock::new(EqSettings::default())),
+            control: Arc::new(FxControl::new()),
             current: None,
             snapshot: Arc::new(AnalysisSnapshot::default()),
             driver: Arc::new(RwLock::new(GlowDriver::Off)),
@@ -167,7 +169,7 @@ impl AudioEngine {
         };
         // 统一音效链：均衡 → 低音 → 混响 → 立体声展宽，阶段顺序与直通规则
         // 都集中在 effects::EffectChain，新增效果只改一处。
-        let source = effects::EffectChain::new(source, self.eq.clone());
+        let source = effects::EffectChain::new(source, self.control.clone());
         // 呼吸光圈分析挂在最外层：Off 模式下这一层只透传采样，不读文件也不算频谱。
         let source = AnalysisTap::new(source, self.snapshot.clone(), self.driver.clone());
         self.player.clear();
@@ -213,11 +215,22 @@ impl AudioEngine {
         self.player.try_seek(pos).map_err(|e| e.to_string())
     }
 
-    /// 更新均衡器参数（下一帧起生效）。
+    /// 更新 DSP 参数（下一帧起生效）。把 EqSettings 拆包发布到原子快照，
+    /// 音频回调只读原子、零锁；「音效」与「均衡器」由 mode 天然互斥。
     pub fn set_eq(&mut self, settings: &EqSettings) {
-        if let Ok(mut slot) = self.eq.write() {
-            *slot = settings.clone();
-        }
+        let (mode, preset) = match settings.dsp_mode {
+            DspMode::Fx => (DSP_FX, fx_engine::index_for_key(settings.fx.key)),
+            DspMode::Eq => (DSP_EQ, 0),
+            DspMode::Off => (DSP_OFF, 0),
+        };
+        // 前置增益：EQ 模式用手动值；FX 模式由引擎内部处理，这里传 0。
+        let preamp = if settings.dsp_mode == DspMode::Eq {
+            settings.preamp
+        } else {
+            0.0
+        };
+        self.control
+            .publish(mode, preset, settings.enabled, &settings.gains, preamp);
     }
 }
 

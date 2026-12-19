@@ -9,7 +9,12 @@
 //! - 系数一律按实际 sample_rate 计算。
 //! - 所有预设末尾强制串联 Limiter，峰值 ≤ -0.3dBFS。
 
+// 公共 API / 测试常量在部分构建配置下未直接引用，保留以免误删。
+#![allow(dead_code)]
+
 use crate::media::dsp::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// 预设索引（与 FxPreset::ALL 顺序一致：off/smart/bass/surround/stage/vocal/outdoor/hall）。
 pub const FX_OFF: u8 = 0;
@@ -821,9 +826,13 @@ impl FxProcessor {
             r = self.comp[1].process(r);
         }
 
-        // 7. AGC（全局单声道估计响度）
+        // 7. AGC（全局响度估计）
+        // 用左右声道的能量均值 sqrt((l²+r²)/2) 作为等效单声道送入 RMS 检测，
+        // 而非算术平均 (l+r)/2——后者在左右去相关（全景环绕）时会互相抵消、
+        // 低估响度导致增益过高。能量平均对声像/相位不敏感，各预设响度才能对齐。
         if p.agc {
-            let g = self.agc.process((l + r) * 0.5);
+            let mono = ((l * l + r * r) * 0.5).sqrt();
+            let g = self.agc.process(mono);
             l *= g;
             r *= g;
         }
@@ -851,6 +860,156 @@ impl FxProcessor {
 // ---------------------------------------------------------------------------
 // 离线验收测试
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 原子参数快照（无锁：UI 写原子，音频回调读原子）
+// ---------------------------------------------------------------------------
+
+/// DSP 工作模式：0=原声直通，1=音效(FxProcessor)，2=均衡器(EqProcessor)。
+pub const DSP_OFF: u8 = 0;
+pub const DSP_FX: u8 = 1;
+pub const DSP_EQ: u8 = 2;
+
+/// 一帧参数快照（Copy，回调内从原子读取，零锁零分配）。
+#[derive(Clone, Copy, Debug)]
+pub struct DspSnapshot {
+    pub mode: u8,
+    pub preset: u8,
+    pub eq_enabled: bool,
+    pub eq_gains: [f32; 10],
+    pub eq_preamp: f32,
+    pub version: u64,
+}
+
+/// 无锁参数控制块：UI 侧 `publish` 写原子（release），音频回调 `snapshot` 读原子（acquire）。
+/// 版本 `version` 单调递增，回调据此判断是否需要重建滤波器系数。
+pub struct FxControl {
+    mode: AtomicU8,
+    preset: AtomicU8,
+    eq_enabled: AtomicU8,
+    eq_gains: [AtomicU32; 10],
+    eq_preamp: AtomicU32,
+    version: AtomicU64,
+}
+
+impl FxControl {
+    pub fn new() -> Self {
+        Self {
+            mode: AtomicU8::new(DSP_OFF),
+            preset: AtomicU8::new(FX_OFF),
+            eq_enabled: AtomicU8::new(0),
+            eq_gains: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            eq_preamp: AtomicU32::new(0.0_f32.to_bits()),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    /// UI 侧发布完整参数（无锁）。`bands` 为 10 段增益 dB，`preamp` 为前置增益 dB。
+    pub fn publish(&self, mode: u8, preset: u8, eq_enabled: bool, bands: &[f32; 10], preamp: f32) {
+        for i in 0..10 {
+            self.eq_gains[i].store(bands[i].to_bits(), Ordering::Relaxed);
+        }
+        self.eq_preamp.store(preamp.to_bits(), Ordering::Relaxed);
+        self.preset.store(preset, Ordering::Relaxed);
+        self.eq_enabled
+            .store(if eq_enabled { 1 } else { 0 }, Ordering::Relaxed);
+        // mode 最后写、version 最后递增（release），保证回调读到的参数一致。
+        self.mode.store(mode, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// 音频回调侧读取快照（无锁、无分配）。
+    #[inline]
+    pub fn snapshot(&self) -> DspSnapshot {
+        let mut eq_gains = [0.0_f32; 10];
+        for i in 0..10 {
+            eq_gains[i] = f32::from_bits(self.eq_gains[i].load(Ordering::Relaxed));
+        }
+        DspSnapshot {
+            mode: self.mode.load(Ordering::Relaxed),
+            preset: self.preset.load(Ordering::Relaxed),
+            eq_enabled: self.eq_enabled.load(Ordering::Relaxed) != 0,
+            eq_gains,
+            eq_preamp: f32::from_bits(self.eq_preamp.load(Ordering::Relaxed)),
+            version: self.version.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// 供 UI/AudioEngine 持有的共享控制块。
+pub type SharedFxControl = Arc<FxControl>;
+
+// ---------------------------------------------------------------------------
+// EqProcessor：十段均衡器模式（同样过 AGC + Limiter，与 FX 链顺序一致）
+// ---------------------------------------------------------------------------
+
+/// 十段峰值均衡器（频率与 effects::BANDS 一致），含前置增益、AGC、Limiter。
+/// 用于「均衡器」模式和 APO 导入，与 FX 共享同一处理链语义。
+#[derive(Clone, Copy, Debug)]
+pub struct EqProcessor {
+    sample_rate: f32,
+    bands: [[Biquad; 2]; 10],
+    preamp: f32,
+    agc: Agc,
+    limiter: Limiter,
+    version: u64,
+}
+
+impl EqProcessor {
+    pub const BANDS: [f32; 10] = [
+        31.0, 62.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+    ];
+    const QS: [f32; 10] = [0.7, 0.8, 0.9, 1.0, 1.0, 1.0, 1.0, 0.9, 0.85, 0.8];
+
+    pub fn new(sample_rate: f32) -> Self {
+        // Rust 不支持 [[T;2];10] 直接写，用 from_fn 生成。
+        let bands: [[Biquad; 2]; 10] =
+            std::array::from_fn(|_| [Biquad::default(), Biquad::default()]);
+        Self {
+            sample_rate,
+            bands,
+            preamp: 1.0,
+            agc: Agc::new(sample_rate),
+            limiter: Limiter::new(sample_rate, 0.5, 100.0),
+            version: u64::MAX,
+        }
+    }
+
+    /// 当用户调整增益（version 变化）时重建系数。
+    pub fn configure(&mut self, gains: &[f32; 10], preamp_db: f32, version: u64) {
+        if version == self.version {
+            return;
+        }
+        self.version = version;
+        self.preamp = db_to_linear(preamp_db);
+        for b in 0..10 {
+            for ch in 0..2 {
+                self.bands[b][ch].configure(
+                    BiquadKind::Peak,
+                    self.sample_rate,
+                    Self::BANDS[b],
+                    Self::QS[b],
+                    gains[b],
+                );
+            }
+        }
+        self.agc.reset();
+        self.limiter.reset();
+    }
+
+    #[inline]
+    pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        let mut l = frame.l * self.preamp;
+        let mut r = frame.r * self.preamp;
+        for b in 0..10 {
+            l = self.bands[b][0].process_sample(l);
+            r = self.bands[b][1].process_sample(r);
+        }
+        let mono = ((l * l + r * r) * 0.5).sqrt();
+        let g = self.agc.process(mono);
+        self.limiter.process(StereoFrame::new(l * g, r * g))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1138,5 +1297,45 @@ mod tests {
                 ceiling
             );
         }
+    }
+
+    #[test]
+    fn agc_aligns_loudness_across_presets() {
+        // 同一段粉红噪声过各预设（均开启 AGC），稳态 RMS 应接近（±1.5dB）。
+        let frames = (SR * 2.0) as usize;
+        let mut levels: Vec<(&str, f32)> = Vec::new();
+        for idx in (FX_OFF + 1)..PRESETS.len() as u8 {
+            let mut pink = PinkNoise::new();
+            let out = render(
+                |_| {
+                    let x = pink.next();
+                    StereoFrame::new(x, x * 0.97)
+                },
+                frames,
+                idx,
+                true, // AGC 开启
+            );
+            // 取后 50% 稳态 RMS
+            let half = &out[out.len() / 2..];
+            levels.push((PRESETS[idx as usize].label, rms(half)));
+        }
+        println!("\n=== AGC 响度对齐（开启 AGC 后各预设稳态 RMS）===");
+        for (name, lv) in &levels {
+            println!("  {}: {:.5} ({:.2} dBFS)", name, lv, 20.0 * lv.log10());
+        }
+        // 最大/最小响度差
+        let max = levels.iter().map(|(_, v)| *v).fold(0.0_f32, f32::max);
+        let min = levels
+            .iter()
+            .map(|(_, v)| *v)
+            .filter(|v| *v > 0.0)
+            .fold(f32::MAX, f32::min);
+        let spread_db = 20.0 * (max / min).log10();
+        println!("  响度跨度: {:.2} dB", spread_db);
+        assert!(
+            spread_db <= 3.0,
+            "各预设 AGC 后响度跨度应 ≤3dB（±1.5dB），实测 {:.2}dB",
+            spread_db
+        );
     }
 }

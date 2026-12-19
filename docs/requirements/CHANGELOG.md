@@ -2,6 +2,21 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v2.9.8 — 2026-12-19
+
+九轮｜DSP 音效系统重构（8 个预设听感显著增强，无锁 + 无堆分配 + 不破音）。
+
+- 变更类型：音频引擎重构（架构 + 算法 + 验收）。
+- 原因：用户反馈「所有预设听感很弱，没有主流音乐软件那种明显变化」，要求在不改音频文件、实时生效、纯 Rust、无堆分配/无锁/无 unwrap 前提下，把 8 个预设增强到「明显可辨、但不破音」。
+- 基础组件（新 `src/media/dsp.rs`）：RBJ Biquad（LowShelf/HighShelf/Peak/LowPass/HighPass/AllPass，状态 f64、系数按实际 sample_rate 计算）、`DelayLine<const N>` 环形缓冲 + 线性插值分数延迟、`EnvelopeFollower`（RMS/Peak，attack/release 用 `1-e^(-1/τ)`）、`SoftClip`（tanh 谐波）、`StereoFrame`/`StereoWidth`（M/S 分解）、`Limiter`（阈值 -0.3dBFS、双声道共用增益）、`EarlyReflections`、`Compressor`、`Agc`。
+- 预设引擎（新 `src/media/fx_engine.rs`）：8 预设统一配置表 `PRESETS`；统一链顺序「输入 → HP/DC → 预设主体 → 动态 → AGC → Limiter(-0.3dBFS)」。关键参数：超重低音 LowShelf 85Hz +9dB + Peak 100Hz +5dB + tanh 谐波激励；全景环绕 Side×1.5 + 交叉延迟 10ms + 3tap 反射；现场律动 100Hz +5dB + 瞬态 1.4x + 3:1 压缩；清澈人声 HP150Hz + 3kHz +5.5dB + Mid+3dB + 7kHz -2dB；外放环绕 HP120Hz + 1.5kHz +3dB + 8ms 交叉延迟；虚拟音乐厅 预延迟 32ms + 6tap 早期反射 + Schroeder 混响 RT60 1.2s + 干湿 70/30；智能音效 LowShelf 70Hz +3dB + HighShelf 8kHz +2.5dB + Side×1.15 + 2:1 压缩。
+- 无锁参数传递：`FxControl` 原子快照（`AtomicU8/U32/U64`，version 单调递增），取代 `Arc<RwLock<EqSettings>>`；UI 侧 `publish` 写原子、音频回调 `snapshot` 读原子，零锁零分配；`DspMode::Fx/Eq/Off` 由 mode 天然互斥，切换重建滤波器并 reset 状态杜绝残留。
+- 接入（`audio.rs`/`effects.rs`）：`AudioEngine` 持有 `SharedFxControl`，`set_eq()` 拆包发布原子；`EffectChain` 按模式分派到 `FxProcessor`/`EqProcessor`，Off 彻底旁路；处理器 `Box` 化（约 690KB 延迟线）避免栈溢出，`Box::new` 仅在构造期、回调内零分配；seek 后 reset DSP 状态。APO 导入沿用 `EqSettings` → `EqProcessor`，同样过十段 Biquad + AGC + Limiter。
+- AGC 响度估计修正：用能量均值 `sqrt((l²+r²)/2)` 取代算术平均 `(l+r)/2`，避免去相关信号（全景环绕）互相抵消低估响度，各预设响度跨度从 3.15dB 收敛到 1.33dB。
+- 验收（离线，关闭 AGC 测算法 / 开启 AGC 测响度）：超重低音 100Hz +10.54dB、全景环绕 L/R 相关 1.000→0.360、清澈人声 1-4k 占比 +164.7%、8 预设峰值全部 ≤ -0.3dBFS、AGC 响度跨度 1.33dB；另含 2 个端到端集成测试（原子快照驱动 + Off 透明旁路）。
+- 验证：`cargo fmt` + `cargo test` 308 passed / 2 ignored + `cargo build --release` 零警告。
+- 未改：音频文件、UI 交互层（`set_eq()` 签名不变）、歌词逻辑。
+
 ## v2.9.7 — 2026-12-19
 
 八轮｜逐字扫色节奏均匀化（修复「段首字特别快」）。

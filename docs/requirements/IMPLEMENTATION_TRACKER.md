@@ -167,6 +167,7 @@
 
 ## 变更记录
 
+- v1.9.0 — 2026-12-19：DSP 音效系统重构（专项，非 12 大块批次）。新增 `src/media/dsp.rs` 基础组件（RBJ Biquad/DelayLine/EnvelopeFollower/SoftClip/StereoWidth/Limiter/EarlyReflections/Compressor/Agc）与 `src/media/fx_engine.rs` 预设引擎；8 预设统一配置表 + 统一链（HP/DC → 主体 → 动态 → AGC → Limiter -0.3dBFS）；`FxControl` 原子快照取代 `RwLock` 实现无锁参数传递，Fx/Eq/Off 天然互斥；接入 `audio.rs`/`effects.rs`。离线验收：低音 +10.54dB、环绕相关 1.000→0.360、人声 1-4k +164.7%、峰值全 ≤-0.3dBFS、AGC 响度跨度 1.33dB。308 passed / 2 ignored，release 零警告。详见 `GUI-ACCEPTANCE.md` 第八节。
 - v1.8.1 — 2026-12-19：GUI 实测验收完成（22 项全通过，release 版本逐项点击核对），新增 `GUI-ACCEPTANCE.md` 固化结果以免后续复测；此前「GUI 核对未完成」说明同步更正。
 - v1.8.0 — 2026-12-19：四轮 QQ 音乐对标 / 算法 / 缓存细化 3 批次交付（首页横排方卡 + 常听 9 首 / 推荐配方对半与 7:3 + 时间因子入矩阵 / 缓存落地澄清与歌词语义命名）；完成分数 3/3。累计 17/17 批次（6+5+3+3）。
 - v1.7.0 — 2026-12-19：三轮首页与搜索细化 3 批次交付（全局前进后退 + 歌词意图判定 / 猜你喜欢时段化 + 滚动接力 / 推荐卡悬停 + 二级页）；完成分数 3/3。
