@@ -175,25 +175,24 @@ pub fn word_span(
     } else {
         line_end.max(start + Duration::from_millis(60))
     };
-    // 末字的「下一个时间戳」里夹着句间停顿。若不限制，末字会把停顿全吃掉
-    // （真实歌词里 1~3 秒），扫色在末字上缓慢爬行，反衬出下一句开头飞快。
-    // 但末字又确实该有演唱拖音——用户明确反馈过「最后一个字本就该拖长，别改没」。
-    // 因此按两类末字分别处理，取「前一个非空格字的实际演唱时长 × 拖长系数」为上限，
-    // 剩余停顿保持满色不推进：
-    //   - 分句末字（后面紧跟空格，同一行还有下一分句）：拖长克制（1.4x）。
-    //     它后面紧接下一分句，拖太长会把停顿算进去、让下一分句首字显得飞快。
-    //   - 行末字（整行最后一个字，后面是行尾停顿/下一行）：保留完整拖音（1.8x）。
-    //     这是演唱的自然收尾，QQ 音乐等播放器也会在这里拖长，属于用户认可的效果。
+    // 末字的「下一个时间戳」里夹着句间停顿，但更多时候它就是末字的真实演唱时长。
+    // 关键教训：绝不能用「前字时长 × 固定系数」去猜末字时长——那会让扫色提前满色，
+    // 用户看到的就是「字还没唱完，颜色已经扫过去了」。真实歌词统计显示：
+    //   分句末字真实间隔 中位 664ms / p75 1096ms，行末字 中位 1144ms / p90 3080ms。
+    // 旧系数（1.4x / cap750）只有 682ms，比「单」字真实 1050ms 提前 368ms 满色。
+    // 新策略：**真实间隔优先**，只在间隔异常长（夹了大段停顿）时才收敛——
+    // 上限取「前一个非空格字的实际演唱时长 × 2」，下限 400ms。
+    // 这样正常拖音几乎完整保留（扫色跟着唱走），超长停顿（真实数据最长 36s）被剔除，
+    // 不会重现「末字吞停顿反衬段首字飞快」的旧问题。
     let is_line_end = index + 1 >= count;
     let is_clause_end = chars.get(index + 1).copied().unwrap_or(' ').is_whitespace();
     if (is_line_end || is_clause_end) && end > start {
         let reference = previous_word_span(line, index, &chars)
             .unwrap_or(Duration::from_millis(400))
             .clamp(Duration::from_millis(180), Duration::from_millis(900));
-        let factor = if is_line_end { 1.8 } else { 1.4 };
-        let drag_ms = ((reference.as_millis() as f32) * factor).round() as u64;
-        let drag = Duration::from_millis(drag_ms.clamp(300, if is_line_end { 900 } else { 750 }));
-        let capped = start + drag;
+        let ceiling_ms = ((reference.as_millis() as f32) * 2.0).round() as u64;
+        let ceiling = Duration::from_millis(ceiling_ms.max(400));
+        let capped = start + ceiling;
         if end > capped {
             end = capped;
         }
@@ -332,18 +331,17 @@ mod tests {
             word_progress(line, Duration::from_millis(10_500), line_end),
             Some(1.0 / 3.0)
         );
-        // 行末字「你」(11.00) 保留演唱拖音：前字「爱」500ms × 1.8=900ms，
-        // 扫色区间 11.00~11.90。11.25 时 within=0.278，progress≈0.759（有拖音、渐进而非瞬间满色）。
+        // 行末字「你」(11.00) 跟随真实演唱间隔到行尾 12.00（前字「爱」500ms×2=1000ms
+        // 上限 ≥ 真实 1000ms，故完整保留）。全程渐进，不提前满色、也不瞬间满色。
         let p1125 = word_progress(line, Duration::from_millis(11_250), line_end).unwrap();
         assert!(
             p1125 > 2.0 / 3.0 && p1125 < 1.0,
             "行末字应有渐进拖音: {p1125}"
         );
-        assert_eq!(
-            word_progress(line, Duration::from_millis(11_900), line_end),
-            Some(1.0)
-        );
-        // 行尾 12.00 保持满色，不把整段停顿吞进扫色动画。
+        // 11.90 仍未满色（progress≈0.967）——扫色跟着歌声走到行尾，而非提前到头。
+        let p1190 = word_progress(line, Duration::from_millis(11_900), line_end).unwrap();
+        assert!(p1190 > 0.9 && p1190 < 1.0, "行末字不应提前满色: {p1190}");
+        // 行尾 12.00 恰好满色。
         assert_eq!(
             word_progress(line, Duration::from_secs(12), line_end),
             Some(1.0)
@@ -493,15 +491,14 @@ mod tests {
                 Duration::from_millis(10_500)
             ))
         );
-        // 行末字保留演唱拖音：前字「爱」500ms，行末拖音 1.8x=900ms，
-        // 扫色区间 11.00~11.90，之后（到行尾 12.00）保持满色。
-        // 既不吞掉整段行尾停顿（不会拖到 12.00），也不抹掉应有的拖音。
+        // 行末字跟随真实演唱间隔到行尾 12.00：前字「爱」500ms×2=1000ms 上限
+        // 不小于真实 1000ms，故扫色区间为 11.00~12.00。全程渐进，不提前满色。
         assert_eq!(
             word_span(line, Duration::from_millis(11_800), end),
             Some((
                 2,
                 Duration::from_millis(11_000),
-                Duration::from_millis(11_900)
+                Duration::from_millis(12_000)
             ))
         );
     }
@@ -548,6 +545,52 @@ mod tests {
         // 段首字「礼」不应被反衬成瞬间满色，应有与前字相当的时长。
         let li = sweep_ms(&line, 7, line_end);
         assert!(li > 150, "段首字「礼」扫色过短: {li}ms");
+    }
+
+    #[test]
+    fn last_word_sweep_follows_real_interval_not_fixed_factor() {
+        // 用户核心诉求（2026-12-19）：「字还没唱就扫过去了」。
+        // 复刻真实缓存「红尘内不孤单 长长路伴你行」：分句末字「单」@1821，
+        // 下一分句首字「长」@2871，真实演唱间隔 1050ms。旧的固定系数方案
+        // （前字 487ms × 1.4 = 682ms）让扫色提前 368ms 满色——颜色跑到歌声前面。
+        // 新方案「真实间隔优先」应让「单」扫色接近 1050ms（上限前字×2=974ms），
+        // 大幅缩小提前量；同时行末「行」也不再被 900ms 硬上限截断。
+        let pairs = [
+            ('红', 0),
+            ('尘', 277),
+            ('内', 624),
+            ('不', 918),
+            ('孤', 1334),
+            ('单', 1821),
+            (' ', 1821),
+            ('长', 2871),
+            ('长', 3294),
+            ('路', 3597),
+            ('伴', 3987),
+            ('你', 4376),
+            ('行', 4859),
+        ];
+        let line = line_from_chars(0, &pairs);
+        let line_end = 5959; // 真实缓存：下一行时间戳
+        let dan = sweep_ms(&line, 5, line_end);
+        // 「单」真实间隔 1050ms，扫色应 ≥900ms（旧方案仅 682ms，会提前满色）。
+        assert!(
+            dan >= 900,
+            "分句末字「单」扫色应跟随真实间隔(≥900ms)，实测 {dan}ms——过短会让颜色跑到歌声前面"
+        );
+        assert!(
+            dan <= 1050,
+            "分句末字「单」不应吞掉停顿超过真实间隔 1050ms，实测 {dan}ms"
+        );
+        // 行末「行」真实间隔 1100ms，扫色应 ≥950ms（旧方案 900ms 硬上限偏短）。
+        let xing = sweep_ms(&line, 12, line_end);
+        assert!(
+            xing >= 950,
+            "行末字「行」扫色应跟随真实间隔(≥950ms)，实测 {xing}ms"
+        );
+        // 普通字仍严格按真实间隔扫色，不受末字逻辑影响。
+        let chang = sweep_ms(&line, 7, line_end);
+        assert_eq!(chang, 423, "段首字「长」应严格用真实间隔 423ms");
     }
 
     #[test]
