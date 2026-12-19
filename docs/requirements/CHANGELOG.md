@@ -2,6 +2,16 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v2.9.9 — 2026-12-19
+
+九轮｜DSP 紧急修复：立体声播放采样对齐 bug（所有歌曲变调/怪异，含 Off 模式）。
+
+- 变更类型：严重 bug 修复。
+- 原因：DSP 重构后用户实测「所有歌曲播放都出问题、关闭音效仍怪异」。根因是 `EffectChain::next()` 立体声分支把左声道采样先放行一次、又从暂存取出处理一次，每 2 个输入采样产出 3 个（L,L,R 序列），等效采样率拉长 1.5 倍导致变调/抖动；Off 模式同样中招（L,L,R 重复）。
+- 修复：`next()` 改为一次消费一对 L/R、处理后输出左、缓存右到 `pending_right` 供下次输出，严格 n 进 n 出；删除多余的 `pending_left`/`expect_left` 状态。构造时立即 `sync()` 一次，避免切歌后前 512 帧用旧参数或旁通（约 10ms）。
+- 为什么之前没发现：两条集成测试都用 `SineWave`（单声道），走 `channels<2` 分支，绕开了出错的立体声路径。本次新增两条立体声回归测试补上盲区：`stereo_off_mode_is_sample_exact_identity`（Off 逐采样恒等，先复现 out=192/in=128 再修到相等）与 `stereo_fx_preserves_sample_count_and_is_bounded`（7 预设 n 进 n 出且 peak≤1.0）。
+- 验证：`cargo fmt` + `cargo test` 310 passed / 2 ignored + `cargo build --release` 零警告。
+
 ## v2.9.8 — 2026-12-19
 
 九轮｜DSP 音效系统重构（8 个预设听感显著增强，无锁 + 无堆分配 + 不破音）。

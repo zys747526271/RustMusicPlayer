@@ -1192,11 +1192,8 @@ pub struct EffectChain<S> {
     eq: Box<crate::media::fx_engine::EqProcessor>,
     channels: u16,
     sample_rate: f32,
-    /// rodio 交错输出 L,R,L,R…：暂存左声道，凑成对后一起处理。
-    pending_left: Option<Sample>,
-    /// 处理完一帧后缓存右声道，下一帧 next() 输出。
+    /// 处理完一帧后缓存右声道，下一次 next() 输出（保证 n 进 n 出）。
     pending_right: Option<Sample>,
-    expect_left: bool,
     last_version: u64,
     last_mode: u8,
     last_preset: u8,
@@ -1213,23 +1210,23 @@ where
         use crate::media::fx_engine::FxProcessor;
         let fx = Box::new(FxProcessor::new(sample_rate));
         let eq = Box::new(crate::media::fx_engine::EqProcessor::new(sample_rate));
-        let snap: crate::media::fx_engine::DspSnapshot = control.snapshot();
-        let _ = snap;
-        Self {
+        let mut chain = Self {
             inner,
             control,
             fx,
             eq,
             channels,
             sample_rate,
-            pending_left: None,
             pending_right: None,
-            expect_left: true,
             last_version: u64::MAX,
             last_mode: u8::MAX,
             last_preset: u8::MAX,
             counter: 0,
-        }
+        };
+        // 构造时立即同步一次：播放开始的第一帧就用当前配置（预设/均衡器），
+        // 而不是等前 512 帧跑完才生效（否则切歌/重进会有约 10ms 的旧参数或旁通）。
+        chain.sync();
+        chain
     }
 
     /// 设置页展示用的阶段清单（静态，保持旧签名）。
@@ -1308,16 +1305,12 @@ where
             return Some(l);
         }
 
-        let sample = self.inner.next()?;
-        if self.expect_left {
-            self.expect_left = false;
-            self.pending_left = Some(sample);
-            // 第一帧还没有右声道，直接放行左声道。
-            return Some(sample);
-        }
-        self.expect_left = true;
-        let left = self.pending_left.take().unwrap_or(sample);
-        let (out_l, out_r) = self.process_frame(left, sample);
+        // 立体声：inner 是交错流 L,R,L,R…。一次 next() 消费一对 L/R，
+        // 处理后输出左、把右缓存到 pending_right，下一次 next() 输出右。
+        // 严格 n 进 n 出：不会重复左声道、不会变调。
+        let left = self.inner.next()?;
+        let right = self.inner.next()?;
+        let (out_l, out_r) = self.process_frame(left, right);
         self.pending_right = Some(out_r);
         Some(out_l)
     }
@@ -1348,9 +1341,7 @@ where
         self.fx.reset();
         self.eq
             .configure(&[0.0; 10], 0.0, self.last_version.wrapping_add(1));
-        self.pending_left = None;
         self.pending_right = None;
-        self.expect_left = true;
         self.inner.try_seek(pos)
     }
 }
@@ -1358,14 +1349,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::fx_engine::{
-        DSP_EQ, DSP_FX, DSP_OFF, FX_BASS, FX_OFF, FX_SURROUND, FxControl,
-    };
+    use crate::media::fx_engine::{DSP_FX, DSP_OFF, FX_BASS, FX_OFF, FX_SURROUND, FxControl};
 
     /// 端到端：原子快照切换预设，EffectChain 输出确实变化（无锁链路生效）。
     #[test]
     fn effect_chain_is_driven_by_atomic_snapshot() {
-        let sr = 48_000u32;
         let control = Arc::new(FxControl::new());
 
         fn render(control: &Arc<FxControl>, preset: u8, freq: f32) -> (f32, f32) {
@@ -1419,7 +1407,6 @@ mod tests {
     /// 互斥：Off 模式彻底旁路，输出与输入逐采样一致（无残留状态）。
     #[test]
     fn off_mode_is_transparent_bypass() {
-        let sr = 48_000u32;
         let control = Arc::new(FxControl::new());
         control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
         let src = rodio::source::SineWave::new(440.0)
@@ -1438,6 +1425,99 @@ mod tests {
             peak = peak.max(s.abs());
         }
         assert!((peak - 0.2).abs() < 0.02, "Off 应彻底直通: {peak}");
+    }
+
+    /// 测试用立体声源：样本数固定为 2 声道，产生可预测的交错 L/R 序列。
+    struct StereoTestSource {
+        samples: std::vec::IntoIter<f32>,
+    }
+    impl Iterator for StereoTestSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            self.samples.next()
+        }
+    }
+    impl Source for StereoTestSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> ChannelCount {
+            std::num::NonZeroU16::new(2).unwrap()
+        }
+        fn sample_rate(&self) -> SampleRate {
+            std::num::NonZeroU32::new(48_000).unwrap()
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    /// 立体声 Off 必须是逐采样恒等：数量一致、值一一对应。
+    /// 这条测试专门捕获「左声道被输出两次」的采样对齐 bug（输出变 3:2、变调）。
+    #[test]
+    fn stereo_off_mode_is_sample_exact_identity() {
+        let control = Arc::new(FxControl::new());
+        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        // 64 帧立体声：左右样本刻意不同，便于发现错位/重复。
+        let mut input = Vec::with_capacity(128);
+        for i in 0..64 {
+            input.push(i as f32 * 0.01 - 0.3); // L
+            input.push(0.25 - i as f32 * 0.007); // R
+        }
+        let expected = input.clone();
+        let src = StereoTestSource {
+            samples: input.into_iter(),
+        };
+        let chain = EffectChain::new(src, control);
+        let out: Vec<f32> = chain.collect();
+        assert_eq!(
+            out.len(),
+            expected.len(),
+            "Off 模式立体声输出样本数必须等于输入（不得重复/丢失）。实测 out={} in={}",
+            out.len(),
+            expected.len()
+        );
+        for (i, (a, b)) in out.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "Off 模式第 {} 个样本须逐采样一致：out={} expected={}",
+                i,
+                a,
+                b
+            );
+        }
+    }
+
+    /// 立体声开启音效时也必须 n 进 n 出，且输出有界不破音。
+    /// 这条与 stereo_off_mode_is_sample_exact_identity 一起锁定「采样对齐」：
+    /// 无论 Off 还是任意预设，输出样本数恒等于输入，杜绝变调/重复。
+    #[test]
+    fn stereo_fx_preserves_sample_count_and_is_bounded() {
+        for preset in [FX_BASS, FX_SURROUND, 3, 4, 5, 6, 7] {
+            let control = Arc::new(FxControl::new());
+            control.publish(DSP_FX, preset, false, &[0.0; 10], 0.0);
+            let mut input = Vec::with_capacity(256);
+            for i in 0..128 {
+                let t = i as f32 / 48_000.0;
+                input.push((t * 2.0 * std::f32::consts::PI * 220.0).sin() * 0.25); // L
+                input.push((t * 2.0 * std::f32::consts::PI * 330.0).sin() * 0.25); // R
+            }
+            let n = input.len();
+            let src = StereoTestSource {
+                samples: input.into_iter(),
+            };
+            let chain = EffectChain::new(src, control);
+            let out: Vec<f32> = chain.collect();
+            assert_eq!(
+                out.len(),
+                n,
+                "预设 {preset} 立体声输出样本数须等于输入：out={} in={}",
+                out.len(),
+                n
+            );
+            let peak = out.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            assert!(peak <= 1.0, "预设 {preset} 输出不得破音：peak={peak}");
+        }
     }
 
     #[test]
