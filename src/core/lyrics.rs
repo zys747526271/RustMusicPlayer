@@ -155,14 +155,58 @@ pub fn word_span(
     while started < count && line.char_times[started] <= pos {
         started += 1;
     }
-    let index = started.saturating_sub(1).min(count - 1);
+    let mut index = started.saturating_sub(1).min(count - 1);
+    // 逐字歌词（QRC/KRC）的分句空格会继承前一个字的时间戳，例如
+    // 「任性过 自弃过」里末字「过」与它后面的空格同为 27995ms。started 用
+    // `<=` 会把空格一并算作已开始，落点停在空格上，使分句末字的扫色区间
+    // 塌成 0（瞬间满色），而空格白占整段时长、下一分句头两个字显得飞快。
+    // 这里把落点回退到同时间戳的前一个非空格字，让末字拿到完整区间；
+    // 行末字后面没有空格，回退不会发生，行为与原来完全一致。
+    let chars: Vec<char> = line.text.chars().collect();
+    while index > 0
+        && chars.get(index).copied().unwrap_or(' ').is_whitespace()
+        && line.char_times[index - 1] == line.char_times[index]
+    {
+        index -= 1;
+    }
     let start = line.char_times[index];
-    let end = if started < count {
+    let mut end = if started < count {
         line.char_times[started]
     } else {
         line_end.max(start + Duration::from_millis(60))
     };
+    // 分句末字（后面紧跟空格）与行末字的「下一个时间戳」之间夹着整段句间停顿。
+    // 若不限制，末字会把停顿全吃掉（真实歌词里 1~3 秒），扫色在末字上缓慢爬行，
+    // 既反衬出段首字「瞬间扫过」，也让下一分句/下一行开头显得飞快。
+    // 这里把末字的扫色时长收敛到前一个非空格字的实际演唱时长，剩余停顿保持满色，
+    // 整行节奏因此均匀（用户反馈的「每段前两个字特别快」根源就在这里）。
+    let clause_end =
+        index + 1 >= count || chars.get(index + 1).copied().unwrap_or(' ').is_whitespace();
+    if clause_end && end > start {
+        let reference = previous_word_span(line, index, &chars)
+            .unwrap_or(Duration::from_millis(400))
+            .clamp(Duration::from_millis(180), Duration::from_millis(900));
+        let capped = start + reference;
+        if end > capped {
+            end = capped;
+        }
+    }
     Some((index, start, end))
+}
+
+/// 取 index 之前最近一个非空格字的演唱时长（即该字起点到 index 起点），
+/// 用作分句/行末字的合理扫色时长参考，让末字与句中字速度一致。
+fn previous_word_span(line: &LyricLine, index: usize, chars: &[char]) -> Option<Duration> {
+    for j in (0..index).rev() {
+        if chars.get(j).copied().unwrap_or(' ').is_whitespace() {
+            continue;
+        }
+        let span = line.char_times[index].saturating_sub(line.char_times[j]);
+        if !span.is_zero() {
+            return Some(span);
+        }
+    }
+    None
 }
 
 /// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
@@ -281,12 +325,16 @@ mod tests {
             word_progress(line, Duration::from_millis(10_500), line_end),
             Some(1.0 / 3.0)
         );
-        // 末字「你」(11.00) 在 [11.00, 12.00] 区间内平滑扫过：11.50 只到 5/6，
-        // 不再一越过末字起点就瞬间满色。
+        // 末字「你」(11.00) 按前字「爱」的时长 500ms 平滑扫过：11.25 到 5/6，
+        // 11.50 满色；之后直到行尾保持满色，不再把整段停顿吞进扫色动画。
         assert!(
-            (word_progress(line, Duration::from_millis(11_500), line_end).unwrap() - 5.0 / 6.0)
+            (word_progress(line, Duration::from_millis(11_250), line_end).unwrap() - 5.0 / 6.0)
                 .abs()
                 < 0.001
+        );
+        assert_eq!(
+            word_progress(line, Duration::from_millis(11_500), line_end),
+            Some(1.0)
         );
         assert_eq!(
             word_progress(line, Duration::from_secs(12), line_end),
@@ -323,6 +371,106 @@ mod tests {
         assert_eq!(view::visibility(3.0, 1.0, 1.0, true), (1.0, 0.0));
     }
 
+    /// 构造带逐字时间戳的一行：每个 (字, 起点ms) 合成 `<mm:ss.mmm>字`。
+    fn line_from_chars(line_ms: u64, pairs: &[(char, u64)]) -> LyricLine {
+        let mut raw = format!(
+            "[{:02}:{:02}.{:03}]",
+            line_ms / 60_000,
+            (line_ms / 1_000) % 60,
+            line_ms % 1_000
+        );
+        for (ch, ms) in pairs {
+            raw.push_str(&format!(
+                "<{:02}:{:02}.{:03}>{}",
+                ms / 60_000,
+                (ms / 1_000) % 60,
+                ms % 1_000,
+                ch
+            ));
+        }
+        parse_lrc(&raw).into_iter().next().unwrap()
+    }
+
+    /// 统计某个字符在整行时间跨度内被 KTV 判定为「正在扫色」的毫秒数。
+    fn sweep_ms(line: &LyricLine, char_index: usize, line_end_ms: u64) -> u64 {
+        let start_ms = line.time.as_millis() as u64;
+        let end = Duration::from_millis(line_end_ms);
+        let count = line.text.chars().count();
+        (start_ms..line_end_ms)
+            .filter(|&ms| {
+                word_progress(line, Duration::from_millis(ms), end)
+                    .map(|p| (p * count as f32) as usize == char_index)
+                    .unwrap_or(false)
+            })
+            .count() as u64
+    }
+
+    #[test]
+    fn clause_space_does_not_freeze_previous_character() {
+        // 复刻真实缓存：「任性过 自弃过 跌低过」，分句末字与后面的空格共享时间戳。
+        // 分句末字既不能瞬间满色，也不能吞掉整段停顿而拖得飞慢——应与前字节奏相当。
+        let pairs = [
+            ('任', 0),
+            ('性', 351),
+            ('过', 666),
+            (' ', 666),
+            ('自', 1476),
+            ('弃', 1808),
+            ('过', 2195),
+            (' ', 2195),
+            ('跌', 2930),
+            ('低', 3323),
+            ('过', 3784),
+        ];
+        let line = line_from_chars(0, &pairs);
+        let line_end = 6000;
+        // 两个分句末字有真实扫色区间，且与相邻字节奏相当（不再吞停顿变飞慢）。
+        for (end_idx, prev_idx) in [(2usize, 1usize), (6, 5)] {
+            let last = sweep_ms(&line, end_idx, line_end);
+            let prev = sweep_ms(&line, prev_idx, line_end);
+            assert!(last > 150, "分句末字[{end_idx}]扫色过短: {last}ms");
+            assert!(
+                last >= prev.saturating_sub(120) && last <= prev + 120,
+                "分句末字[{end_idx}]({last}ms) 应与前字[{prev_idx}]({prev}ms) 节奏相当"
+            );
+        }
+        // 分句首字不能被空格抢占而变得飞快，应有与相邻字相当的时长。
+        let zi = sweep_ms(&line, 4, line_end);
+        assert!(zi > 200, "分句首字「自」扫色过短: {zi}ms");
+    }
+
+    #[test]
+    fn space_after_clause_end_keeps_last_word_sweep() {
+        // 复刻真实缓存：「红尘内不孤单 长长路伴你行」，「单」后紧跟同时间戳空格。
+        let pairs = [
+            ('红', 0),
+            ('尘', 277),
+            ('内', 624),
+            ('不', 918),
+            ('孤', 1334),
+            ('单', 1821),
+            (' ', 1821),
+            ('长', 2871),
+            ('长', 3294),
+            ('路', 3597),
+            ('伴', 3987),
+            ('你', 4376),
+            ('行', 4859),
+        ];
+        let line = line_from_chars(0, &pairs);
+        let line_end = 6000;
+        // 分句末字「单」、行末字「行」都应有真实扫色区间且节奏与前字相当。
+        for (last_idx, prev_idx) in [(5usize, 4usize), (12, 11)] {
+            let last = sweep_ms(&line, last_idx, line_end);
+            let prev = sweep_ms(&line, prev_idx, line_end);
+            assert!(last > 150, "末字[{last_idx}]扫色过短: {last}ms");
+            assert!(
+                last >= prev.saturating_sub(120) && last <= prev + 120,
+                "末字[{last_idx}]({last}ms) 应与前字[{prev_idx}]({prev}ms) 节奏相当"
+            );
+        }
+    }
+
     #[test]
     fn word_span_covers_last_character_until_line_end() {
         let parsed = parse_lrc("[00:10.00]<00:10.00>我<00:10.50>爱<00:11.00>你");
@@ -336,10 +484,56 @@ mod tests {
                 Duration::from_millis(10_500)
             ))
         );
+        // 末字不再吞掉到行尾的整段停顿：扫色时长收敛到前字的 500ms（11.00~11.50），
+        // 之后保持满色。这样末字不会拖到 1 秒，段首字也不会被反衬成「飞快」。
         assert_eq!(
             word_span(line, Duration::from_millis(11_800), end),
-            Some((2, Duration::from_millis(11_000), end))
+            Some((
+                2,
+                Duration::from_millis(11_000),
+                Duration::from_millis(11_500)
+            ))
         );
+    }
+
+    #[test]
+    fn trailing_word_does_not_swallow_line_pause() {
+        // 复刻真实缓存「途人长嗟短叹 礼貌里笑面也短暂」：分句末字后跟同时间戳空格，
+        // 行末字后有约 1 秒停顿。旧逻辑末字吞掉整段停顿（978ms/1085ms），
+        // 反衬段首字「飞快」。修复后末字扫色时长应与前字相当，节奏均匀。
+        let pairs = [
+            ('途', 0),
+            ('人', 281),
+            ('长', 623),
+            ('嗟', 1006),
+            ('短', 1476),
+            ('叹', 1890),
+            (' ', 1890),
+            ('礼', 2868),
+            ('貌', 3143),
+            ('里', 3358),
+            ('笑', 3602),
+            ('面', 4019),
+            ('也', 4211),
+            ('短', 4464),
+            ('暂', 4954),
+        ];
+        let line = line_from_chars(0, &pairs);
+        let line_end = 6039; // 下一行时间戳，末字后约 1 秒停顿
+        // 分句末字「叹」与前字「短」时长相当（414ms 量级），不再吞到「礼」@2868。
+        let tan = sweep_ms(&line, 5, line_end);
+        let duan = sweep_ms(&line, 4, line_end);
+        assert!(
+            tan >= duan.saturating_sub(120) && tan <= duan + 120,
+            "分句末字「叹」({tan}ms) 应与前字「短」({duan}ms) 节奏相当"
+        );
+        // 行末字「暂」扫色时长收敛，不再拖满整段行尾停顿。
+        let zan = sweep_ms(&line, 14, line_end);
+        assert!(zan < 900, "行末字「暂」不应吞掉整段停顿: {zan}ms");
+        assert!(zan > 150, "行末字「暂」仍应有真实扫色区间: {zan}ms");
+        // 段首字「礼」不应被反衬成瞬间满色，应有与前字相当的时长。
+        let li = sweep_ms(&line, 7, line_end);
+        assert!(li > 150, "段首字「礼」扫色过短: {li}ms");
     }
 
     #[test]
