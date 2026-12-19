@@ -186,7 +186,9 @@ impl MusicApp {
     fn draw_search(&mut self, ui: &mut egui::Ui, width: f32) {
         let p = self.p();
         let height = 38.0;
-        let (frame, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        // 局部搜索框只占内容区的一部分，不再拉满整行（避免空旷的长条）。
+        let search_w = width.min(360.0);
+        let (frame, _) = ui.allocate_exact_size(vec2(search_w, height), Sense::hover());
         ui.painter().rect_filled(frame, theme::RADIUS_CTRL, p.card);
         let icon_rect = Rect::from_center_size(
             pos2(frame.left() + 18.0, frame.center().y),
@@ -198,13 +200,16 @@ impl MusicApp {
             pos2(frame.left() + 34.0, frame.top()),
             pos2(frame.right() - 10.0 - clear_w, frame.bottom()),
         );
+        // 先保存旧值再 take：直接拿 take 后的 self.search（此时已是空串）比较，
+        // 退格清空时 buffer 与它相等，changed=false，导致列表一直停在筛选态。
+        let previous = self.search.clone();
         let mut buffer = std::mem::take(&mut self.search);
         let response = ui.put(
             field.shrink2(vec2(0.0, 8.0)),
             egui::TextEdit::singleline(&mut buffer)
                 .frame(egui::Frame::NONE)
                 .hint_text(theme::rich(
-                    "搜索标题 / 歌手 / 拼音首字母 / 歌词",
+                    "搜索标题 / 歌手 / 拼音首字母",
                     12.8,
                     p.text_dim,
                 ))
@@ -212,7 +217,7 @@ impl MusicApp {
                 .text_color(p.text)
                 .align(egui::Align2::LEFT_CENTER),
         );
-        let changed = buffer != self.search;
+        let changed = buffer != previous;
         self.search = buffer;
         if self.focus_search {
             response.request_focus();

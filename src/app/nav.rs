@@ -54,6 +54,7 @@ impl MusicApp {
                 collapsed,
                 MAIN_LABEL_SIZE,
             ) {
+                self.clear_search();
                 self.view = View::Home;
                 self.home_focus_search = false;
             }

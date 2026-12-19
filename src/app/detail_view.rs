@@ -22,16 +22,7 @@ impl MusicApp {
             .id_salt("detail_page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 返回
-                if ui
-                    .add(egui::Button::new(theme::rich("‹ 返回", 12.0, accent)).frame(false))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.close_detail();
-                    return;
-                }
-                ui.add_space(6.0);
+                // 返回统一交给标题栏的全局前进 / 后退，详情页不再放重复按钮。
 
                 // 头图：歌手用圆形头像，专辑用方形封面
                 let head_h = 150.0;

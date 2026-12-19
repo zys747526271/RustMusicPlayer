@@ -35,6 +35,12 @@ pub struct RecommendCache {
     pub new_songs: Vec<String>,
     #[serde(default)]
     pub most_played: Vec<String>,
+    /// 大家都在听的刷新日期 / 随机种子。与三张卡的 `day` 独立，
+    /// 点刷新只换这一块，不影响每日推荐 / 猜你喜欢 / 新歌推荐。
+    #[serde(default)]
+    pub most_played_day: String,
+    #[serde(default)]
+    pub most_played_seed: u64,
 }
 
 /// 自建收藏歌单

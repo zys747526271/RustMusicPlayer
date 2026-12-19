@@ -671,4 +671,17 @@ mod tests {
         // 拼音首字母同样命中（批次4 新能力）
         assert!(hit("晴天", "周杰伦", "叶惠美", "qt zjl"));
     }
+
+    #[test]
+    fn artist_search_does_not_leak_into_unrelated_tracks() {
+        // 搜索只按歌名 / 歌手 / 专辑匹配；歌词不参与结果筛选。
+        // 搜「邓川」必须只命中歌手为邓川的曲目，歌词里恰好出现的同音片段不算。
+        let hit = |title: &str, artist: &str, album: &str| {
+            crate::search::matches_search_plain(title, artist, album, &search_terms("邓川"))
+        };
+        assert!(hit("山河", "邓川", "山河正式版"));
+        assert!(!hit("为时已晚", "励志豪", "为时已晚（粤语版）"));
+        assert!(!hit("故事还长", "鱼蛋", "故事还长（粤语版）"));
+        assert!(!hit("蒲公英的约定", "周杰伦", "叶惠美"));
+    }
 }

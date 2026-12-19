@@ -13,12 +13,8 @@ impl MusicApp {
         let accent = self.accent();
         let width = ui.available_width().max(320.0);
 
-        // 标题栏搜索框有输入时，本页顶部给出结果（批次 3 升级为独立结果页）。
-        if !self.home_search.trim().is_empty() {
-            self.draw_home_search_results(ui, width, p, accent);
-            return;
-        }
-
+        // 首页只画推荐内容。搜索结果统一由独立 Search 页承载：
+        // 即使搜索框仍有残留输入，点回首页也绝不能混入搜索结果列表。
         egui::ScrollArea::vertical()
             .id_salt("home_recommend")
             .auto_shrink([false, false])
@@ -47,92 +43,6 @@ impl MusicApp {
                 // 大家都在听：常听榜，3 列网格
                 self.draw_most_played(ui, width, p, accent, &cache.most_played);
                 ui.add_space(16.0);
-            });
-    }
-
-    /// 搜索结果：紧凑列表，双击单曲立即播放。
-    fn draw_home_search_results(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        p: Palette,
-        accent: Color32,
-    ) {
-        ui.label(theme::rich(
-            format!("找到 {} 首", self.home_results.len()),
-            12.0,
-            p.text_dim,
-        ));
-        ui.add_space(6.0);
-        let results = self.home_results.clone();
-        let row_h = 46.0;
-        let total = results.len();
-        if total == 0 {
-            ui.label(theme::rich("没有匹配的曲目", 12.0, p.text_dim));
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("home_search_results")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, total, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row in range {
-                    let Some(&index) = results.get(row) else {
-                        continue;
-                    };
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                    let hovered = response.hovered();
-                    if hovered {
-                        ui.painter()
-                            .rect_filled(rect, theme::RADIUS_SM, p.card_hover);
-                    }
-                    let cover = Rect::from_min_size(rect.min + vec2(4.0, 3.0), Vec2::splat(40.0));
-                    self.draw_cover(ui, cover, index, 6);
-                    let title = self.track_title(index);
-                    let album = self
-                        .tracks
-                        .get(index)
-                        .map(|t| {
-                            if t.album.trim().is_empty() {
-                                "未知专辑"
-                            } else {
-                                t.album.as_str()
-                            }
-                        })
-                        .unwrap_or("未知专辑");
-                    let sub = format!("{} · {}", self.track_artist(index), album);
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 54.0, rect.top() + 6.0),
-                            vec2(width - 120.0, 18.0),
-                        ),
-                        &title,
-                        12.5,
-                        if self.current == Some(index) {
-                            accent
-                        } else {
-                            p.text
-                        },
-                    );
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 54.0, rect.top() + 25.0),
-                            vec2(width - 120.0, 15.0),
-                        ),
-                        &sub,
-                        10.2,
-                        p.text_dim,
-                    );
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
-                    if response.double_clicked() {
-                        self.play_single_immediate(index);
-                    }
-                }
             });
     }
 
@@ -329,8 +239,9 @@ impl MusicApp {
         }
 
         // 右侧黑胶胶片：外圈唱片 + 中心贴推荐曲目封面 + 中心孔。
-        let disc_r = rect.height() * 0.36;
-        let disc_center = pos2(rect.right() - disc_r - 22.0, rect.center().y + 6.0);
+        // 唱片与中心封面都放大，让专辑图在卡片里更醒目。
+        let disc_r = rect.height() * 0.42;
+        let disc_center = pos2(rect.right() - disc_r - 18.0, rect.center().y + 6.0);
         ui.painter()
             .circle_filled(disc_center, disc_r, Color32::from_rgb(24, 24, 28));
         for r in [0.82, 0.66, 0.5] {
@@ -341,7 +252,7 @@ impl MusicApp {
             );
         }
         if let Some(index) = anchor {
-            let label_r = disc_r * 0.36;
+            let label_r = disc_r * 0.58;
             let label = Rect::from_center_size(disc_center, Vec2::splat(label_r * 2.0));
             self.draw_cover(ui, label, index, label_r as u8);
             ui.painter()
@@ -355,7 +266,8 @@ impl MusicApp {
     }
 
     /// 正方形卡：封面铺满整卡 + 底部渐变标题条（QQ 音乐式）。
-    /// 悬停压暗并显示播放按钮：点播放直接加入队列播放，点卡片进入推荐二级页。
+    /// 左下角常驻播放按钮（与猜你想听一致，不再悬停时才在中央闪现）：
+    /// 点播放直接整份入队并播放，点卡片其余区域进入推荐二级页。
     fn draw_feature_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -381,48 +293,62 @@ impl MusicApp {
         if let Some(index) = anchor {
             // 封面铺满整张方卡
             self.draw_cover(ui, rect, index, theme::RADIUS_CARD as u8);
-            // 底部渐变条承载标题（深色半透明，保证白字可读）
-            let band_h = 52.0;
-            let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - band_h), rect.max);
-            ui.painter()
-                .rect_filled(band, 0.0, theme::with_alpha(Color32::BLACK, 150));
-            // 悬停态：整卡压暗 + 中央播放按钮
-            if hovered {
-                ui.painter().rect_filled(
-                    rect,
-                    theme::RADIUS_CARD,
-                    theme::with_alpha(Color32::BLACK, 80),
-                );
-                let btn = Rect::from_center_size(rect.center(), Vec2::splat(38.0));
-                ui.painter().circle_filled(btn.center(), 19.0, accent);
-                icons::paint(
-                    ui.painter(),
-                    Rect::from_center_size(btn.center(), Vec2::splat(16.0)),
-                    Icon::Play,
-                    Color32::WHITE,
-                );
-                // 播放按钮独立命中区，优先于卡片点击
-                if ui
-                    .interact(btn, ui.scope_id().with((id, "play")), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    play_clicked = true;
-                    // 直接把这份推荐加入队列并播放首曲
-                    let source = indices.clone();
-                    if !source.is_empty() {
-                        let first = source[0];
-                        self.play_queue = source.clone();
-                        self.queue_source = source;
-                        self.queue_scope = None;
-                        self.queue_removed.clear();
-                        self.play_cursor = 0;
-                        self.play_next_override = None;
-                        self.guess_flow = None;
-                        self.recalc_jump_weights();
-                        self.start_track(first);
-                    }
-                }
+        }
+
+        // 底部渐变条：只圆下方两角。若用 0 圆角铺满到 rect.max，四个方角
+        // 会盖掉封面已画好的下方圆角，看起来就是「下面圆角被阴影遮住」。
+        let band_h = 52.0;
+        let band = Rect::from_min_max(pos2(rect.left(), rect.bottom() - band_h), rect.max);
+        let radius = theme::RADIUS_CARD as u8;
+        let bottom_rounded = egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: radius,
+            se: radius,
+        };
+        ui.painter()
+            .rect_filled(band, bottom_rounded, theme::with_alpha(Color32::BLACK, 150));
+
+        // 左下角常驻播放按钮：位置/样式与猜你想听大卡一致，不再悬停闪现。
+        let btn = Rect::from_center_size(
+            pos2(rect.left() + 34.0, rect.bottom() - 26.0),
+            Vec2::splat(34.0),
+        );
+        let play = ui
+            .interact(btn, ui.scope_id().with((id, "play")), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("播放「{title}」全部"));
+        let btn_hover = play.hovered();
+        ui.painter().circle_filled(
+            btn.center(),
+            17.0,
+            if btn_hover {
+                accent.gamma_multiply(0.85)
+            } else {
+                accent
+            },
+        );
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(btn.center(), Vec2::splat(14.0)),
+            Icon::Play,
+            Color32::WHITE,
+        );
+        if play.clicked() {
+            play_clicked = true;
+            // 直接把这份推荐整份入队并播放首曲
+            let source = indices.clone();
+            if !source.is_empty() {
+                let first = source[0];
+                self.play_queue = source.clone();
+                self.queue_source = source;
+                self.queue_scope = None;
+                self.queue_removed.clear();
+                self.play_cursor = 0;
+                self.play_next_override = None;
+                self.guess_flow = None;
+                self.recalc_jump_weights();
+                self.start_track(first);
             }
         }
 
@@ -434,14 +360,13 @@ impl MusicApp {
                 egui::StrokeKind::Inside,
             );
         }
-        // 底部标题条：模块名 + 副标题
+        // 底部标题条：模块名 + 副标题，整体右移给左下角播放按钮让位。
+        let text_x = rect.left() + 60.0;
+        let text_w = (rect.width() - 68.0).max(30.0);
         theme::text_in(
             ui.painter(),
             ui,
-            Rect::from_min_size(
-                pos2(rect.left() + 12.0, rect.bottom() - 44.0),
-                vec2(rect.width() - 24.0, 22.0),
-            ),
+            Rect::from_min_size(pos2(text_x, rect.bottom() - 44.0), vec2(text_w, 22.0)),
             title,
             16.0,
             Color32::WHITE,
@@ -449,10 +374,7 @@ impl MusicApp {
         theme::text_in(
             ui.painter(),
             ui,
-            Rect::from_min_size(
-                pos2(rect.left() + 12.0, rect.bottom() - 20.0),
-                vec2(rect.width() - 24.0, 16.0),
-            ),
+            Rect::from_min_size(pos2(text_x, rect.bottom() - 20.0), vec2(text_w, 16.0)),
             desc,
             10.0,
             theme::with_alpha(Color32::WHITE, 190),
@@ -463,7 +385,7 @@ impl MusicApp {
         }
     }
 
-    /// 大家都在听：常听榜，3 列网格，双击即播。
+    /// 大家都在听：常听榜，3 列网格，单击即用当前 9 首整体替换队列并从所点曲目播放。
     fn draw_most_played(
         &mut self,
         ui: &mut egui::Ui,
@@ -479,7 +401,8 @@ impl MusicApp {
             ui.label(theme::bold_text("大家都在听", 17.0, p.text));
             ui.add_space(6.0);
             ui.label(theme::rich("按你的收听统计更新", 10.5, p.text_dim));
-            // 刷新：按当前统计强制重算推荐缓存（常听榜 / 每日 / 新歌一并更新）。
+            // 刷新只作用于「大家都在听」：按统计在达标曲目里随机换一批，
+            // 上方三张推荐卡仍按自然日更新，不受此处影响。
             ui.add_space(4.0);
             if widgets::icon_button(
                 ui,
@@ -488,9 +411,9 @@ impl MusicApp {
                 14.0,
                 p.text_dim,
                 p.card_hover,
-                "按最新收听统计刷新推荐",
+                "随机刷新大家都在听（不影响上方推荐卡）",
             ) {
-                self.recompute_recommendations(true);
+                self.refresh_most_played();
             }
         });
         ui.add_space(8.0);
@@ -552,8 +475,8 @@ impl MusicApp {
             // 歌手字号稍小，紧接在歌名下方。
             let tx = cell.left() + text_x;
             let tw = (cell.width() - text_x - 8.0).max(30.0);
-            let title_size = 13.0;
-            let artist_size = 10.5;
+            let title_size = 15.0;
+            let artist_size = 12.0;
             theme::text_in(
                 ui.painter(),
                 ui,
@@ -577,8 +500,9 @@ impl MusicApp {
                 artist_size,
                 p.text_dim,
             );
-            if response.double_clicked() {
-                self.play_single_immediate(index);
+            if response.clicked() {
+                // 点任意一首：用当前这 9 首整体替换播放队列，并从所点曲目开始播。
+                self.play_queue_from(&indices, index);
             }
         }
     }

@@ -18,16 +18,8 @@ impl MusicApp {
             .id_salt("recommend_page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 返回
-                if ui
-                    .add(egui::Button::new(theme::rich("‹ 返回", 12.0, accent)).frame(false))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.close_recommend();
-                    return;
-                }
-                ui.add_space(6.0);
+                // 返回统一走标题栏全局前进/后退，页内不再放返回按钮。
+                ui.add_space(2.0);
 
                 // 头图：左侧用推荐列表首曲封面，右侧标题 / 说明 / 曲目数
                 let head_h = 150.0;

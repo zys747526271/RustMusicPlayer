@@ -234,19 +234,61 @@ pub fn select(recipe: Recipe, ranked: &Ranked, want: usize) -> Vec<String> {
         } else if ci < cold.len() {
             out.push(cold[ci].0.clone());
             ci += 1;
-        } else if fi < familiar.len() {
-            out.push(familiar[fi].0.clone());
-            fi += 1;
         } else {
+            // 两组都取完就停：不用低分曲目凑满 want，宁可少给。
             break;
         }
     }
     out
 }
 
-/// 常听榜 Top N（按热度分降序）。
-pub fn top_ranked(ranked: &Ranked, n: usize) -> Vec<String> {
-    ranked.iter().take(n).map(|(key, _)| key.clone()).collect()
+/// 常听榜 Top N（按热度分降序，过滤掉低于分数线的曲目）。
+/// 达标曲目不足 n 首时返回实际数量，不拿没数据的曲目凑数。
+pub fn top_ranked(ranked: &Ranked, n: usize, min_score: f32) -> Vec<String> {
+    ranked
+        .iter()
+        .filter(|(_, score)| *score >= min_score)
+        .take(n)
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// 常听榜随机刷新：在达标候选里按热度加权抽 n 首，同一 seed 结果可复现。
+/// 只在「热度前 pool 倍」的候选里抽，保证随机不脱离用户口味。
+pub fn top_ranked_random(ranked: &Ranked, n: usize, min_score: f32, seed: u64) -> Vec<String> {
+    let qualified: Vec<&(String, f32)> = ranked
+        .iter()
+        .filter(|(_, score)| *score >= min_score)
+        .take(n.saturating_mul(3).max(n))
+        .collect();
+    if qualified.is_empty() {
+        return Vec::new();
+    }
+    // 以 heat 分做权重，用 seed 驱动的 LCG 做无偏加权抽样（不放回）。
+    let total: f32 = qualified.iter().map(|(_, score)| *score).sum();
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut remaining: Vec<&(String, f32)> = qualified;
+    let mut left = total;
+    let mut out = Vec::with_capacity(n.min(remaining.len()));
+    while out.len() < n && !remaining.is_empty() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let threshold = ((state >> 11) as f64 / (1u64 << 53) as f64) as f32 * left;
+        let mut acc = 0.0f32;
+        let mut picked = remaining.len() - 1;
+        for (i, (_, score)) in remaining.iter().enumerate() {
+            acc += *score;
+            if acc > threshold {
+                picked = i;
+                break;
+            }
+        }
+        let (key, score) = remaining.remove(picked);
+        out.push(key.clone());
+        left -= score;
+    }
+    out
 }
 
 /// 过滤出统计窗口内的事件索引边界（事件按时间升序存储）。
@@ -366,7 +408,30 @@ mod tests {
     #[test]
     fn top_ranked_takes_head() {
         let ranked: Ranked = vec![("a".into(), 0.9), ("b".into(), 0.8), ("c".into(), 0.7)];
-        assert_eq!(top_ranked(&ranked, 2), vec!["a", "b"]);
+        assert_eq!(top_ranked(&ranked, 2, 0.0), vec!["a", "b"]);
+        assert_eq!(top_ranked(&ranked, 3, 0.8), vec!["a", "b"], "低于分数线的不凑数");
+    }
+
+    #[test]
+    fn select_does_not_pad_with_unqualified_tracks() {
+        let ranked: Ranked = vec![("a".into(), 0.9), ("b".into(), 0.1)];
+        // 常听组 / 冷门组各 1 首；want=10 时两组取完即停，不循环填充。
+        assert_eq!(select(Recipe::Daily, &ranked, 10).len(), 2);
+    }
+
+    #[test]
+    fn random_top_is_reproducible_and_stays_within_qualified_pool() {
+        let ranked: Ranked = (0..20)
+            .map(|i| (format!("t{i:02}"), 1.0 - i as f32 * 0.04))
+            .collect();
+        let a = top_ranked_random(&ranked, 9, 0.5, 42);
+        let b = top_ranked_random(&ranked, 9, 0.5, 42);
+        assert_eq!(a, b, "同 seed 必须可复现");
+        assert_eq!(a.len(), 9);
+        let c = top_ranked_random(&ranked, 9, 0.5, 43);
+        assert_ne!(a, c, "不同 seed 应该刷新出不同结果");
+        let pool: Vec<&String> = ranked.iter().take(27).map(|(key, _)| key).collect();
+        assert!(a.iter().all(|key| pool.contains(&key)));
     }
 
     #[test]

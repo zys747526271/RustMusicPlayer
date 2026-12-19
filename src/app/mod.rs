@@ -155,6 +155,12 @@ fn inject_next_in_queue(
     (next, position)
 }
 
+/// 整份列表入队时，定位起始曲目在队列里的游标；万一不在列表里兜底为 0。
+/// 纯函数，单独测试，便于锁定「点第 N 首就从第 N 首开始播」的语义。
+fn queue_cursor_for(order: &[usize], start: usize) -> usize {
+    order.iter().position(|&item| item == start).unwrap_or(0)
+}
+
 /// 后台曲库任务的结果（扫描 / 导入 + 扫描），在 UI 线程统一应用。
 enum BgLibraryResult {
     /// 冷启动首扫：曲库为空，带回首次扫描结果，由 UI 线程完成续播恢复。
@@ -359,8 +365,6 @@ pub struct MusicApp {
     play_seed: u64,
     /// 推荐列表二级页当前种类
     recommend_kind: RecommendKind,
-    /// 进入推荐二级页前的视图，返回时恢复
-    recommend_from: View,
     /// 猜你喜欢接力：算法候选池（按序消费）与已入队曲目，剩余 ≤5 首时再补 5 首。
     guess_flow: Option<GuessFlow>,
     /// 随机跳转的权重缓存（与 play_queue 对齐）；每播 JUMP_RECALC 首才重算，省算力。
@@ -668,7 +672,6 @@ impl MusicApp {
             play_cursor: 0,
             play_seed: 0x1234_5678,
             recommend_kind: RecommendKind::Daily,
-            recommend_from: View::Home,
             guess_flow: None,
             jump_weights: Vec::new(),
             jump_since_recalc: 0,
@@ -934,49 +937,14 @@ impl MusicApp {
             .unwrap_or_default()
     }
 
-    /// 确保首页推荐缓存是「今天」的：同一自然日直接复用，跨天重算一次。
-    /// 装配曲目内容标签 + 近 30 天收听统计，交给 recommend 编排层生成各功能列表。
+    /// 确保三张推荐卡是「今天」的：同一自然日直接复用，跨天（含 23:59→00:00）自动重算一次。
+    /// 只负责 daily / guess_like / new_songs；大家都在听由独立刷新链路管理。
     fn ensure_recommendations(&mut self) {
-        self.recompute_recommendations(false);
+        self.recompute_recommendations();
     }
 
-    /// 重算推荐。`force=true` 时忽略「当天已缓存」短路，供「大家都在听」刷新按钮使用。
-    fn recompute_recommendations(&mut self, force: bool) {
-        let today = crate::store::today_key();
-        if !force && self.store.recommend_cache.day == today {
-            // 即便命中当天缓存，也把常听榜收敛到 TOP_COUNT，兼容旧缓存里多存的首数。
-            if self.store.recommend_cache.most_played.len() > recommend::TOP_COUNT {
-                self.store
-                    .recommend_cache
-                    .most_played
-                    .truncate(recommend::TOP_COUNT);
-            }
-            return;
-        }
-        // 先查派生缓存里的结果快照：同一天直接复用，省掉标签装配与全库排序。
-        // 刷新（force）时跳过快照，强制按当前统计重算。
-        if !force {
-            let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
-            if let Some(snapshot) =
-                crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
-                && snapshot.day == today
-                && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
-            {
-                self.store.recommend_cache = snapshot.cache;
-                if self.store.recommend_cache.most_played.len() > recommend::TOP_COUNT {
-                    self.store
-                        .recommend_cache
-                        .most_played
-                        .truncate(recommend::TOP_COUNT);
-                }
-                self.store.save();
-                tracing::info!(
-                    daily = self.store.recommend_cache.daily.len(),
-                    "命中每日推荐缓存快照"
-                );
-                return;
-            }
-        }
+    /// 装配曲目标签 + 近 30 天统计，构造一次推荐上下文。
+    fn recommendation_context(&self) -> (Vec<crate::heat::TrackFact>, recommend::RankContext) {
         let now = Store::now_secs();
         let stats = self.store.stats_within_window(now);
         let labels: Vec<recommend::TrackLabel> = self
@@ -998,28 +966,102 @@ impl MusicApp {
             .collect();
         let facts = recommend::assemble_facts(&labels, &stats);
         let ctx = recommend::build_context(&facts, now);
-        let cache = crate::store::RecommendCache {
-            day: today.clone(),
-            daily: recommend::daily(&ctx),
-            guess_like: recommend::guess_like(&ctx, recommend::DAILY_COUNT),
-            also_listen: recommend::also_listen(&ctx, recommend::DAILY_COUNT),
-            new_songs: recommend::new_songs(&facts, recommend::DAILY_COUNT, now),
-            most_played: recommend::most_played(&ctx),
-        };
-        self.store.recommend_cache = cache;
-        self.store.save();
-        // 派生缓存里同步留一份快照，下次启动可直接命中。
+        (facts, ctx)
+    }
+
+    /// 把当前推荐缓存同步到派生快照，供下次启动直接命中。
+    fn save_recommend_snapshot(&self) {
         crate::cache::write_snapshot(
             &crate::cache::recommend_path(&crate::cache::root()),
             &crate::cache::RecommendSnapshot {
-                day: today,
+                day: self.store.recommend_cache.day.clone(),
                 cache: self.store.recommend_cache.clone(),
                 recipe_version: crate::cache::RECOMMEND_RECIPE_VERSION,
             },
         );
+    }
+
+    /// 重算三张推荐卡（跨天自动触发）。保留「大家都在听」的当前结果不被本次重算覆盖。
+    fn recompute_recommendations(&mut self) {
+        let today = crate::store::today_key();
+        if self.store.recommend_cache.day == today || self.tracks.is_empty() {
+            return;
+        }
+        // 先查派生缓存里的结果快照：同一天直接复用，省掉标签装配与全库排序。
+        let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
+        if let Some(snapshot) =
+            crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
+            && snapshot.day == today
+            && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
+        {
+            let mut cache = snapshot.cache;
+            // 快照里的常听榜沿用当前内存值，避免覆盖用户刚点过的刷新结果。
+            cache.most_played = self.store.recommend_cache.most_played.clone();
+            cache.most_played_day = self.store.recommend_cache.most_played_day.clone();
+            cache.most_played_seed = self.store.recommend_cache.most_played_seed;
+            self.store.recommend_cache = cache;
+            self.store.save();
+            tracing::info!(
+                daily = self.store.recommend_cache.daily.len(),
+                "命中每日推荐缓存快照"
+            );
+            return;
+        }
+        let now = Store::now_secs();
+        let (facts, ctx) = self.recommendation_context();
+        // 首次启动 / 旧缓存无常听榜时按统计生成一次；之后保留用户点过刷新的结果。
+        let (kept_most_played, kept_day, kept_seed) =
+            if self.store.recommend_cache.most_played.is_empty() {
+                (
+                    recommend::most_played(&ctx),
+                    today.clone(),
+                    self.store.recommend_cache.most_played_seed,
+                )
+            } else {
+                (
+                    self.store.recommend_cache.most_played.clone(),
+                    self.store.recommend_cache.most_played_day.clone(),
+                    self.store.recommend_cache.most_played_seed,
+                )
+            };
+        self.store.recommend_cache = crate::store::RecommendCache {
+            day: today.clone(),
+            daily: recommend::daily(&ctx),
+            guess_like: recommend::guess_like(&ctx, recommend::DAILY_COUNT),
+            also_listen: recommend::also_listen(&ctx, recommend::DAILY_COUNT),
+            new_songs: recommend::new_songs(&facts, &ctx, recommend::DAILY_COUNT, now),
+            most_played: kept_most_played,
+            most_played_day: kept_day,
+            most_played_seed: kept_seed,
+        };
+        self.store.save();
+        self.save_recommend_snapshot();
         tracing::info!(
             daily = self.store.recommend_cache.daily.len(),
+            tracks = facts.len(),
+            top = ctx.ranked.first().map(|(_, s)| *s).unwrap_or(0.0),
             "刷新每日推荐缓存"
+        );
+    }
+
+    /// 只刷新「大家都在听」：按当前统计做加权随机，保证达标曲目里出满 9 首（不足则有多少给多少）。
+    /// 不碰三张推荐卡，也不改它们的自然日缓存。
+    fn refresh_most_played(&mut self) {
+        let (_, ctx) = self.recommendation_context();
+        let seed = Store::now_secs() as u64
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0));
+        let list = recommend::refresh_most_played(&ctx, seed);
+        self.store.recommend_cache.most_played = list;
+        self.store.recommend_cache.most_played_day = crate::store::today_key();
+        self.store.recommend_cache.most_played_seed = seed;
+        self.store.save();
+        self.save_recommend_snapshot();
+        tracing::info!(
+            count = self.store.recommend_cache.most_played.len(),
+            "刷新大家都在听"
         );
     }
 
@@ -1139,7 +1181,6 @@ impl MusicApp {
             self.notify("这个推荐列表还没有曲目，先多听几首吧");
             return;
         }
-        self.recommend_from = self.body_view();
         self.recommend_kind = kind;
         self.visible = indices;
         self.detail = None;
@@ -1168,12 +1209,6 @@ impl MusicApp {
         self.guess_flow = None;
         self.recalc_jump_weights();
         self.start_track(first);
-    }
-
-    /// 关闭推荐二级页，恢复进入前的视图。
-    fn close_recommend(&mut self) {
-        self.view = self.recommend_from;
-        self.rebuild_visible();
     }
 
     /// 打开曲目信息编辑（应用内 meta.toml 覆盖，下次扫描仍保留）。
@@ -1291,13 +1326,12 @@ impl MusicApp {
                 if self.search.trim().is_empty() {
                     return true;
                 }
-                // 文本字段命中（走预计算索引，含拼音/模糊）；否则再试歌词命中。
-                let text_hit = self
-                    .search_docs
+                // 主检索只匹配歌名 / 歌手 / 专辑。歌词不做结果筛选：歌词全文检索
+                // 很容易把「歌词里恰好出现同音片段」的无关曲目带进结果，且没有相关性排序。
+                self.search_docs
                     .get(index)
                     .map(|doc| doc.matches(&terms))
-                    .unwrap_or(false);
-                text_hit || search::lyric_match(&self.tracks[index].lyrics, &terms).is_some()
+                    .unwrap_or(false)
             })
             .collect();
         // 最近播放固定按 store.recent 的真实播放时间倒序；其它集合沿用表头排序规则。
@@ -1341,18 +1375,17 @@ impl MusicApp {
             .collect()
     }
 
-    /// 首页全局大搜索：复用文本索引与歌词命中，结果按标题排序，双击走乐库单曲注入语义。
+    /// 首页全局大搜索：只按歌名 / 歌手 / 专辑匹配，结果按标题排序。
+    /// 歌词不参与结果筛选（避免同音歌词片段带出无关曲目），只在结果行做摘要展示。
     fn rebuild_home_results(&mut self) {
         let terms = search_terms(&self.home_search);
         self.ensure_search_index();
         let mut results: Vec<usize> = (0..self.tracks.len())
             .filter(|&index| {
-                let text_hit = self
-                    .search_docs
+                self.search_docs
                     .get(index)
                     .map(|doc| doc.matches(&terms))
-                    .unwrap_or(false);
-                text_hit || search::lyric_match(&self.tracks[index].lyrics, &terms).is_some()
+                    .unwrap_or(false)
             })
             .collect();
         results.sort_by_key(|&index| self.track_title(index).to_lowercase());
@@ -1898,15 +1931,25 @@ impl MusicApp {
             return;
         }
         let first = order[0];
+        self.play_queue_from(order, first);
+    }
+
+    /// 用给定曲目列表整体替换播放队列，并从 `start` 开始播放。
+    /// 首页「大家都在听」点任意一首即拿当前 9 首整份入队，而不是插播单曲。
+    fn play_queue_from(&mut self, order: &[usize], start: usize) {
+        if order.is_empty() || start >= self.tracks.len() {
+            return;
+        }
+        let cursor = queue_cursor_for(order, start);
         self.play_queue = order.to_vec();
         self.queue_source = order.to_vec();
         self.queue_scope = None;
         self.queue_removed.clear();
-        self.play_cursor = 0;
+        self.play_cursor = cursor;
         self.play_next_override = None;
         self.guess_flow = None;
         self.recalc_jump_weights();
-        self.start_track(first);
+        self.start_track(start);
     }
 
     pub(crate) fn play_single_immediate(&mut self, index: usize) {
@@ -2584,6 +2627,17 @@ impl MusicApp {
         self.zoom_target = 0.0;
     }
 
+    /// 播放页缩放到 0 后应落在哪个视图。
+    /// 只有播放页本身还开着才回到进入前的视图；动画期间已经跳到歌手 / 专辑等
+    /// 二级页时保持新视图，避免「跳过去又闪回首页」。
+    fn view_after_zoom_close(view: View, previous: View) -> View {
+        if view == View::Playing {
+            previous
+        } else {
+            view
+        }
+    }
+
     // ------------------------------------------------------------ 每帧推进
 
     /// 切歌极光的固定时长（秒）。只保留横向滑行一套过渡。
@@ -2745,6 +2799,14 @@ impl MusicApp {
     fn tick(&mut self, dt: f32) {
         self.poll_smtc_buttons();
         self.dt = dt;
+        // 跨零点（23:59 → 00:00）自动刷新三张推荐卡；同一自然日只比较日期，不重算。
+        // 冷启动后台扫描未完成时先不算：否则会用空曲库写入当天缓存，
+        // 等曲库就绪后又因「已是今天」短路，首页一直空着。
+        if !self.startup_scanning
+            && self.store.recommend_cache.day != crate::store::today_key()
+        {
+            self.ensure_recommendations();
+        }
         // 曲库后台任务完成后在 UI 线程统一应用，避免工作线程碰 egui / 播放状态。
         self.poll_bg_library();
         let motion = if self.config.reduce_aurora { 0.45 } else { 1.0 };
@@ -2813,7 +2875,8 @@ impl MusicApp {
         if self.zoom != self.zoom_target {
             self.zoom = Self::zoom_step(self.zoom, self.zoom_target, dt);
             if self.zoom == self.zoom_target && self.zoom_target <= 0.0 {
-                self.view = self.previous_view;
+                // 动画期间若已跳到歌手 / 专辑 / 推荐等二级页，不能被收起动画覆盖回首页。
+                self.view = Self::view_after_zoom_close(self.view, self.previous_view);
                 self.zoom_from = Rect::NOTHING;
             }
         }
@@ -4792,7 +4855,7 @@ impl eframe::App for MusicApp {
 mod tests {
     use super::{
         Collection, MusicApp, View, apply_list_order, in_overlay_rects, inject_next_in_queue,
-        remap_indices_by_path, search_signature,
+        queue_cursor_for, remap_indices_by_path, search_signature,
     };
     use crate::library::Track;
     use crate::sort::Sort;
@@ -4840,6 +4903,24 @@ mod tests {
         assert_eq!(
             MusicApp::body_view_for(View::Library, View::Settings),
             View::Library
+        );
+    }
+
+    #[test]
+    fn zoom_close_does_not_override_detail_page_opened_during_animation() {
+        // 播放页从首页进入，动画期间用户点了歌手 / 专辑：收起结束必须停在详情页。
+        assert_eq!(
+            MusicApp::view_after_zoom_close(View::Detail, View::Home),
+            View::Detail
+        );
+        assert_eq!(
+            MusicApp::view_after_zoom_close(View::Recommend, View::Home),
+            View::Recommend
+        );
+        // 普通收起播放页仍回到进入前的视图。
+        assert_eq!(
+            MusicApp::view_after_zoom_close(View::Playing, View::Home),
+            View::Home
         );
     }
 
@@ -5021,6 +5102,18 @@ mod tests {
         let (queue, position) = inject_next_in_queue(&[10, 11], None, 99);
         assert_eq!(queue, vec![99, 10, 11]);
         assert_eq!(position, 0);
+    }
+
+    #[test]
+    fn whole_list_playback_starts_from_clicked_track() {
+        // 大家都在听：点第 N 首就从第 N 首开播，队列顺序保持原样。
+        let order = [10, 11, 12, 13, 14, 15, 16, 17, 18];
+        assert_eq!(queue_cursor_for(&order, 10), 0);
+        assert_eq!(queue_cursor_for(&order, 13), 3);
+        assert_eq!(queue_cursor_for(&order, 18), 8);
+        // 目标不在列表里时兜底为队首，绝不越界。
+        assert_eq!(queue_cursor_for(&order, 99), 0);
+        assert_eq!(queue_cursor_for(&[], 10), 0);
     }
 
     #[test]
