@@ -175,18 +175,25 @@ pub fn word_span(
     } else {
         line_end.max(start + Duration::from_millis(60))
     };
-    // 分句末字（后面紧跟空格）与行末字的「下一个时间戳」之间夹着整段句间停顿。
-    // 若不限制，末字会把停顿全吃掉（真实歌词里 1~3 秒），扫色在末字上缓慢爬行，
-    // 既反衬出段首字「瞬间扫过」，也让下一分句/下一行开头显得飞快。
-    // 这里把末字的扫色时长收敛到前一个非空格字的实际演唱时长，剩余停顿保持满色，
-    // 整行节奏因此均匀（用户反馈的「每段前两个字特别快」根源就在这里）。
-    let clause_end =
-        index + 1 >= count || chars.get(index + 1).copied().unwrap_or(' ').is_whitespace();
-    if clause_end && end > start {
+    // 末字的「下一个时间戳」里夹着句间停顿。若不限制，末字会把停顿全吃掉
+    // （真实歌词里 1~3 秒），扫色在末字上缓慢爬行，反衬出下一句开头飞快。
+    // 但末字又确实该有演唱拖音——用户明确反馈过「最后一个字本就该拖长，别改没」。
+    // 因此按两类末字分别处理，取「前一个非空格字的实际演唱时长 × 拖长系数」为上限，
+    // 剩余停顿保持满色不推进：
+    //   - 分句末字（后面紧跟空格，同一行还有下一分句）：拖长克制（1.4x）。
+    //     它后面紧接下一分句，拖太长会把停顿算进去、让下一分句首字显得飞快。
+    //   - 行末字（整行最后一个字，后面是行尾停顿/下一行）：保留完整拖音（1.8x）。
+    //     这是演唱的自然收尾，QQ 音乐等播放器也会在这里拖长，属于用户认可的效果。
+    let is_line_end = index + 1 >= count;
+    let is_clause_end = chars.get(index + 1).copied().unwrap_or(' ').is_whitespace();
+    if (is_line_end || is_clause_end) && end > start {
         let reference = previous_word_span(line, index, &chars)
             .unwrap_or(Duration::from_millis(400))
             .clamp(Duration::from_millis(180), Duration::from_millis(900));
-        let capped = start + reference;
+        let factor = if is_line_end { 1.8 } else { 1.4 };
+        let drag_ms = ((reference.as_millis() as f32) * factor).round() as u64;
+        let drag = Duration::from_millis(drag_ms.clamp(300, if is_line_end { 900 } else { 750 }));
+        let capped = start + drag;
         if end > capped {
             end = capped;
         }
@@ -325,17 +332,18 @@ mod tests {
             word_progress(line, Duration::from_millis(10_500), line_end),
             Some(1.0 / 3.0)
         );
-        // 末字「你」(11.00) 按前字「爱」的时长 500ms 平滑扫过：11.25 到 5/6，
-        // 11.50 满色；之后直到行尾保持满色，不再把整段停顿吞进扫色动画。
+        // 行末字「你」(11.00) 保留演唱拖音：前字「爱」500ms × 1.8=900ms，
+        // 扫色区间 11.00~11.90。11.25 时 within=0.278，progress≈0.759（有拖音、渐进而非瞬间满色）。
+        let p1125 = word_progress(line, Duration::from_millis(11_250), line_end).unwrap();
         assert!(
-            (word_progress(line, Duration::from_millis(11_250), line_end).unwrap() - 5.0 / 6.0)
-                .abs()
-                < 0.001
+            p1125 > 2.0 / 3.0 && p1125 < 1.0,
+            "行末字应有渐进拖音: {p1125}"
         );
         assert_eq!(
-            word_progress(line, Duration::from_millis(11_500), line_end),
+            word_progress(line, Duration::from_millis(11_900), line_end),
             Some(1.0)
         );
+        // 行尾 12.00 保持满色，不把整段停顿吞进扫色动画。
         assert_eq!(
             word_progress(line, Duration::from_secs(12), line_end),
             Some(1.0)
@@ -424,14 +432,14 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // 两个分句末字有真实扫色区间，且与相邻字节奏相当（不再吞停顿变飞慢）。
+        // 分句末字保留适度拖音（比前字长），但绝不吞掉整段停顿变飞慢。
         for (end_idx, prev_idx) in [(2usize, 1usize), (6, 5)] {
             let last = sweep_ms(&line, end_idx, line_end);
             let prev = sweep_ms(&line, prev_idx, line_end);
             assert!(last > 150, "分句末字[{end_idx}]扫色过短: {last}ms");
             assert!(
-                last >= prev.saturating_sub(120) && last <= prev + 120,
-                "分句末字[{end_idx}]({last}ms) 应与前字[{prev_idx}]({prev}ms) 节奏相当"
+                last > prev && last <= prev * 2,
+                "分句末字[{end_idx}]({last}ms) 应比前字[{prev_idx}]({prev}ms) 有拖音但不过分: 期望 (prev, 2*prev]"
             );
         }
         // 分句首字不能被空格抢占而变得飞快，应有与相邻字相当的时长。
@@ -459,16 +467,17 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // 分句末字「单」、行末字「行」都应有真实扫色区间且节奏与前字相当。
-        for (last_idx, prev_idx) in [(5usize, 4usize), (12, 11)] {
-            let last = sweep_ms(&line, last_idx, line_end);
-            let prev = sweep_ms(&line, prev_idx, line_end);
-            assert!(last > 150, "末字[{last_idx}]扫色过短: {last}ms");
-            assert!(
-                last >= prev.saturating_sub(120) && last <= prev + 120,
-                "末字[{last_idx}]({last}ms) 应与前字[{prev_idx}]({prev}ms) 节奏相当"
-            );
-        }
+        // 分句末字「单」适度拖音（1.4x 前字），行末字「行」保留完整拖音（1.8x 前字）。
+        let (dan, gu) = (sweep_ms(&line, 5, line_end), sweep_ms(&line, 4, line_end));
+        assert!(
+            dan > gu && dan <= gu * 2,
+            "分句末字「单」({dan}ms) 应比「孤」({gu}ms) 有拖音但不过分"
+        );
+        let (xing, ni) = (sweep_ms(&line, 12, line_end), sweep_ms(&line, 11, line_end));
+        assert!(
+            xing > ni && xing <= ni * 2,
+            "行末字「行」({xing}ms) 应保留拖音（比「你」({ni}ms) 长）但不过分"
+        );
     }
 
     #[test]
@@ -484,14 +493,15 @@ mod tests {
                 Duration::from_millis(10_500)
             ))
         );
-        // 末字不再吞掉到行尾的整段停顿：扫色时长收敛到前字的 500ms（11.00~11.50），
-        // 之后保持满色。这样末字不会拖到 1 秒，段首字也不会被反衬成「飞快」。
+        // 行末字保留演唱拖音：前字「爱」500ms，行末拖音 1.8x=900ms，
+        // 扫色区间 11.00~11.90，之后（到行尾 12.00）保持满色。
+        // 既不吞掉整段行尾停顿（不会拖到 12.00），也不抹掉应有的拖音。
         assert_eq!(
             word_span(line, Duration::from_millis(11_800), end),
             Some((
                 2,
                 Duration::from_millis(11_000),
-                Duration::from_millis(11_500)
+                Duration::from_millis(11_900)
             ))
         );
     }
@@ -520,17 +530,21 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6039; // 下一行时间戳，末字后约 1 秒停顿
-        // 分句末字「叹」与前字「短」时长相当（414ms 量级），不再吞到「礼」@2868。
+        // 分句末字「叹」有适度拖音（比前字「短」长），但不再吞到「礼」@2868。
         let tan = sweep_ms(&line, 5, line_end);
         let duan = sweep_ms(&line, 4, line_end);
         assert!(
-            tan >= duan.saturating_sub(120) && tan <= duan + 120,
-            "分句末字「叹」({tan}ms) 应与前字「短」({duan}ms) 节奏相当"
+            tan > duan && tan <= duan * 2,
+            "分句末字「叹」({tan}ms) 应比「短」({duan}ms) 有拖音但不过分"
         );
-        // 行末字「暂」扫色时长收敛，不再拖满整段行尾停顿。
+        // 行末字「暂」保留完整演唱拖音（明显长于前字），但仍不吞满整段行尾停顿。
         let zan = sweep_ms(&line, 14, line_end);
-        assert!(zan < 900, "行末字「暂」不应吞掉整段停顿: {zan}ms");
-        assert!(zan > 150, "行末字「暂」仍应有真实扫色区间: {zan}ms");
+        let duan2 = sweep_ms(&line, 13, line_end);
+        assert!(
+            zan > duan2,
+            "行末字「暂」({zan}ms) 应保留拖音（长于「短」({duan2}ms)）"
+        );
+        assert!(zan < 1000, "行末字「暂」不应吞掉整段停顿: {zan}ms");
         // 段首字「礼」不应被反衬成瞬间满色，应有与前字相当的时长。
         let li = sweep_ms(&line, 7, line_end);
         assert!(li > 150, "段首字「礼」扫色过短: {li}ms");
