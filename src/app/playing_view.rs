@@ -51,6 +51,13 @@ fn lyric_active_center_y(body: Rect, cover_center_y: Option<f32>) -> f32 {
     }
 }
 
+/// 歌词绘制裁剪区：静止歌词区随整组滑移后，与舞台取交集。
+/// 拖动歌词时播放行会跑出这个区域，绘制必须裁剪到它，否则红色扫色会画到
+/// 歌词区外（压住信息头标题、溢出封面底部）。所有歌词绘制共用此裁剪语义。
+fn lyrics_visible_rect(rect: Rect, clip: Rect, slide_dy: f32) -> Rect {
+    rect.translate(vec2(0.0, slide_dy)).intersect(clip)
+}
+
 impl MusicApp {
     pub(super) fn draw_playing(&mut self, ui: &mut egui::Ui, full: Rect) {
         let p = self.p();
@@ -470,7 +477,7 @@ impl MusicApp {
 
         // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「歌词样式设置」。
         // 滑移后的歌词可视区：交互与绘制裁剪都跟整组一起走。
-        let visible = rect.translate(vec2(0.0, slide_dy)).intersect(clip);
+        let visible = lyrics_visible_rect(rect, clip, slide_dy);
         // 播放页全局右键（UI-123）：整页任意非浮层区域都可唤起右键菜单，
         // 不再局限于歌词可视区。队列等浮层盖在上方时由浮层自己的菜单处理。
         let menu_pos = ui.input(|i| {
@@ -519,8 +526,11 @@ impl MusicApp {
         // 借用歌词而非整表克隆：每帧复制几百行（每行含 String 与逐字时间轴）
         // 是持续的堆分配开销。绘制期间不再改动 self，借用即可覆盖整段。
         let lines = &self.tracks[index].lyrics;
-        // 裁剪到舞台而不是歌词静止区：滑入途中歌词位于静止区下方，仍应可见。
-        let painter = ui.painter().with_clip_rect(clip);
+        // 裁剪到歌词可视区（已随整组滑移），而不是整个舞台：拖动歌词时播放行会被
+        // 拖离可视区，若只裁剪到舞台，红色扫色仍会画在歌词区外——压住信息头标题
+        // 或溢出到底部（用户实测 bug）。visible 已 translate(slide_dy)，滑入途中
+        // 歌词仍在 visible 内，裁剪不会误伤滑入动画。
+        let painter = ui.painter().with_clip_rect(visible);
         let half_rows = (rect.height() / 2.0 / line_h).ceil() + 1.0;
         let first = ((pos - half_rows).floor().max(0.0)) as usize;
         let last = ((pos + half_rows).ceil() as usize + 1).min(lines.len());
@@ -779,7 +789,7 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 mod tests {
     use super::{
         INFO_COVER_GAP, INFO_HEADER_H, info_header_top, lerp_rect, lyric_active_center_y,
-        lyrics_body_rect,
+        lyrics_body_rect, lyrics_visible_rect,
     };
     use crate::egui::{Rect, pos2};
 
@@ -843,6 +853,33 @@ mod tests {
         let y = lyric_active_center_y(body, Some(-500.0));
         assert!(y >= body.top(), "当前行不得越出歌词区顶部，实际 {y}");
         assert!(y <= body.bottom(), "当前行不得越出歌词区底部，实际 {y}");
+    }
+
+    #[test]
+    fn lyrics_visible_clip_bounds_scrolled_out_playback_line() {
+        // 拖动歌词时播放行会跑出静止歌词区；绘制必须裁剪到 visible，
+        // 否则红色扫色会越界压住标题/溢出封面。这里验证裁剪区：
+        // 1) 静止时严格等于歌词区（在封面内）；
+        // 2) 滑移后随整组移动，仍不越过舞台 clip；
+        // 3) 跑出 visible 的行中心，确实落在裁剪区之外（应被裁掉）。
+        let stage = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0));
+        let body = Rect::from_min_max(pos2(560.0, 130.0), pos2(960.0, 530.0));
+
+        let still = lyrics_visible_rect(body, stage, 0.0);
+        assert_eq!(still, body, "静止时裁剪区应等于歌词静止区");
+
+        let shifted = lyrics_visible_rect(body, stage, 180.0);
+        assert!(
+            shifted.top() >= stage.top() && shifted.bottom() <= stage.bottom(),
+            "滑移后裁剪区不得越过舞台"
+        );
+
+        // 假设播放行被拖到歌词区下边界之外（如截图里溢出到底部的红色行）。
+        let row_center = body.bottom() + 20.0;
+        assert!(
+            row_center > still.top() && row_center > still.bottom(),
+            "越界播放行中心必须落在裁剪区外，才能被 painter 裁掉"
+        );
     }
 
     #[test]

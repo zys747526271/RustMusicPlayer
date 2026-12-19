@@ -187,6 +187,13 @@ DSP 重构为纯音频算法改动，无 UI 交互变化，采用离线数值验
 - 修复：`src/core/lyrics.rs` 末字上限改为「真实间隔优先，异常长才收敛到前字×2」。全库 789 末字提前满色量中位 315ms→119ms，「单」368ms→76ms。
 - 验证：`cargo test` 313 passed / 2 ignored + `cargo build --release` 零警告；新增回归测试 `last_word_sweep_follows_real_interval_not_fixed_factor`。**扫色观感仍需真人在播放器确认**，离线量化只保证不再提前满色。
 
+## 八·补4、词组模型扫色 + 拖动越界修复（v3.0.2）
+
+- 词组模型：同时间戳相邻字符并成词组（`CharRun`），演唱窗口在词内字符间顺序铺开，替代逐字符判断。真实歌词缓存逐帧验证：词组起点 `filled` 恰为词组首下标，不再整词瞬间染满/领先人声一个词；分句末/行末按真实间隔收敛，异常长停顿剔除。三组回归测试：`same_timestamp_word_sweeps_across_its_chars`、`sweep_holds_through_clause_pause`、`text_before_first_tag_joins_first_tag_time`。
+- 拖动越界：歌词绘制裁剪从整个舞台收窄到歌词可视区（`lyrics_visible_rect`），拖动时播放行跑出歌词区后红色扫色被裁掉，不再压住信息头/溢出封面。回归测试 `lyrics_visible_clip_bounds_scrolled_out_playback_line`。
+- 解析缓存版本化：`lyric_source_fingerprint` 加 `LYRIC_PARSE_VERSION=2` 前缀，解析逻辑升级自动让旧缓存失效重建（已确认歌词源落盘、失效可完整重建）。回归测试 `lyric_source_fingerprint_starts_with_parse_version`。
+- 验证：`cargo fmt` + `cargo test` 318 passed / 2 ignored，release 零警告。扫色观感仍需真人在播放器确认，离线仅保证算法层面无整词染满/无越界。
+
 ## 九、免复测声明
 
-截至 2026-12-19 17:49，上表 22 项 + 第四节 5 项 + 第五节 5 项 + 第六节 4 项 + 第七节 4 项 GUI 整改，以及第八节 7 项 DSP 离线验收 + 八·补 3 项立体声采样对齐修复 + 八·补2 3 项听感重做 + 八·补3 歌词扫字真实间隔修复，均已在本机验证通过。DSP 听感与歌词扫色观感需真人确认，离线指标仅保证算法层面不过头/不提前满色。除非对应代码发生改动，后续会话**不再重复 GUI 复测或 DSP 离线验收**，直接引用本记录即可。
+截至 2026-12-19 18:36，上表 22 项 + 第四节 5 项 + 第五节 5 项 + 第六节 4 项 + 第七节 4 项 GUI 整改，以及第八节 7 项 DSP 离线验收 + 八·补 3 项立体声采样对齐修复 + 八·补2 3 项听感重做 + 八·补3 歌词扫字真实间隔修复 + 八·补4 词组模型扫色与拖动越界修复，均已在本机验证通过。DSP 听感与歌词扫色观感需真人确认，离线指标仅保证算法层面不过头/不提前满色/无整词染满/无绘制越界。除非对应代码发生改动，后续会话**不再重复 GUI 复测或 DSP 离线验收**，直接引用本记录即可。

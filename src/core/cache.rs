@@ -568,8 +568,13 @@ fn file_fingerprint(path: &Path) -> String {
     format!("{stamp}:{len}")
 }
 
-/// 歌词来源指纹：音频文件 + 所有可能的 sidecar（.lrc/.krc/.qrc）与应用内歌词。
-/// 任一来源变化都会让解析缓存失效，避免「改了外置歌词却还在用旧缓存」。
+/// 逐字歌词解析逻辑版本。改动 `parse_inline_timestamps` / 词组模型等解析行为时
+/// 必须递增，让已缓存的 `char_times` 自动失效重建——否则缓存命中会直接返回旧
+/// 时间轴，新解析逻辑对已缓存歌曲永远不生效（如行首无标签文字继承首时间戳的修复）。
+const LYRIC_PARSE_VERSION: u32 = 2;
+
+/// 歌词来源指纹：解析版本 + 音频文件 + 所有可能的 sidecar（.lrc/.krc/.qrc）与应用内歌词。
+/// 任一来源变化或解析逻辑升级都会让解析缓存失效，避免「改了外置歌词却还在用旧缓存」。
 pub fn lyric_source_fingerprint(path: &Path) -> String {
     let mut sources = vec![path.to_path_buf(), path.with_extension("lrc")];
     let krc = path.with_extension("krc");
@@ -577,11 +582,12 @@ pub fn lyric_source_fingerprint(path: &Path) -> String {
     sources.push(krc);
     sources.push(qrc);
     sources.push(crate::artifacts::dir(path).join("lyrics.lrc"));
-    sources
+    let mut parts = sources
         .iter()
         .map(|source| file_fingerprint(source))
-        .collect::<Vec<_>>()
-        .join("|")
+        .collect::<Vec<_>>();
+    parts.insert(0, LYRIC_PARSE_VERSION.to_string());
+    parts.join("|")
 }
 
 /// 读解析歌词缓存（裸 hash 路径，历史兼容）；指纹不匹配或文件损坏返回 None。
@@ -903,6 +909,21 @@ mod tests {
             read_lyric_cache_named(&root, key, "fp2"),
             None,
             "指纹变化应失效"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lyric_source_fingerprint_starts_with_parse_version() {
+        // 解析逻辑升级必须让旧缓存失效：指纹第一段是解析版本，
+        // 因此只要 LYRIC_PARSE_VERSION 递增，所有旧缓存自动作废重建。
+        let root = temp_root("lyric_fp_version");
+        let audio = root.join("song.mp3");
+        std::fs::write(&audio, b"fake").unwrap();
+        let fp = lyric_source_fingerprint(&audio);
+        assert!(
+            fp.starts_with(&format!("{LYRIC_PARSE_VERSION}|")),
+            "歌词指纹应以解析版本开头，实际 {fp}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

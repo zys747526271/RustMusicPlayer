@@ -167,6 +167,7 @@
 
 ## 变更记录
 
+- v2.2.0 — 2026-12-19：词组模型逐字扫色 + 拖动越界 + 解析缓存版本化（专项，延续 glm5.4 未完成的审查）。同时间戳相邻字符并成词组，窗口在词内顺序铺开，消除整词瞬间染满/领先一个词；真实歌词逐帧验证词组起点 filled=首下标。歌词绘制裁剪从舞台收窄到可视区，拖动时扫色不再越界压标题/溢出。指纹加 `LYRIC_PARSE_VERSION=2` 前缀，解析逻辑升级自动失效旧缓存（已确认歌词源落盘可重建）。清理 `CharRun.len` 编译警告。核实不做：KRC/QRC duration（等价于下一字起点差、词组模型已利用且原始未落盘）、rodio 50ms 延迟（tick 已用本地时钟）。318 passed / 2 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补4。
 - v2.1.0 — 2026-12-19：歌词扫字"字还没唱就扫过去"修复（专项）。真实歌词缓存逐毫秒诊断：普通字扫色准确、问题全在分句末字（「单」真实到 2871ms，旧算法按前字×1.4 在 2503ms 提前 368ms 满色）。`word_span` 末字上限从固定系数改为「真实间隔优先，异常长才收敛到前字×2」。全库 789 末字提前满色量中位 315ms→119ms，新增回归测试锁定。313 passed / 2 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补3。
 - v2.0.0 — 2026-12-19：DSP 听感重做（专项）。用户实测"低音抽吸/音乐厅电音/其他模式怪"，按主流做法修复三处根因：①AGC attack/release 方向写反→压低快恢复慢、检测 300ms、范围±6dB；②音乐厅单 comb 高反馈无阻尼→4 互质 comb + 低通阻尼 + 非等距早期反射；③低音+14dB+谐波、人声+5.5dB 过激→收敛到主流 +6dB/+3.5dB。修正两条逼迫过头的验收断言，新增 2 条防回归测试（AGC 无抽吸、混响高频衰减），混响延迟线 32768→8192 根治栈溢出。312 passed / 2 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补2。
 - v1.9.0 — 2026-12-19：DSP 音效系统重构（专项，非 12 大块批次）。新增 `src/media/dsp.rs` 基础组件（RBJ Biquad/DelayLine/EnvelopeFollower/SoftClip/StereoWidth/Limiter/EarlyReflections/Compressor/Agc）与 `src/media/fx_engine.rs` 预设引擎；8 预设统一配置表 + 统一链（HP/DC → 主体 → 动态 → AGC → Limiter -0.3dBFS）；`FxControl` 原子快照取代 `RwLock` 实现无锁参数传递，Fx/Eq/Off 天然互斥；接入 `audio.rs`/`effects.rs`。离线验收：低音 +10.54dB、环绕相关 1.000→0.360、人声 1-4k +164.7%、峰值全 ≤-0.3dBFS、AGC 响度跨度 1.33dB。308 passed / 2 ignored，release 零警告。详见 `GUI-ACCEPTANCE.md` 第八节。
