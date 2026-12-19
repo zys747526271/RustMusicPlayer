@@ -260,6 +260,8 @@ pub struct MusicApp {
     playlist_rename: Option<(usize, String)>,
     /// 主视图切换淡入进度
     view_fade: f32,
+    /// 是否已播放过首次淡入（后续切页不再重播，避免切回来闪一下）
+    view_fade_started: bool,
     last_body_view: View,
     /// 播放 / 暂停淡入淡出增益（0~1）
     fade_gain: f32,
@@ -442,6 +444,9 @@ pub struct MusicApp {
     bg_path_edit: String,
     /// 改键：Some(action) 表示正在等待用户按下新组合键（UI-125）
     rebinding: Option<crate::keymap::Action>,
+    /// 曲目「更多」浮层菜单：Some((曲目索引, 触发屏幕坐标)) 表示打开（首页/搜索页共用）
+    track_more_menu: Option<(usize, Pos2)>,
+    track_more_menu_rect: Option<Rect>,
     /// 均衡器 / 音效参数
     eq: EqSettings,
     /// 音效面板当前 Tab：false=音效预设，true=均衡器
@@ -610,6 +615,7 @@ impl MusicApp {
             edit_meta: None,
             playlist_rename: None,
             view_fade: 1.0,
+            view_fade_started: false,
             last_body_view: View::Home,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -661,6 +667,8 @@ impl MusicApp {
             lyric_settings_guard: false,
             lyric_ctx_menu: None,
             lyric_ctx_menu_rect: None,
+            track_more_menu: None,
+            track_more_menu_rect: None,
             lyric_offset_open: false,
             lyric_offset_rect: None,
             lyric_offset_guard: false,
@@ -2457,9 +2465,7 @@ impl MusicApp {
         self.config.mode = self.mode.key().to_string();
         self.config.save();
         self.reorder_queue_for_mode();
-        if self.mode == LoopMode::Shuffle {
-            self.notify("随机播放：按热度加权跳转，不连续重复");
-        }
+        self.notify(format!("播放模式：{}", self.mode.label()));
     }
 
     fn set_mode(&mut self, mode: LoopMode) {
@@ -2470,6 +2476,7 @@ impl MusicApp {
         self.config.mode = mode.key().to_string();
         self.config.save();
         self.reorder_queue_for_mode();
+        self.notify(format!("播放模式：{}", mode.label()));
     }
 
     fn set_sort(&mut self, sort: Option<Sort>) {
@@ -2566,24 +2573,24 @@ impl MusicApp {
         self.push_eq();
     }
 
-    /// 切换音效面板 Tab。均衡器与音效互斥，切换时提示用户另一侧已关闭。
+    /// 切换音效面板 Tab。只切换面板，不自动启动任何一侧：
+    /// 均衡器与音效默认都是关闭的，只有用户点了具体预设 / 打开「启用均衡器」开关才生效。
     fn set_eq_tab(&mut self, to_eq: bool) {
         if self.eq_tab_eq == to_eq {
             return;
         }
         self.eq_tab_eq = to_eq;
-        if to_eq {
-            let had_fx = self.eq.dsp_mode == DspMode::Fx;
-            self.eq.switch_to_eq();
-            if had_fx {
-                self.notify("已关闭音效，切换到均衡器（两者互斥）");
+        // 切到另一侧时若原来那侧正在生效，则关闭它（互斥），但不启动目标侧。
+        match self.eq.dsp_mode {
+            DspMode::Fx if to_eq => {
+                self.eq.switch_off();
+                self.notify("已关闭音效；均衡器默认关闭，点预设或开启开关后生效");
             }
-        } else {
-            let had_eq = self.eq.dsp_mode == DspMode::Eq;
-            self.eq.switch_to_fx(self.eq.fx);
-            if had_eq {
-                self.notify("已关闭均衡器，切换到音效（两者互斥）");
+            DspMode::Eq if !to_eq => {
+                self.eq.switch_off();
+                self.notify("已关闭均衡器；音效默认关闭，点预设后生效");
             }
+            _ => {}
         }
         self.push_eq();
     }
@@ -2827,7 +2834,14 @@ impl MusicApp {
                 self.nav_forward.clear();
             }
             self.last_body_view = body;
-            self.view_fade = 0.0;
+            // 只在首次启动时淡入一次。之后切页保持不透明：
+            // 若每次切页都把 view_fade 归零，整块内容（含猜你想听大卡）会从
+            // 透明淡入，肉眼看就是「切回来闪一下」。推荐数据已落盘，无需靠
+            // 淡入掩盖重算，内容应当稳定直出。
+            if !self.view_fade_started {
+                self.view_fade = 0.0;
+                self.view_fade_started = true;
+            }
         } else if self.view_fade < 1.0 {
             self.view_fade = (self.view_fade + dt / 0.16).min(1.0);
         }
@@ -4075,6 +4089,57 @@ impl MusicApp {
         }
     }
 
+    /// 曲目「更多」浮层菜单（首页大家都在听 / 独立搜索页共用），
+    /// 内容与列表右键菜单完全一致（复用 `track_menu_items` + `apply_track_menu_action`）。
+    fn draw_track_more_menu(&mut self, ctx: &egui::Context) {
+        let Some((index, pos)) = self.track_more_menu else {
+            self.track_more_menu_rect = None;
+            return;
+        };
+        let p = self.p();
+        let screen = ctx.viewport_rect();
+        let menu_w = 190.0_f32;
+        let estimated_h = 340.0_f32;
+        // 贴近视口右/下边缘时翻到内侧弹出。
+        let x = if pos.x + menu_w + 8.0 > screen.right() {
+            (pos.x - menu_w - 8.0).max(screen.left() + 4.0)
+        } else {
+            pos.x
+        };
+        let y = if pos.y + estimated_h + 8.0 > screen.bottom() {
+            (pos.y - estimated_h + 8.0).max(screen.top() + 4.0)
+        } else {
+            pos.y
+        };
+        let mut picked: Option<TrackMenuAction> = None;
+        let area = egui::Area::new(Id::unique("track_more_menu"))
+            .order(egui::Order::Foreground)
+            .current_pos(pos2(x, y))
+            .show(ctx, |ui| {
+                ui.set_width(menu_w);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(theme::RADIUS_CARD)
+                    .stroke(egui::Stroke::new(1.0, p.divider))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 24,
+                        spread: 0,
+                        color: theme::with_alpha(p.shadow, if self.dark() { 120 } else { 40 }),
+                    })
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        picked = self.track_menu_items(ui, index, p);
+                    });
+            });
+        self.track_more_menu_rect = Some(area.response.rect);
+        if let Some(action) = picked {
+            self.track_more_menu = None;
+            self.track_more_menu_rect = None;
+            self.apply_track_menu_action(index, action);
+        }
+    }
+
     // ------------------------------------------------------------ 绘制工具
 
     /// 画封面：有纹理用纹理（带圆角），无封面用首字渐变占位。
@@ -4098,8 +4163,15 @@ impl MusicApp {
                 let title = self.track_title(index);
                 let base = theme::cover_color(&title, self.accent);
                 let shade = theme::mix(base, Color32::from_rgb(12, 14, 18), 0.35);
-                ui.painter().rect_filled(rect, radius as f32, base);
-                theme::vertical_gradient(ui.painter(), rect, base, shade);
+                // 渐变必须贴合圆角轮廓：先前用直角网格铺满会盖掉圆角底，
+                // 让无封面占位图变成方块，与有封面的圆角不一致（搜索/播放/所有列表统一修复）。
+                theme::vertical_gradient_rounded(
+                    ui.painter(),
+                    rect,
+                    radius as f32,
+                    base,
+                    shade,
+                );
                 let initial = title.chars().next().unwrap_or('♪').to_string();
                 let size = (rect.width() * 0.34).clamp(13.0, 92.0);
                 theme::text_center(
@@ -4724,6 +4796,27 @@ impl eframe::App for MusicApp {
             }
         } else {
             self.lyric_ctx_menu_rect = None;
+        }
+
+        // 曲目「更多」浮层：点浮层外关闭（打开当帧不是 primary 点击，不会误关）。
+        if self.track_more_menu.is_some() {
+            let clicked_outside = ctx.input(|i| {
+                if !i.pointer.primary_clicked() {
+                    return false;
+                }
+                match (i.pointer.interact_pos(), self.track_more_menu_rect) {
+                    (Some(pos), Some(rect)) => !rect.contains(pos),
+                    _ => false,
+                }
+            });
+            if clicked_outside {
+                self.track_more_menu = None;
+                self.track_more_menu_rect = None;
+            } else {
+                self.draw_track_more_menu(&ctx);
+            }
+        } else {
+            self.track_more_menu_rect = None;
         }
 
         // 音量浮层（UI-123）：点浮层外关闭（打开当帧不是 primary 点击，不会误关）。

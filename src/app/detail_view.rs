@@ -55,16 +55,10 @@ impl MusicApp {
                     24.0,
                     p.text,
                 );
-                let total: Duration = self
-                    .visible
-                    .iter()
-                    .filter_map(|&i| self.tracks.get(i))
-                    .map(|t| t.duration)
-                    .sum();
                 ui.painter().text(
                     pos2(tx, head.top() + 88.0),
                     egui::Align2::LEFT_TOP,
-                    format!("{} 首 · {}", self.visible.len(), human_duration(total)),
+                    format!("{} 首", self.visible.len()),
                     egui::FontId::proportional(11.5),
                     p.text_dim,
                 );
@@ -74,9 +68,11 @@ impl MusicApp {
                 ui.horizontal(|ui| {
                     let play_btn =
                         widgets::button(ui, "播放全部", widgets::ButtonKind::Primary, p, accent);
-                    if play_btn && let Some(&first) = self.visible.first() {
-                        self.build_queue(Some(first));
-                        self.start_track(first);
+                    if play_btn {
+                        // 详情页 collection 是 All（整库浏览），build_queue 会把 All 当单曲集合、
+                        // 只注入一首。这里直接整份列表入队，保证队列完整、播完能接着下一首。
+                        let order = self.visible.clone();
+                        self.play_indices_all(&order);
                     }
                     ui.add_space(10.0);
                     let selected = if self.detail_sort_hot { 1 } else { 0 };

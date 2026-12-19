@@ -453,11 +453,7 @@ impl MusicApp {
 
         if layout.show_mode {
             let mode = self.mode;
-            let mode_color = if mode == LoopMode::List {
-                p.text_muted
-            } else {
-                accent
-            };
+            // 播放模式图标保持统一颜色，不随模式切换点亮。
             let mode_response = ui
                 .interact(
                     Rect::from_center_size(
@@ -480,7 +476,7 @@ impl MusicApp {
                 if mode_response.hovered() {
                     p.text
                 } else {
-                    mode_color
+                    p.text_muted
                 },
             );
             if mode_response.clicked() {
@@ -607,27 +603,36 @@ impl MusicApp {
             self.queue_toggle_guard = true;
         }
 
-        // 均衡器：音量条与队列之间的红框位置，复用播放页的均衡器浮层
+        // 音效：音量条与队列之间，复用同一套浮层（音效预设 + 均衡器双 Tab）。
+        // 图标右下角用 Off/On 角标表示当前是否真的有音效在生效；开启才点亮。
         let eq = Rect::from_center_size(pos2(rect.right() - 66.0, cy), Vec2::splat(36.0));
         let eq_response = ui
             .interact(eq, Id::unique("bar_eq"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("均衡器");
+            .on_hover_text("音效");
         if eq_response.hovered() || self.eq_open {
             ui.painter()
                 .rect_filled(eq, theme::RADIUS_SM, p.hover_wash());
         }
+        let fx_on = self.eq.dsp_mode != DspMode::Off;
         icons::paint(
             ui.painter(),
             Rect::from_center_size(eq.center(), Vec2::splat(26.0)),
             Icon::Equalizer,
-            if self.eq_open {
+            if fx_on {
                 accent
             } else if eq_response.hovered() {
                 p.text
             } else {
                 p.text_muted
             },
+        );
+        ui.painter().text(
+            pos2(eq.right() - 1.0, eq.bottom() - 1.0),
+            egui::Align2::RIGHT_BOTTOM,
+            if fx_on { "On" } else { "Off" },
+            FontId::proportional(8.0),
+            if fx_on { accent } else { p.text_dim },
         );
         if eq_response.clicked() {
             self.eq_open = !self.eq_open;

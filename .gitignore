@@ -6,6 +6,8 @@
 /data/library.toml
 /data/artwork/
 /data/trash/
+/data/cache/
+/data/*.bak
 /music/
 
 # 开发与调试产物

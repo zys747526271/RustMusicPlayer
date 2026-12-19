@@ -42,49 +42,48 @@ impl MusicApp {
                     ui.label(theme::heading(self.collection_title(), 23.0, p.text));
                 });
                 ui.add_space(3.0);
-                let total: Duration = self
-                    .visible
-                    .iter()
-                    .filter_map(|&index| self.tracks.get(index))
-                    .map(|track| track.duration)
-                    .sum();
                 let subtitle = if self.visible.is_empty() {
                     "还没有曲目".to_string()
                 } else {
-                    format!("{} 首 · {}", self.visible.len(), human_duration(total))
+                    format!("{} 首", self.visible.len())
                 };
                 ui.label(theme::rich(subtitle, 11.6, p.text_dim));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::icon_button(
-                    ui,
-                    Icon::Folder,
-                    32.0,
-                    17.0,
-                    p.text_muted,
-                    p.card_hover,
-                    "打开音乐文件夹",
-                ) {
-                    self.open_music_folder();
+                // 曲库管理三件套（文件夹 / 导入 / 重扫）只在音乐库页出现；
+                // 最近播放 / 我的喜欢 / 自建歌单等集合页不显示这些整库级操作。
+                let show_library_tools = self.collection == Collection::All && self.detail.is_none();
+                if show_library_tools {
+                    if widgets::icon_button(
+                        ui,
+                        Icon::Folder,
+                        32.0,
+                        17.0,
+                        p.text_muted,
+                        p.card_hover,
+                        "打开音乐文件夹",
+                    ) {
+                        self.open_music_folder();
+                    }
+                    ui.add_space(2.0);
+                    if widgets::icon_button(
+                        ui,
+                        Icon::Import,
+                        32.0,
+                        17.0,
+                        if self.import_open {
+                            accent
+                        } else {
+                            p.text_muted
+                        },
+                        p.card_hover,
+                        "导入音乐",
+                    ) {
+                        self.import_open = !self.import_open;
+                        self.import_path = String::new();
+                    }
+                    ui.add_space(2.0);
                 }
-                ui.add_space(2.0);
-                if widgets::icon_button(
-                    ui,
-                    Icon::Import,
-                    32.0,
-                    17.0,
-                    if self.import_open {
-                        accent
-                    } else {
-                        p.text_muted
-                    },
-                    p.card_hover,
-                    "导入音乐",
-                ) {
-                    self.import_open = !self.import_open;
-                    self.import_path = String::new();
-                }
-                ui.add_space(2.0);
                 let selected = if self.view_mode == ViewMode::List {
                     0
                 } else {
@@ -104,17 +103,19 @@ impl MusicApp {
                         ViewMode::Grid
                     });
                 }
-                ui.add_space(2.0);
-                if widgets::icon_button(
-                    ui,
-                    Icon::Refresh,
-                    32.0,
-                    17.0,
-                    p.text_muted,
-                    p.card_hover,
-                    "重新扫描曲库",
-                ) {
-                    self.rescan();
+                if show_library_tools {
+                    ui.add_space(2.0);
+                    if widgets::icon_button(
+                        ui,
+                        Icon::Refresh,
+                        32.0,
+                        17.0,
+                        p.text_muted,
+                        p.card_hover,
+                        "重新扫描曲库",
+                    ) {
+                        self.rescan();
+                    }
                 }
                 // 歌手/专辑详情页：最新（添加顺序）/ 最热（收听次数）切换（UI-122）
                 if self.detail.is_some() {
@@ -1159,6 +1160,161 @@ impl MusicApp {
                 vec![index]
             };
             self.request_delete(indices);
+        }
+    }
+
+    /// 曲目菜单项（纯绘制）：右键菜单与「更多」浮层共用，返回用户选中的动作。
+    /// 只读 self，不执行任何动作，动作由 `apply_track_menu_action` 统一执行。
+    pub(super) fn track_menu_items(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        p: Palette,
+    ) -> Option<TrackMenuAction> {
+        let playlists: Vec<(usize, String, usize)> = self
+            .store
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, list)| (i, list.name.clone(), list.tracks.len()))
+            .collect();
+        let is_fav = self.is_favorite(index);
+        let in_playlist = matches!(self.collection, Collection::Playlist(_));
+        let select_mode = self.select_mode;
+        let mut action: Option<TrackMenuAction> = None;
+        ui.set_min_width(190.0);
+        if ui.button("播放").clicked() {
+            action = Some(TrackMenuAction::Play);
+            ui.close();
+        }
+        if ui.button("下一首播放").clicked() {
+            action = Some(TrackMenuAction::PlayNext);
+            ui.close();
+        }
+        if ui
+            .button(if is_fav {
+                "取消喜欢"
+            } else {
+                "加入我的喜欢"
+            })
+            .clicked()
+        {
+            action = Some(TrackMenuAction::ToggleFav);
+            ui.close();
+        }
+        if ui.button("查看歌手").clicked() {
+            action = Some(TrackMenuAction::ViewArtist);
+            ui.close();
+        }
+        if ui.button("查看专辑").clicked() {
+            action = Some(TrackMenuAction::ViewAlbum);
+            ui.close();
+        }
+        if ui.button("编辑歌曲信息…").clicked() {
+            action = Some(TrackMenuAction::EditMeta);
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("加入歌单", |ui| {
+            ui.set_min_width(170.0);
+            if ui.button("＋ 新建歌单并加入").clicked() {
+                action = Some(TrackMenuAction::NewPlaylist);
+                ui.close();
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("context_playlists")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if playlists.is_empty() {
+                        ui.label(theme::rich("还没有歌单", 10.5, p.text_dim));
+                    }
+                    for (playlist, name, count) in &playlists {
+                        let label = format!("{name}   ({count})");
+                        if ui.button(label).clicked() {
+                            action = Some(TrackMenuAction::AddTo(*playlist));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+        if ui.button("在线匹配…").clicked() {
+            action = Some(TrackMenuAction::Match);
+            ui.close();
+        }
+        if ui.button("清除此歌歌词").clicked() {
+            action = Some(TrackMenuAction::ClearLyrics);
+            ui.close();
+        }
+        ui.separator();
+        if in_playlist {
+            if ui.button("从此歌单移除").clicked() {
+                action = Some(TrackMenuAction::Remove);
+                ui.close();
+            }
+        } else if !select_mode && ui.button("从曲库移除").clicked() {
+            action = Some(TrackMenuAction::Remove);
+            ui.close();
+        }
+        if select_mode {
+            let count = self.selection.len().max(1);
+            if ui.button(format!("删除选中的 {count} 首")).clicked() {
+                action = Some(TrackMenuAction::Remove);
+                ui.close();
+            }
+        }
+        action
+    }
+
+    /// 执行曲目菜单动作（列表行 / 首页 / 搜索页共用）。
+    pub(super) fn apply_track_menu_action(&mut self, index: usize, action: TrackMenuAction) {
+        match action {
+            TrackMenuAction::Play => self.play_index_with(index, true),
+            TrackMenuAction::PlayNext => self.play_next(index),
+            TrackMenuAction::ToggleFav => self.toggle_favorite(index),
+            TrackMenuAction::ViewArtist => {
+                let name = self.track_artist(index);
+                self.queue_detail(DetailKind::Artist, &name);
+            }
+            TrackMenuAction::ViewAlbum => {
+                let name = self.tracks[index].album.clone();
+                self.queue_detail(DetailKind::Album, &name);
+            }
+            TrackMenuAction::EditMeta => self.open_meta_edit(index),
+            TrackMenuAction::AddTo(playlist) => self.add_to_playlist(index, playlist),
+            TrackMenuAction::NewPlaylist => self.create_playlist_from_track(index),
+            TrackMenuAction::Match => self.open_match_picker(index),
+            TrackMenuAction::ClearLyrics => self.clear_track_lyrics(index),
+            TrackMenuAction::Remove => {
+                let indices: Vec<usize> = if self.select_mode && !self.selection.is_empty() {
+                    self.selection.iter().copied().collect()
+                } else {
+                    vec![index]
+                };
+                self.request_delete(indices);
+            }
+        }
+    }
+
+    /// 右键菜单包装：在 `response` 上弹出，选中动作后执行。
+    pub(super) fn show_track_context_menu(
+        &mut self,
+        response: egui::Response,
+        index: usize,
+        p: Palette,
+    ) {
+        let action = {
+            let mut picked = None;
+            response.context_menu(|ui| {
+                if let Some(action) = self.track_menu_items(ui, index, p) {
+                    picked = Some(action);
+                    ui.close();
+                }
+            });
+            picked
+        };
+        if let Some(action) = action {
+            self.apply_track_menu_action(index, action);
         }
     }
 

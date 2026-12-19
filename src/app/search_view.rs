@@ -199,15 +199,16 @@ impl MusicApp {
         }
         let show_lyric = search::is_lyric_intent(&self.home_search, metadata_exact, lyric_hits);
 
-        // ---- 列布局：表头与数据行共用，保证严格对齐、填满宽度 ----
+        // ---- 列布局：表头与数据行共用，保证严格对齐 ----
+        // 去掉序号列，封面顶到左侧；歌名 / 歌手 / 专辑 / 时长整体收紧，不再铺满整宽。
         let cover_size = 44.0;
-        let cover_off = 36.0;
-        let name_off = cover_off + cover_size + 14.0; // 94
-        let duration_w = 52.0;
-        let album_w = 180.0;
-        let duration_off = width - duration_w - 10.0;
-        let album_off = duration_off - album_w - 18.0;
-        let name_w = (album_off - name_off - 12.0).max(140.0);
+        let cover_off = 10.0;
+        let name_off = cover_off + cover_size + 14.0; // 68
+        let duration_w = 44.0;
+        let album_w = 150.0;
+        let name_w = 300.0_f32.min((width - name_off - album_w - duration_w - 40.0).max(140.0));
+        let album_off = name_off + name_w + 20.0;
+        let duration_off = album_off + album_w + 20.0;
 
         // 表头
         let (hdr, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
@@ -275,47 +276,41 @@ impl MusicApp {
                     };
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                    let hovered = response.hovered();
-                    if hovered {
+                    if response.hovered() {
                         ui.painter()
                             .rect_filled(rect, theme::RADIUS_SM, p.card_hover);
                     }
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    // 整行不显示点击手势：只有封面是 PointingHand，其余区域双击才播。
+                    self.show_track_context_menu(response.clone(), index, p);
 
-                    // 序号（hover 时变为红色播放按钮）
-                    let seq_center = pos2(rect.left() + 18.0, rect.center().y);
-                    let seq_hit = Rect::from_center_size(seq_center, Vec2::splat(30.0));
-                    let play = ui
-                        .interact(seq_hit, ui.scope_id().with(("s_play", row)), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if hovered {
-                        ui.painter().circle_filled(seq_center, 14.0, accent);
-                        icons::paint(
-                            ui.painter(),
-                            Rect::from_center_size(seq_center, Vec2::splat(13.0)),
-                            Icon::Play,
-                            Color32::WHITE,
-                        );
-                    } else {
-                        theme::text_center(
-                            ui.painter(),
-                            ui,
-                            seq_hit,
-                            &format!("{:02}", row + 1),
-                            11.0,
-                            p.text_dim,
-                        );
-                    }
-                    if play.clicked() {
-                        self.play_single_immediate(index);
-                    }
-
-                    // 圆角封面
+                    // 封面：hover 加灰影 + 中央播放按钮，点封面立即播放（与首页一致）。
                     let cover = Rect::from_min_size(
                         pos2(rect.left() + cover_off, rect.center().y - cover_size / 2.0),
                         Vec2::splat(cover_size),
                     );
+                    let cover_response = ui
+                        .interact(
+                            cover,
+                            ui.scope_id().with(("s_cover_play", row)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
                     self.draw_cover(ui, cover, index, 8);
+                    if cover_response.hovered() {
+                        ui.painter()
+                            .rect_filled(cover, 8.0, theme::with_alpha(Color32::BLACK, 110));
+                        ui.painter()
+                            .circle_filled(cover.center(), 15.0, theme::with_alpha(accent, 230));
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(cover.center(), Vec2::splat(14.0)),
+                            Icon::Play,
+                            Color32::WHITE,
+                        );
+                    }
+                    if cover_response.clicked() {
+                        self.play_single_immediate(index);
+                    }
 
                     // 歌名
                     let name_rect = Rect::from_min_size(
@@ -430,7 +425,8 @@ impl MusicApp {
                         p.text_dim,
                     );
 
-                    if response.double_clicked() {
+                    // 整行双击才播放；封面单击已播放，避免同一处双击重复触发。
+                    if !cover_response.hovered() && response.double_clicked() {
                         self.play_single_immediate(index);
                     }
                 }

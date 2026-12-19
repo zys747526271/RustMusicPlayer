@@ -241,11 +241,7 @@ impl MusicApp {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(theme::rich(
-                        format!(
-                            "当前 {} 首 · {}",
-                            self.tracks.len(),
-                            human_duration(self.tracks.iter().map(|track| track.duration).sum())
-                        ),
+                        format!("当前 {} 首", self.tracks.len()),
                         10.8,
                         p.text_dim,
                     ));

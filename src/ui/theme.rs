@@ -650,6 +650,56 @@ pub fn horizontal_gradient_rounded(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// 带圆角的垂直渐变填充：渐变本身严格贴合圆角轮廓。
+/// 占位封面必须用它而不是 [`vertical_gradient`]——后者用直角网格铺满矩形，
+/// 会盖掉先画好的圆角底，让「无封面」的占位图变成方块，与有封面的圆角不一致。
+/// 实现与 [`horizontal_gradient_rounded`] 相同，只是顶点色按 y 在 top→bottom 间插值。
+pub fn vertical_gradient_rounded(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    top: Color32,
+    bottom: Color32,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let center = rect.center();
+    let mut mesh = egui::epaint::Mesh::default();
+    // 扇心（色取垂直中点）
+    mesh.colored_vertex(center, mix(top, bottom, 0.5));
+    let color_at = |y: f32| -> Color32 {
+        let t = if rect.height() > 0.0 {
+            ((y - rect.top()) / rect.height()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        mix(top, bottom, t)
+    };
+    // 圆角矩形轮廓：每个角以圆心按 0→90° 采样 5 个点，顺时针。
+    let corners = [
+        (rect.right() - r, rect.top() + r, -90.0_f32, 0.0_f32),
+        (rect.right() - r, rect.bottom() - r, 0.0, 90.0),
+        (rect.left() + r, rect.bottom() - r, 90.0, 180.0),
+        (rect.left() + r, rect.top() + r, 180.0, 270.0),
+    ];
+    const SEG: usize = 5;
+    let mut rim: Vec<(egui::Pos2, Color32)> = Vec::with_capacity(corners.len() * SEG);
+    for (cx, cy, a0, a1) in corners {
+        for s in 0..SEG {
+            let a = (a0 + (a1 - a0) * (s as f32 / (SEG - 1) as f32)).to_radians();
+            let pt = pos2(cx + r * a.cos(), cy + r * a.sin());
+            rim.push((pt, color_at(pt.y)));
+        }
+    }
+    let n = rim.len();
+    for (pt, color) in rim {
+        mesh.colored_vertex(pt, color);
+    }
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// 平滑的径向渐变（三角扇 + 顶点色插值）。
 /// 单位圆方向表（cos, sin），按段数缓存。极光与光晕每帧都要建网格，
 /// 角度是固定的，预计算后省掉每帧几百次 sin/cos 调用。

@@ -21,19 +21,6 @@ pub(crate) fn format_time(duration: Duration) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-pub(crate) fn human_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    if hours > 0 {
-        format!("{hours} 小时 {minutes} 分钟")
-    } else if minutes > 0 {
-        format!("{minutes} 分钟")
-    } else {
-        format!("{seconds} 秒")
-    }
-}
-
 pub(crate) fn logging_dir() -> PathBuf {
     paths::app_root().join("logs")
 }

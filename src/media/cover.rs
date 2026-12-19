@@ -106,6 +106,30 @@ pub struct DominantColors {
     pub edges: [Color32; 4],
 }
 
+/// 封面取色的落盘快照。egui 的 Color32 不直接带 serde，这里用 RGBA 数组中转。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct CoverColorSnapshot {
+    colors: [[u8; 4]; 3],
+    edges: [[u8; 4]; 4],
+}
+
+impl CoverColorSnapshot {
+    fn from(colors: DominantColors) -> Self {
+        let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()];
+        Self {
+            colors: colors.colors.map(rgba),
+            edges: colors.edges.map(rgba),
+        }
+    }
+
+    fn into_colors(self) -> DominantColors {
+        DominantColors {
+            colors: self.colors.map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
+            edges: self.edges.map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
+        }
+    }
+}
+
 /// 适配明暗主题后的实际用色。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeColors {
@@ -212,7 +236,15 @@ pub fn dominant_colors(bytes: &[u8]) -> Option<DominantColors> {
     if candidates.is_empty() {
         return None;
     }
-    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // 必须给得分相同的桶一个确定性次序：buckets 是每次新建的 HashMap，
+    // values() 迭代顺序随随机种子变化。切页导致颜色缓存被淘汰后重算时，
+    // 若只看得分，同分桶的先后会漂移、主色跳变，猜你想听大卡就会「闪一下」。
+    // 以颜色本身作次级键，保证同一张图永远得到同一组主色。
+    let color_key = |c: Color32| ((c.r() as u32) << 16) | ((c.g() as u32) << 8) | c.b() as u32;
+    candidates.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| color_key(b.1).cmp(&color_key(a.1)))
+    });
 
     // 选主色时优先拉开色相，避免三个桶其实是同一片颜色
     let mut picked: Vec<Color32> = vec![candidates[0].1];
@@ -419,12 +451,27 @@ impl CoverCache {
         Some(scaled)
     }
 
-    /// 取得封面取色结果（供极光 / 光晕）。无封面时返回 None。
+    /// 取得封面取色结果（供极光 / 光晕 / 猜你想听大卡渐变）。
+    /// 三级命中：内存 → 落盘快照 → 从封面字节重算。
+    /// 取色只依赖封面字节、结果恒定，落盘后切页 / 重启都直接读盘，
+    /// 不再反复解码大图，也避免内存缓存被淘汰后主色跳变导致大卡闪一下。
     pub fn colors_for(&mut self, path: &Path, bytes: Option<&[u8]>) -> Option<DominantColors> {
         if let Some(colors) = self.colors.get(path) {
             return Some(*colors);
         }
+        // 落盘快照：按曲目 art_key 命名，与曲库路径解耦。
+        let art_key = crate::artifacts::key(path);
+        let snapshot_path = crate::cache::cover_color_path(&crate::cache::root(), &art_key);
+        if let Some(snapshot) =
+            crate::cache::read_snapshot::<CoverColorSnapshot>(&snapshot_path)
+        {
+            let colors = snapshot.into_colors();
+            self.colors.insert(path.to_path_buf(), colors);
+            return Some(colors);
+        }
+        // 快照缺失（首次 / 换封面）才从字节重算，并立即落盘。
         let colors = dominant_colors(bytes?)?;
+        crate::cache::write_snapshot(&snapshot_path, &CoverColorSnapshot::from(colors));
         self.colors.insert(path.to_path_buf(), colors);
         Some(colors)
     }
@@ -435,12 +482,13 @@ impl CoverCache {
         self.inline.clear();
         self.colors.remove(path);
         self.insertion_order.retain(|(p, _)| p != path);
-        // 同步删除派生缓存里已落盘的三档，避免旧图被重新读回。
+        // 同步删除派生缓存里已落盘的三档 + 取色快照，避免旧图 / 旧色被重新读回。
         let root = crate::cache::root();
         let art_key = crate::artifacts::key(path);
         for tier in crate::cache::COVER_TIERS {
             let _ = std::fs::remove_file(crate::cache::cover_tier_path(&root, tier, &art_key));
         }
+        let _ = std::fs::remove_file(crate::cache::cover_color_path(&root, &art_key));
     }
 
     fn evict_if_needed(&mut self) {
@@ -561,6 +609,38 @@ mod tests {
         let colors = dominant_colors(&bytes).expect("应能提取主色");
         assert!(colors.colors[0].r() > 120, "红色分量应保留");
         assert!(colors.colors[0].g() < 120, "绿蓝分量应偏低");
+    }
+
+    #[test]
+    fn dominant_colors_is_deterministic_across_calls() {
+        // 多块等面积、得分相同的色块：若同分桶的先后依赖 HashMap 随机迭代序，
+        // 主色会在重算时跳变，猜你想听大卡切页返回就会闪一下。
+        let bytes = png_with(60, 60, |x, y| match (x / 20, y / 20) {
+            (0, _) => [220, 40, 40, 255],
+            (1, _) => [40, 220, 40, 255],
+            _ => [40, 40, 220, 255],
+        });
+        let first = dominant_colors(&bytes).expect("应能提取主色");
+        for _ in 0..32 {
+            let again = dominant_colors(&bytes).expect("应能提取主色");
+            assert_eq!(first, again, "同一张图反复取色必须稳定，否则切页会闪色");
+        }
+    }
+
+    #[test]
+    fn cover_color_snapshot_roundtrip() {
+        // 落盘快照往返必须无损，否则读盘后的大卡渐变会和首次取色不一致。
+        let bytes = png_with(64, 64, |x, y| match (x / 16, y / 16) {
+            (0, _) => [210, 50, 60, 255],
+            (1, _) => [50, 190, 70, 255],
+            (2, _) => [60, 70, 210, 255],
+            _ => [200, 190, 50, 255],
+        });
+        let original = dominant_colors(&bytes).expect("应能提取主色");
+        let snapshot = CoverColorSnapshot::from(original);
+        let json = serde_json::to_string(&snapshot).expect("快照应能序列化");
+        let decoded: CoverColorSnapshot = serde_json::from_str(&json).expect("快照应能反序列化");
+        assert_eq!(original, decoded.into_colors(), "落盘往返取色必须无损");
     }
 
     #[test]

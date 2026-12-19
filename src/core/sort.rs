@@ -33,7 +33,8 @@ impl SortKey {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Title => "标题",
+            // 列表列名统一叫「歌曲」，更符合点歌场景的直觉；排序 key 仍是 title，配置不变。
+            Self::Title => "歌曲",
             Self::Artist => "艺术家",
             Self::Album => "专辑",
         }

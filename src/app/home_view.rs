@@ -161,13 +161,8 @@ impl MusicApp {
             egui::StrokeKind::Inside,
         );
 
-        if response.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                theme::RADIUS_CARD,
-                theme::with_alpha(Color32::WHITE, 16),
-            );
-        }
+        // 猜你想听大卡不再做悬停高亮：整卡覆盖一层白色会在重绘时闪一下，直接去掉。
+        // 交互仍由左下角播放按钮 + 点卡片本体进入二级页承担。
 
         // 模块标签：卡内显式标注「猜你想听」（对照 QQ 音乐大卡的模块名）。
         let tag = Rect::from_min_size(
@@ -285,9 +280,7 @@ impl MusicApp {
         let anchor = indices.first().copied();
         let response = ui
             .interact(rect, ui.scope_id().with(id), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("进入「{title}」"));
-        let hovered = response.hovered();
+            .on_hover_cursor(CursorIcon::PointingHand);
         let mut play_clicked = false;
 
         if let Some(index) = anchor {
@@ -352,14 +345,7 @@ impl MusicApp {
             }
         }
 
-        if hovered {
-            ui.painter().rect_stroke(
-                rect,
-                theme::RADIUS_CARD,
-                egui::Stroke::new(1.0, accent),
-                egui::StrokeKind::Inside,
-            );
-        }
+        // 悬停不再加描边（原先强调色描边视觉突兀）；进入二级页仅由点击卡片本体承担。
         // 底部标题条：模块名 + 副标题，整体右移给左下角播放按钮让位。
         let text_x = rect.left() + 60.0;
         let text_w = (rect.width() - 68.0).max(30.0);
@@ -453,28 +439,121 @@ impl MusicApp {
                 ),
                 vec2(cell_w, row_h),
             );
-            let response = ui
-                .interact(
-                    cell,
-                    ui.scope_id().with(("home_most", slot)),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter()
-                    .rect_filled(cell, theme::RADIUS_CTRL, p.card_hover);
-            }
-            // 封面：正方形，垂直居中于 cell；圆角与全局卡片体系统一。
+            // 整行可点（双击播放）+ 右键弹出与列表一致的曲目菜单。
+            // 封面 / 歌手名 / 收藏 / 更多 是叠在行上的独立 interact 控件，
+            // 它们的点击会被最上层捕获，不会误触这里的双击。
+            let row_response = ui.interact(
+                cell,
+                ui.scope_id().with(("home_most", slot)),
+                Sense::click(),
+            );
+            self.show_track_context_menu(row_response.clone(), index, p);
+
+            // 封面：正方形，垂直居中于 cell；hover 加灰影 + 中央播放按钮，仅此处可点播放。
             let cover_top = cell.top() + (row_h - cover_side) / 2.0;
             let cover =
                 Rect::from_min_size(pos2(cell.left() + 4.0, cover_top), Vec2::splat(cover_side));
+            let cover_response = ui
+                .interact(
+                    cover,
+                    ui.scope_id().with(("home_most_cover", slot)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
             self.draw_cover(ui, cover, index, 8);
-            // 文字：对标 QQ 音乐——歌名顶边与封面顶边齐平，歌手紧随其下。
-            // text_in 为 LEFT_CENTER（文字在 rect 内垂直居中），故按字号反推 rect：
-            // 歌名 rect 中心落在 cover_top + 字号/2，使视觉顶边贴齐封面顶边；
-            // 歌手字号稍小，紧接在歌名下方。
+            // 与歌单列表完全一致的播放图标：hover 或当前曲常驻深色罩 + 白色
+            // Play/Pause（按播放状态切换），不再用今日推荐那种彩色圆底 Play。
+            let is_current = self.current == Some(index);
+            let cover_hovered = ui.rect_contains_pointer(cover);
+            if cover_hovered || is_current {
+                let wash = if cover_hovered { 150 } else { 90 };
+                ui.painter().rect_filled(
+                    cover,
+                    8.0,
+                    theme::with_alpha(Color32::from_rgb(12, 14, 20), wash),
+                );
+                let paused = !(is_current && self.playing());
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(cover.center(), Vec2::splat(17.0)),
+                    if paused { Icon::Play } else { Icon::Pause },
+                    Color32::WHITE,
+                );
+            }
+            if cover_response.clicked() {
+                // 与歌单一致：当前曲点封面切播放/暂停，其它曲用这 9 首整份入队并从它开播。
+                if is_current {
+                    self.toggle_play();
+                } else {
+                    self.play_queue_from(&indices, index);
+                }
+            }
+            // 整行双击也能播放（封面到更多按钮的整个范围）；封面单击已播，
+            // 这里排除封面区域避免同一处双击重复入队。
+            if !cover_hovered && row_response.double_clicked() {
+                self.play_queue_from(&indices, index);
+            }
+
+            // 右侧操作按钮：收藏 / 更多都只在鼠标触碰该行时显示，移开即隐藏，
+            // 不管收没收藏都不常驻。
+            let more = Rect::from_center_size(
+                pos2(cell.right() - 16.0, cell.center().y),
+                Vec2::splat(26.0),
+            );
+            let heart = Rect::from_center_size(
+                pos2(cell.right() - 46.0, cell.center().y),
+                Vec2::splat(26.0),
+            );
+            let is_fav = self.is_favorite(index);
+            // 喜欢 / 更多只在鼠标触碰该行时出现：已收藏也不常驻。
+            // 必须用几何命中而非 row_response.hovered()：egui 中鼠标落在子交互控件
+            // （收藏 / 更多 / 封面）上时，只有子控件算 hovered，整行会被排除，
+            // 原先一移到按钮上整行 hover 变 false、按钮随即隐藏导致点不到。
+            let row_hovered = ui.rect_contains_pointer(cell);
+            let show_actions = row_hovered;
+            if show_actions {
+                if is_fav {
+                    ui.painter().rect_filled(
+                        heart,
+                        theme::RADIUS_SM,
+                        theme::with_alpha(p.card_hover, 210),
+                    );
+                }
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(heart.center(), Vec2::splat(15.0)),
+                    if is_fav {
+                        Icon::HeartFilled
+                    } else {
+                        Icon::Heart
+                    },
+                    if is_fav { accent } else { p.text_dim },
+                );
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(more.center(), Vec2::splat(15.0)),
+                    Icon::More,
+                    p.text_dim,
+                );
+            }
+            let heart_response = ui
+                .interact(heart, ui.scope_id().with(("home_most_fav", slot)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if is_fav { "取消喜欢" } else { "喜欢" });
+            if show_actions && heart_response.clicked() {
+                self.toggle_favorite(index);
+            }
+            let more_response = ui
+                .interact(more, ui.scope_id().with(("home_most_more", slot)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("更多操作");
+            if show_actions && more_response.clicked() {
+                self.track_more_menu = Some((index, more.left_bottom()));
+            }
+
+            // 文字：歌名顶边与封面顶边齐平，歌手紧随其下；仅歌手名可点跳详情。
             let tx = cell.left() + text_x;
-            let tw = (cell.width() - text_x - 8.0).max(30.0);
+            let tw = (cell.width() - text_x - 60.0).max(30.0);
             let title_size = 15.0;
             let artist_size = 12.0;
             theme::text_in(
@@ -489,20 +568,29 @@ impl MusicApp {
                     p.text
                 },
             );
+            let artist = self.track_artist(index);
+            let artist_rect = Rect::from_min_size(
+                pos2(tx, cover_top + title_size + 3.0),
+                vec2(tw.min(artist.chars().count() as f32 * (artist_size + 1.0)), artist_size + 4.0),
+            );
             theme::text_in(
                 ui.painter(),
                 ui,
-                Rect::from_min_size(
-                    pos2(tx, cover_top + title_size + 3.0),
-                    vec2(tw, artist_size + 4.0),
-                ),
-                &self.track_artist(index),
+                artist_rect,
+                &artist,
                 artist_size,
                 p.text_dim,
             );
-            if response.clicked() {
-                // 点任意一首：用当前这 9 首整体替换播放队列，并从所点曲目开始播。
-                self.play_queue_from(&indices, index);
+            let artist_response = ui
+                .interact(
+                    artist_rect,
+                    ui.scope_id().with(("home_most_artist", slot)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("查看歌手");
+            if artist_response.clicked() {
+                self.queue_detail(DetailKind::Artist, &artist);
             }
         }
     }

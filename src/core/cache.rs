@@ -78,6 +78,13 @@ pub fn lyrics_cache_path_named(root: &Path, name: &str) -> PathBuf {
     root.join("lyrics").join(format!("{name}.json"))
 }
 
+/// 封面取色快照路径：`<root>/cover_colors/<key>.json`。
+/// 取色（主色 + 四边色）只依赖封面字节，重算结果恒定；落盘后切页 / 重启
+/// 都直接读盘，不再从图片重新解码，避免猜你想听大卡渐变闪一下。
+pub fn cover_color_path(root: &Path, key: &str) -> PathBuf {
+    root.join("cover_colors").join(format!("{key}.json"))
+}
+
 /// 推荐结果快照路径。
 pub fn recommend_path(root: &Path) -> PathBuf {
     root.join("recommend.json")

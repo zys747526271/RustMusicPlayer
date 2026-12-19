@@ -375,6 +375,22 @@ pub(crate) struct BatchState {
     pub(crate) label: String,
 }
 
+/// 曲目右键 / 更多按钮菜单选中的动作（列表行、首页大家都在听、独立搜索页共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackMenuAction {
+    Play,
+    PlayNext,
+    ToggleFav,
+    ViewArtist,
+    ViewAlbum,
+    EditMeta,
+    AddTo(usize),
+    NewPlaylist,
+    Match,
+    ClearLyrics,
+    Remove,
+}
+
 /// 需要进行破坏性确认的操作
 // Delete* 前缀表达「破坏性操作」这一共同语义，保留比缩写更直观。
 #[allow(clippy::enum_variant_names)]
