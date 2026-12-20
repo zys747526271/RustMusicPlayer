@@ -106,9 +106,14 @@ impl MusicApp {
                         // 信息与歌词统一为一次搜索；首次开窗不自动搜索，点任意源才按需拉取。
                         let source_labels: Vec<&str> =
                             online::Source::ALL.iter().map(|s| s.label()).collect();
-                        if let Some(i) =
-                            widgets::segmented_apple(ui, &source_labels, source_idx, p, accent)
-                        {
+                        if let Some(i) = widgets::segmented_apple(
+                            ui,
+                            "match_source",
+                            &source_labels,
+                            source_idx,
+                            p,
+                            accent,
+                        ) {
                             switch_source = Some(i);
                         }
                         ui.add_space(8.0);

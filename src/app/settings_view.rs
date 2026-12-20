@@ -44,9 +44,14 @@ impl MusicApp {
             self.settings_tab = 0;
         }
         // Apple 分段控件（公共实现）：选中段浮起，切换更直观。
-        if let Some(index) =
-            widgets::segmented_apple(ui, &TABS, self.settings_tab, p, self.accent())
-        {
+        if let Some(index) = widgets::segmented_apple(
+            ui,
+            "settings_tabs",
+            &TABS,
+            self.settings_tab,
+            p,
+            self.accent(),
+        ) {
             // 离开缓存页（tab 6）时销毁明细快照，避免残留与陈旧数据。
             if self.settings_tab == 6 && index != 6 {
                 self.drop_cache_detail();
@@ -915,7 +920,8 @@ impl MusicApp {
 
             // 双 Tab：音效 / 均衡器，二者互斥（Apple 分段控件，公共实现）。
             let cur = if self.eq_tab_eq { 1 } else { 0 };
-            if let Some(i) = widgets::segmented_apple(ui, &["音效", "均衡器"], cur, p, accent)
+            if let Some(i) =
+                widgets::segmented_apple(ui, "fx_tabs", &["音效", "均衡器"], cur, p, accent)
             {
                 self.set_eq_tab(i == 1);
             }

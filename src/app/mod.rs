@@ -296,6 +296,8 @@ pub struct MusicApp {
     lyric_drag_active: bool,
     lyric_drag_moved: bool,
     lyric_drag_last_y: f32,
+    /// 竖排拖拽用：记录按下点的 X（横排仍用 lyric_drag_last_y）。
+    lyric_drag_last_x: f32,
     lyric_drag_idle_at: Option<Instant>,
     lyric_previewing: bool,
     /// 拖拽回弹期：停手待机结束后用柔和的指数缓动回到正在播放的行，落位后清除。
@@ -645,6 +647,7 @@ impl MusicApp {
             lyric_drag_active: false,
             lyric_drag_moved: false,
             lyric_drag_last_y: 0.0,
+            lyric_drag_last_x: 0.0,
             lyric_drag_idle_at: None,
             lyric_previewing: false,
             lyric_rebounding: false,
@@ -5010,6 +5013,8 @@ impl eframe::App for MusicApp {
             if clicked_outside {
                 self.lyric_settings_open = false;
                 self.lyric_settings_rect = None;
+                // 关闭时兜底落盘：样式改动可能刚发生还没到延迟写盘时机。
+                self.config_dirty_at = Some(Instant::now());
             } else {
                 self.draw_lyric_settings(&ctx);
             }

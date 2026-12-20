@@ -10,16 +10,6 @@
 
 use super::*;
 
-/// 预设配色：(名称, 底色 #rrggbb, 扫色 #rrggbb 或 "auto")
-const PRESETS: &[(&str, &str, &str)] = &[
-    ("自动", "#8a8f9c", "auto"),
-    ("经典红", "#8a8f9c", "#f62c4e"),
-    ("霓虹青", "#7d8a99", "#22d3ee"),
-    ("暮光紫", "#807a92", "#a855f7"),
-    ("极光蓝", "#7b8794", "#3b82f6"),
-    ("暖阳橙", "#908579", "#fb923c"),
-];
-
 /// 五个子卡片短名（按钮上只显示名称，不带"设置"二字）。
 /// 索引与 `MusicApp::lyric_settings_tab` 一一对应。
 const TABS: [&str; 5] = ["专辑封面", "歌词样式", "歌词效果", "叠层", "视觉风格"];
@@ -125,9 +115,14 @@ impl MusicApp {
 
                         // ---------------- 子卡片导航（Apple 分段控件，公共实现）
                         ui.add_space(8.0);
-                        if let Some(i) =
-                            widgets::segmented_apple(ui, &TABS, tab as usize, p, accent)
-                        {
+                        if let Some(i) = widgets::segmented_apple(
+                            ui,
+                            "lyric_tabs",
+                            &TABS,
+                            tab as usize,
+                            p,
+                            accent,
+                        ) {
                             tab = i as u8;
                         }
                         ui.add_space(10.0);
@@ -156,14 +151,22 @@ impl MusicApp {
                                 _ => {}
                             });
 
-                        // ---------------- 固定底部按钮行（Frame 内，随卡片一起）
+                        // ---------------- 固定底部按钮行（Apple 浅底按钮，Frame 内）
                         ui.separator();
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("恢复默认").clicked() {
+                            if widgets::button(
+                                ui,
+                                "恢复默认",
+                                widgets::ButtonKind::Secondary,
+                                p,
+                                accent,
+                            ) {
                                 reset = true;
                             }
-                            ui.add_space(ui.available_width().max(0.0) - 60.0);
-                            if ui.button("完成").clicked() {
+                            ui.add_space(ui.available_width().max(0.0) - 62.0);
+                            if widgets::button(ui, "完成", widgets::ButtonKind::Ghost, p, accent)
+                            {
                                 close = true;
                             }
                         });
@@ -175,23 +178,568 @@ impl MusicApp {
         if reset {
             base.clear();
             sing.clear();
+            self.config.lyric_style = crate::core::lyric_style::LyricStyleConfig::default();
         }
 
-        // 统一回写配置并保存（无论是否关闭，实时生效）。
+        // 统一回写配置（无论是否关闭，实时生效）。
         // 字号/加粗/虚化字段原样带回，不因撤除控件而改动。
         self.lyric_settings_tab = tab;
+        // 歌词样式的变化已在 draw_tab_lyric_style 回写时打脏标记，这里只比较底色 / 扫色。
+        let changed = self.config.lyric_base_color != base || self.config.lyric_sing_color != sing;
         self.config.lyric_base_color = base;
         self.config.lyric_sing_color = sing;
         self.config.lyric_font_scale = scale;
         self.config.lyric_bold = bold;
         self.config.lyric_blur_others = blur;
         self.config.lyric_blur_strength = blur_strength;
-        self.config.save();
+        // 不再每帧写盘：有改动才打脏标记，主循环停手 500ms 后统一落盘。
+        if changed || reset || close {
+            self.config_dirty_at = Some(std::time::Instant::now());
+        }
 
         if close {
             self.lyric_settings_open = false;
             self.lyric_settings_rect = None;
         }
+    }
+
+    // ---------------------------------------------------------------- 歌词样式控件辅助（Apple 分组风格）
+
+    /// BetterLyrics 风格折叠分组：标题行（左侧语义图标 + 名称 + 右侧当前值摘要 + 展开箭头）
+    /// 与展开内容合并为**一张连续卡片**（上圆角标题 + 下圆角内容），不再出现
+    /// 「标题一条、内容另一条且宽度不一致」的碎裂布局。点击标题行展开/收起。
+    fn style_group(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        accent: Color32,
+        key: &str,
+        icon: Icon,
+        title: &str,
+        summary: &str,
+        default_open: bool,
+        add: impl FnOnce(&mut egui::Ui),
+    ) {
+        let state_id = ui.scope_id().with(("fold_state", key));
+        let open = ui
+            .data(|d| d.get_temp::<bool>(state_id))
+            .unwrap_or(default_open);
+        let row_h = 44.0;
+        let full_w = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
+        let resp = ui
+            .interact(row, ui.scope_id().with(("fold", key)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        // 标题行：展开时只圆上角，与下方内容连成一张卡片。
+        let radius = if open {
+            egui::CornerRadius {
+                nw: theme::RADIUS as u8,
+                ne: theme::RADIUS as u8,
+                sw: 0,
+                se: 0,
+            }
+        } else {
+            egui::CornerRadius::same(theme::RADIUS as u8)
+        };
+        ui.painter().rect_filled(
+            row,
+            radius,
+            if hovered { p.card_hover } else { p.card },
+        );
+        ui.painter().rect_stroke(
+            row,
+            radius,
+            egui::Stroke::new(1.0, p.divider),
+            egui::StrokeKind::Inside,
+        );
+        // 左侧语义图标：淡强调色圆角底 + 线性图标。
+        let chip = Rect::from_center_size(row.left_center() + vec2(22.0, 0.0), Vec2::splat(26.0));
+        ui.painter()
+            .rect_filled(chip, 7.0, theme::with_alpha(accent, 26));
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(chip.center(), Vec2::splat(15.0)),
+            icon,
+            accent,
+        );
+        // 右侧摘要：先量宽再右对齐，长摘要在标题与摘要之间自动省略，不再截成「已播 1…」。
+        let chev_w = 30.0;
+        let title_x = row.left() + 42.0;
+        let max_summary_w = (full_w * 0.52).max(60.0);
+        let summary_galley = if summary.is_empty() {
+            None
+        } else {
+            Some(theme::elided(
+                ui,
+                summary,
+                egui::FontId::proportional(10.5),
+                p.text_dim,
+                max_summary_w,
+            ))
+        };
+        let summary_w = summary_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+        let title_w = (row.width() - 42.0 - chev_w - summary_w - 14.0).max(40.0);
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(pos2(title_x, row.min.y), vec2(title_w, row_h)),
+            title,
+            12.5,
+            p.text,
+        );
+        if let Some(g) = summary_galley {
+            let x = row.right() - chev_w - 6.0 - g.size().x;
+            let y = row.center().y - g.size().y / 2.0;
+            ui.painter().galley(pos2(x, y), g, p.text_dim);
+        }
+        let chev = Rect::from_center_size(row.right_center() - vec2(16.0, 0.0), Vec2::splat(16.0));
+        icons::paint(
+            ui.painter(),
+            chev,
+            if open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            p.text_muted,
+        );
+        if resp.clicked() {
+            ui.data_mut(|d| d.insert_temp(state_id, !open));
+        }
+        if open {
+            // 内容区：与标题同宽、只圆下角，内部控件统一用这一固定列宽，
+            // 滑条 / 分段控件不再各自撑出不同宽度。
+            egui::Frame::new()
+                .fill(p.card_hover)
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme::RADIUS as u8,
+                    se: theme::RADIUS as u8,
+                })
+                .stroke(egui::Stroke::new(1.0, p.divider))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(full_w - 28.0);
+                    add(ui);
+                });
+        }
+        ui.add_space(8.0);
+    }
+
+    /// 分组内细分隔线（首尾不画，交由卡片边距留白）。
+    fn style_sep(&self, ui: &mut egui::Ui, p: Palette, first: bool) {
+        if !first {
+            ui.add_space(5.0);
+            ui.painter().line_segment(
+                [
+                    ui.cursor().min,
+                    ui.cursor().min + vec2(ui.available_width(), 0.0),
+                ],
+                egui::Stroke::new(0.5, p.hairline),
+            );
+            ui.add_space(5.0);
+        }
+    }
+
+    /// 一行开关：左侧标签 + 右侧 Apple 胶囊开关；`enabled=false` 时置灰不可点。
+    fn style_toggle(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        label: &str,
+        value: &mut bool,
+        hint: &str,
+        enabled: bool,
+    ) {
+        let h = 30.0;
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(160.0), h), Sense::hover());
+        let sw_w = 38.0;
+        let sw_h = 22.0;
+        let sw = Rect::from_center_size(
+            pos2(rect.right() - sw_w / 2.0, rect.center().y),
+            vec2(sw_w, sw_h),
+        );
+        let resp = if enabled {
+            ui.interact(
+                sw,
+                ui.scope_id().with(("lyric_toggle", label)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            ui.interact(
+                sw,
+                ui.scope_id().with(("lyric_toggle", label)),
+                Sense::hover(),
+            )
+        };
+        let text_c = if enabled { p.text } else { p.text_dim };
+        let label_text = if hint.is_empty() {
+            label.to_string()
+        } else {
+            format!("{}  {}", label, hint)
+        };
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(rect.min, vec2(rect.width() - 52.0, rect.height())),
+            &label_text,
+            11.5,
+            text_c,
+        );
+        let track = if !enabled {
+            theme::with_opacity(p.text_muted, 0.18)
+        } else if *value {
+            theme::with_opacity(self.accent(), 0.9)
+        } else {
+            theme::with_opacity(p.text_muted, 0.28)
+        };
+        ui.painter().rect_filled(sw, sw_h / 2.0, track);
+        let knob_x = if *value && enabled {
+            sw.right() - sw_h / 2.0
+        } else {
+            sw.left() + sw_h / 2.0
+        };
+        ui.painter().circle_filled(
+            pos2(knob_x, sw.center().y),
+            sw_h / 2.0 - 3.0,
+            if enabled { Color32::WHITE } else { p.text_dim },
+        );
+        if enabled && resp.clicked() {
+            *value = !*value;
+        }
+    }
+
+    /// Apple 滑块：标签 + 右对齐数值在上一行，下一行是细轨道 + 白色圆头。
+    fn style_slider(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        label: &str,
+        value: &mut f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        suffix: &str,
+    ) {
+        // 标签行：定宽两栏（左标签 / 右数值），不再用 add_space(available) 把行撑宽，
+        // 保证所有滑条轨道长度一致、也不会反向撑大设置窗口。
+        let label_rect = ui
+            .allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover())
+            .0;
+        theme::text_in(
+            ui.painter(),
+            ui,
+            label_rect,
+            label,
+            11.5,
+            p.text,
+        );
+        let value_text = if step >= 1.0 {
+            format!("{:.0}{}", *value, suffix)
+        } else {
+            format!("{:.1}{}", *value, suffix)
+        };
+        theme::text_right(
+            ui.painter(),
+            ui,
+            label_rect,
+            &value_text,
+            11.0,
+            p.text_muted,
+        );
+        let track_h = 18.0;
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width().max(80.0), track_h),
+            Sense::hover(),
+        );
+        let y = rect.center().y;
+        let resp = ui.interact(
+            rect.expand2(vec2(0.0, 3.0)),
+            ui.scope_id().with(("style_slider", label)),
+            Sense::click_and_drag(),
+        );
+        let ratio = if (max - min).abs() < f32::EPSILON {
+            0.0
+        } else {
+            ((*value - min) / (max - min)).clamp(0.0, 1.0)
+        };
+        let active = resp.hovered() || resp.dragged();
+        let bar_h = if active { 5.0 } else { 4.0 };
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left(), y - bar_h / 2.0),
+                pos2(rect.right(), y + bar_h / 2.0),
+            ),
+            bar_h / 2.0,
+            p.track,
+        );
+        let knob_x = rect.left() + rect.width() * ratio;
+        if ratio > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left(), y - bar_h / 2.0),
+                    pos2(knob_x, y + bar_h / 2.0),
+                ),
+                bar_h / 2.0,
+                self.accent(),
+            );
+        }
+        ui.painter()
+            .circle_filled(pos2(knob_x, y), 7.0, Color32::WHITE);
+        ui.painter().circle_stroke(
+            pos2(knob_x, y),
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                theme::with_alpha(self.accent(), if active { 180 } else { 100 }),
+            ),
+        );
+        if resp.clicked() || resp.dragged() || resp.drag_stopped() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                let t = ((ptr.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                let raw = min + t * (max - min);
+                *value = if step > 0.0 {
+                    ((raw / step).round() * step).clamp(min, max)
+                } else {
+                    raw
+                };
+            }
+        }
+        ui.add_space(4.0);
+    }
+
+    /// 与 style_slider 相同，但数值位显示自定义文本（如字重档位名）。
+    fn style_slider_named(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        label: &str,
+        value: &mut f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        shown: &str,
+    ) {
+        let label_rect = ui
+            .allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover())
+            .0;
+        theme::text_in(
+            ui.painter(),
+            ui,
+            label_rect,
+            label,
+            11.5,
+            p.text,
+        );
+        theme::text_right(
+            ui.painter(),
+            ui,
+            label_rect,
+            shown,
+            11.0,
+            self.accent(),
+        );
+        let track_h = 18.0;
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width().max(80.0), track_h),
+            Sense::hover(),
+        );
+        let y = rect.center().y;
+        let resp = ui.interact(
+            rect.expand2(vec2(0.0, 3.0)),
+            ui.scope_id().with(("style_slider_named", label)),
+            Sense::click_and_drag(),
+        );
+        let ratio = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+        let active = resp.hovered() || resp.dragged();
+        let bar_h = if active { 5.0 } else { 4.0 };
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left(), y - bar_h / 2.0),
+                pos2(rect.right(), y + bar_h / 2.0),
+            ),
+            bar_h / 2.0,
+            p.track,
+        );
+        let knob_x = rect.left() + rect.width() * ratio;
+        if ratio > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left(), y - bar_h / 2.0),
+                    pos2(knob_x, y + bar_h / 2.0),
+                ),
+                bar_h / 2.0,
+                self.accent(),
+            );
+        }
+        ui.painter()
+            .circle_filled(pos2(knob_x, y), 7.0, Color32::WHITE);
+        ui.painter().circle_stroke(
+            pos2(knob_x, y),
+            7.0,
+            egui::Stroke::new(
+                1.0,
+                theme::with_alpha(self.accent(), if active { 180 } else { 100 }),
+            ),
+        );
+        if resp.clicked() || resp.dragged() || resp.drag_stopped() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                let t = ((ptr.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                let raw = min + t * (max - min);
+                *value = if step > 0.0 {
+                    ((raw / step).round() * step).clamp(min, max)
+                } else {
+                    raw
+                };
+            }
+        }
+        ui.add_space(4.0);
+    }
+
+    /// 一行枚举选择：标签 + 公共分段控件（单行居中）。
+    fn style_enum<T: Copy + PartialEq>(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        accent: Color32,
+        label: &str,
+        options: &[T],
+        labels: &[&str],
+        current: &mut T,
+    ) {
+        ui.label(theme::rich(label, 11.5, p.text));
+        let selected = options.iter().position(|o| *o == *current).unwrap_or(0);
+        if let Some(i) = widgets::segmented_apple(ui, label, labels, selected, p, accent) {
+            *current = options[i];
+        }
+        ui.add_space(2.0);
+    }
+
+    /// 一组字体颜色：标签行（含生效色圆点）+ 三模式分段；自定义时展开 Apple 色板编辑器。
+    fn style_color_row(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        accent: Color32,
+        dark: bool,
+        seed: Color32,
+        label: &str,
+        kind: &mut crate::core::lyric_style::FontColorType,
+        custom: &mut String,
+    ) {
+        use crate::core::lyric_style::FontColorType as T;
+        let effective = theme::LyricVisual::resolve_color(
+            *kind,
+            custom,
+            seed,
+            dark,
+            theme::auto_base_color(dark),
+        );
+        // 标签行：左侧名称，右侧生效色圆点（点击展开自定义色板）；定宽行内绘制，不撑宽。
+        let label_rect = ui
+            .allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover())
+            .0;
+        theme::text_in(
+            ui.painter(),
+            ui,
+            Rect::from_min_size(label_rect.min, vec2(label_rect.width() - 26.0, label_rect.height())),
+            label,
+            11.5,
+            p.text,
+        );
+        let dot = Rect::from_center_size(
+            pos2(label_rect.right() - 9.0, label_rect.center().y),
+            Vec2::splat(18.0),
+        );
+        let resp = ui
+            .interact(
+                dot,
+                ui.scope_id().with(("color_dot", label)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("自定义颜色");
+        ui.painter().circle_filled(dot.center(), 8.0, effective);
+        ui.painter()
+            .circle_stroke(dot.center(), 8.0, egui::Stroke::new(1.0, p.divider));
+        if resp.clicked() {
+            *custom = theme::to_hex(effective);
+            *kind = T::Custom;
+        }
+        let opts = T::ALL;
+        let labels: Vec<&str> = opts.iter().map(|t| t.label()).collect();
+        let selected = opts.iter().position(|o| *o == *kind).unwrap_or(0);
+        if let Some(i) = widgets::segmented_apple(ui, label, &labels, selected, p, accent) {
+            *kind = opts[i];
+        }
+        if *kind == T::Custom {
+            self.apple_color_editor(ui, p, label, custom);
+        }
+        ui.add_space(3.0);
+    }
+
+    /// 内联 Apple 色板：12 个预设色块 + RGB 三个滑块，点击即改、无需系统弹窗。
+    fn apple_color_editor(&self, ui: &mut egui::Ui, p: Palette, key: &str, custom: &mut String) {
+        const SWATCHES: [&str; 12] = [
+            "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#30b0c7", "#007aff", "#5856d6",
+            "#af52de", "#ff2d55", "#8a8f9c", "#ffffff",
+        ];
+        let mut base = theme::parse_hex(custom).unwrap_or(Color32::WHITE);
+        let full = ui.available_width();
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(p.card)
+            .corner_radius(theme::RADIUS_SM)
+            .stroke(egui::Stroke::new(0.5, p.divider))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(full - 20.0);
+                let sw = 24.0;
+                let gap = 6.0;
+                let per_row = ((full - 20.0) / (sw + gap)).max(4.0) as usize;
+                let mut picked: Option<Color32> = None;
+                for row in SWATCHES.chunks(per_row) {
+                    ui.horizontal(|ui| {
+                        for hex in row {
+                            let c = theme::parse_hex(hex).unwrap_or(Color32::WHITE);
+                            let (r, resp) = ui.allocate_exact_size(vec2(sw, sw), Sense::click());
+                            ui.painter().rect_filled(r, 6.0, c);
+                            ui.painter().rect_stroke(
+                                r,
+                                6.0,
+                                egui::Stroke::new(1.0, p.hairline),
+                                egui::StrokeKind::Inside,
+                            );
+                            resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                picked = Some(c);
+                            }
+                        }
+                    });
+                }
+                // 本帧点了色块：直接用色块值，跳过滑块回写，避免被覆盖。
+                if let Some(c) = picked {
+                    *custom = theme::to_hex(c);
+                    return;
+                }
+                ui.add_space(4.0);
+                let mut rf = base.r() as f32;
+                self.style_slider(ui, p, "红", &mut rf, 0.0, 255.0, 1.0, "");
+                let mut gf = base.g() as f32;
+                self.style_slider(ui, p, "绿", &mut gf, 0.0, 255.0, 1.0, "");
+                let mut bf = base.b() as f32;
+                self.style_slider(ui, p, "蓝", &mut bf, 0.0, 255.0, 1.0, "");
+                let next = Color32::from_rgb(rf as u8, gf as u8, bf as u8);
+                if next != base {
+                    base = next;
+                    *custom = theme::to_hex(base);
+                }
+                let _ = key;
+            });
     }
 
     // ---------------------------------------------------------------- 子卡片 0：专辑封面设置
@@ -243,182 +791,402 @@ impl MusicApp {
         base: &mut String,
         sing: &mut String,
     ) {
-        let _ = (dark, aurora_seed);
+        use crate::core::lyric_style::{
+            FontColorType as FCT, FontWeight, LayoutMode, LayoutOrientation, TextAlign,
+        };
+        // 工作副本：控件 writes 到这里，帧末统一回写并保存（实时生效）。
+        let mut st = self.config.lyric_style.clone();
+
         ui.label(theme::heading("歌词样式设置", 14.0, p.text));
         ui.label(theme::rich(
-            "配色已生效；字号 / 加粗 / 虚化按 BetterLyrics 方案重做中。",
+            "逐项对应 BetterLyrics；点分组标题展开细项，改动实时生效。",
             10.5,
             p.text_dim,
         ));
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // 预览：当前行逐字扫色（固定字号，不依赖已撤除的字号设置）。
+        // ---------------- 实时预览：逐字扫色 + 当前字号 / 字重 / 对齐 / 透明度
         let preview_rect =
             Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(120.0), 46.0));
         ui.allocate_rect(preview_rect, Sense::hover());
         ui.painter()
             .rect_filled(preview_rect, theme::RADIUS, p.card_hover);
-        let font = crate::fonts::font(17.0, true);
-        let text = "让每个字都跟着旋律发光";
-        let chars: Vec<char> = text.chars().collect();
-        let split = (chars.len() as f32 * 0.55) as usize;
-        let mut job = egui::text::LayoutJob::default();
-        for (i, ch) in chars.iter().enumerate() {
-            job.append(
-                &ch.to_string(),
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color: if i < split {
-                        resolve_sing(sing)
-                    } else {
-                        resolve_base(base)
+        {
+            let text = "让每个字都跟着旋律发光";
+            let chars: Vec<char> = text.chars().collect();
+            let split = (chars.len() as f32 * 0.55) as usize;
+            let wanted = if st.dynamic_font_size {
+                17.0
+            } else {
+                (st.original_font_size as f32 * 0.7).clamp(12.0, 30.0)
+            };
+            // 按预览可用宽度自适应：字再大也完整显示，不被卡片裁掉。
+            let size = theme::fitted_size(
+                ui,
+                text,
+                wanted,
+                preview_rect.width() - 16.0,
+                0.4,
+            );
+            let font = crate::fonts::font_for_weight(size, st.font_weight.index());
+            let mut job = egui::text::LayoutJob::default();
+            for (i, ch) in chars.iter().enumerate() {
+                let c = if i < split {
+                    theme::with_opacity(resolve_sing(sing), st.played_opacity as f32 / 100.0)
+                } else {
+                    theme::with_opacity(resolve_base(base), st.unplayed_opacity as f32 / 100.0)
+                };
+                job.append(
+                    &ch.to_string(),
+                    st.line_inner_spacing,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: c,
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
+                );
+            }
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            let x = match st.alignment {
+                // 左右交替：预览单行按交替的第一行（左）显示。
+                TextAlign::Left | TextAlign::Justify => preview_rect.left() + 8.0,
+                TextAlign::Center => preview_rect.center().x - galley.size().x / 2.0,
+                TextAlign::Right => preview_rect.right() - galley.size().x - 8.0,
+            };
+            ui.painter().galley(
+                pos2(x, preview_rect.center().y - galley.size().y / 2.0),
+                galley,
+                Color32::WHITE,
             );
         }
-        let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-        let galley_x = preview_rect.center().x - galley.size().x / 2.0;
-        ui.painter().galley(
-            pos2(galley_x, preview_rect.center().y - galley.size().y / 2.0),
-            galley,
-            Color32::WHITE,
-        );
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // 颜色设置：底色 / 扫色，各带调色盘。
-        ui.label(theme::rich("配色", 12.0, p.text));
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::rich("底色", 11.0, p.text_dim));
-            let c = resolve_base(base);
-            let mut rgb = [c.r(), c.g(), c.b()];
-            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
-                *base = theme::to_hex(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(theme::rich("扫色", 11.0, p.text_dim));
-            let auto = sing.trim().eq_ignore_ascii_case("auto");
-            let c = resolve_sing(sing);
-            let mut rgb = [c.r(), c.g(), c.b()];
-            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
-                *sing = theme::to_hex(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-            }
-            if auto {
-                ui.label(theme::rich("自动", 10.5, accent));
-            }
-        });
+        // ---------------- 字号（原文字号始终可调，动态字号仅作"跟随窗口"开关）
+        let font_summary = if st.dynamic_font_size {
+            "动态".to_string()
+        } else {
+            format!("{}px", st.original_font_size)
+        };
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "font_size",
+            Icon::Lyrics,
+            "字号",
+            &font_summary,
+            true,
+            |ui| {
+                self.style_toggle(
+                    ui,
+                    p,
+                    "动态字号",
+                    &mut st.dynamic_font_size,
+                    "跟随窗口缩放；关闭后用下方原文字号",
+                    true,
+                );
+                self.style_sep(ui, p, false);
+                let mut v = st.original_font_size as f32;
+                self.style_slider(ui, p, "原文字号", &mut v, 12.0, 72.0, 1.0, "px");
+                st.original_font_size = v as u16;
+            },
+        );
+
+        // ---------------- 透明度
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "opacity",
+            Icon::Eye,
+            "字体不透明度",
+            &format!(
+                "已播 {}% / 未播 {}%",
+                st.played_opacity, st.unplayed_opacity
+            ),
+            false,
+            |ui| {
+                let mut v = st.played_opacity as f32;
+                self.style_slider(ui, p, "原文（已播放）", &mut v, 0.0, 100.0, 1.0, "%");
+                st.played_opacity = v as u8;
+                self.style_sep(ui, p, false);
+                let mut v = st.unplayed_opacity as f32;
+                self.style_slider(ui, p, "原文（未播放）", &mut v, 0.0, 100.0, 1.0, "%");
+                st.unplayed_opacity = v as u8;
+            },
+        );
+
+        // ---------------- 对齐与排版方向
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "layout",
+            Icon::Sort,
+            "对齐与排版",
+            &format!("{} / {}", st.alignment.label(), st.orientation.label()),
+            false,
+            |ui| {
+                let align_labels: Vec<&str> = TextAlign::ALL.iter().map(|a| a.label()).collect();
+                self.style_enum(
+                    ui,
+                    p,
+                    accent,
+                    "对齐方式",
+                    &TextAlign::ALL,
+                    &align_labels,
+                    &mut st.alignment,
+                );
+                self.style_sep(ui, p, false);
+                // 当前歌词源（LRC）不含逐行对齐信息，此开关暂无数据可用 → 明确标注待接入并禁用。
+                self.style_toggle(
+                    ui,
+                    p,
+                    "使用歌词内嵌对齐",
+                    &mut st.use_internal_alignment,
+                    "（待接入：LRC 无内嵌对齐）",
+                    false,
+                );
+                self.style_sep(ui, p, false);
+                let orient_labels: Vec<&str> =
+                    LayoutOrientation::ALL.iter().map(|o| o.label()).collect();
+                self.style_enum(
+                    ui,
+                    p,
+                    accent,
+                    "排版方向",
+                    &LayoutOrientation::ALL,
+                    &orient_labels,
+                    &mut st.orientation,
+                );
+                self.style_sep(ui, p, false);
+                self.style_toggle(ui, p, "自动换行", &mut st.auto_wrap, "长歌词折行显示", true);
+            },
+        );
+
+        // ---------------- 布局模式
+        let mode_summary = if st.layout_mode == LayoutMode::Continuous {
+            format!("连续 / 位置 {}%", st.playing_line_top_offset)
+        } else {
+            format!("固定 {} 行", st.fixed_row_count)
+        };
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "layout_mode",
+            Icon::List,
+            "排版方式",
+            &mode_summary,
+            false,
+            |ui| {
+                let mode_labels: Vec<&str> = LayoutMode::ALL.iter().map(|m| m.label()).collect();
+                self.style_enum(
+                    ui,
+                    p,
+                    accent,
+                    "模式",
+                    &LayoutMode::ALL,
+                    &mode_labels,
+                    &mut st.layout_mode,
+                );
+                self.style_sep(ui, p, false);
+                if st.layout_mode == LayoutMode::Continuous {
+                    let mut v = st.playing_line_top_offset as f32;
+                    self.style_slider(ui, p, "播放行垂直位置", &mut v, 1.0, 99.0, 1.0, "%");
+                    st.playing_line_top_offset = v as u8;
+                } else {
+                    let mut v = st.fixed_row_count as f32;
+                    self.style_slider(ui, p, "固定行数", &mut v, 1.0, 10.0, 1.0, "行");
+                    st.fixed_row_count = v as u8;
+                    self.style_sep(ui, p, false);
+                    let mut v = st.fixed_row_playing_position as f32;
+                    self.style_slider(
+                        ui,
+                        p,
+                        "播放行所在行",
+                        &mut v,
+                        1.0,
+                        st.fixed_row_count.max(1) as f32,
+                        1.0,
+                        "",
+                    );
+                    st.fixed_row_playing_position = v as u8;
+                }
+            },
+        );
+
+        // ---------------- 行距与字符间距
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "spacing",
+            Icon::Equalizer,
+            "行间距",
+            &format!(
+                "整体 {:.1}x / 行内 {:.1}x",
+                st.line_overall_spacing, st.line_inner_spacing
+            ),
+            false,
+            |ui| {
+                let mut v = st.line_overall_spacing;
+                self.style_slider(ui, p, "整体行间距", &mut v, 0.0, 2.0, 0.1, "x");
+                st.line_overall_spacing = v;
+                self.style_sep(ui, p, false);
+                let mut v = st.line_inner_spacing;
+                self.style_slider(ui, p, "行内间距（字间距）", &mut v, -0.1, 2.0, 0.1, "x");
+                st.line_inner_spacing = v;
+            },
+        );
+
+        // ---------------- 字体
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "font",
+            Icon::Sparkle,
+            "字体与描边",
+            &format!(
+                "{} / 描边 {}px",
+                st.font_weight.label(),
+                st.font_stroke_width
+            ),
+            false,
+            |ui| {
+                // 字重 11 档：用档位名作为数值显示，拖动真实切换 0~10。
+                let mut v = st.font_weight.index() as f32;
+                let name = FontWeight::ALL[(v as usize).clamp(0, 10)]
+                    .label()
+                    .to_string();
+                self.style_slider_named(ui, p, "字重（11 档）", &mut v, 0.0, 10.0, 1.0, &name);
+                st.font_weight = FontWeight::ALL[(v as usize).clamp(0, 10)];
+                self.style_sep(ui, p, false);
+                let mut v = st.font_stroke_width as f32;
+                self.style_slider(ui, p, "歌词描边宽度", &mut v, 0.0, 10.0, 1.0, "px");
+                st.font_stroke_width = v as u8;
+            },
+        );
+
+        // ---------------- 字体颜色：5 组 × 3 模式（统一布局，移除预设配色）
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "colors",
+            Icon::Palette,
+            "字体颜色",
+            "5 组配色",
+            false,
+            |ui| {
+                // 背景字（非当前行）：与旧「底色」字段联动
+                self.style_color_row(
+                    ui,
+                    p,
+                    accent,
+                    dark,
+                    aurora_seed,
+                    "背景字（非当前行）",
+                    &mut st.bg_color_type,
+                    &mut st.custom_bg_color,
+                );
+                if st.bg_color_type == FCT::Custom {
+                    *base = st.custom_bg_color.clone();
+                }
+                self.style_sep(ui, p, false);
+                // 当前行已播（扫色）：与旧「扫色」字段联动
+                self.style_color_row(
+                    ui,
+                    p,
+                    accent,
+                    dark,
+                    aurora_seed,
+                    "当前行已播（扫色）",
+                    &mut st.played_fg_color_type,
+                    &mut st.custom_played_fg_color,
+                );
+                if st.played_fg_color_type == FCT::Custom {
+                    *sing = st.custom_played_fg_color.clone();
+                } else if st.played_fg_color_type == FCT::AdaptiveColored {
+                    *sing = "auto".to_string();
+                }
+                self.style_sep(ui, p, false);
+                self.style_color_row(
+                    ui,
+                    p,
+                    accent,
+                    dark,
+                    aurora_seed,
+                    "当前行未播",
+                    &mut st.unplayed_fg_color_type,
+                    &mut st.custom_unplayed_fg_color,
+                );
+                self.style_sep(ui, p, false);
+                self.style_color_row(
+                    ui,
+                    p,
+                    accent,
+                    dark,
+                    aurora_seed,
+                    "已播描边",
+                    &mut st.played_stroke_color_type,
+                    &mut st.custom_played_stroke_color,
+                );
+                self.style_sep(ui, p, false);
+                self.style_color_row(
+                    ui,
+                    p,
+                    accent,
+                    dark,
+                    aurora_seed,
+                    "未播描边",
+                    &mut st.unplayed_stroke_color_type,
+                    &mut st.custom_unplayed_stroke_color,
+                );
+            },
+        );
+
+        // ---------------- 歌词层顺序
+        self.style_group(
+            ui,
+            p,
+            accent,
+            "layers",
+            Icon::Queue,
+            "歌词层顺序",
+            "原文 / 译文 / 拼音",
+            false,
+            |ui| {
+                ui.label(theme::rich(
+                    "从上到下决定绘制先后；译文 / 拼音需歌词源分层后生效。",
+                    10.0,
+                    p.text_dim,
+                ));
+                ui.add_space(3.0);
+                for (i, layer) in st.layer_order.iter().enumerate() {
+                    ui.label(theme::rich(
+                        format!("{}. {}", i + 1, layer.label()),
+                        11.0,
+                        p.text,
+                    ));
+                }
+            },
+        );
+
+        ui.label(theme::rich(
+            "说明：拼音 / 译文 / 内嵌对齐需要歌词文件提供对应分层或标记；当前 LRC 仅含原文与逐字时间轴，相关项暂不生效。",
+            10.0,
+            p.text_dim,
+        ));
         ui.add_space(6.0);
 
-        // 预设配色（两列色块，每块显示底色+扫色）。
-        ui.label(theme::rich("预设配色", 11.0, p.text_dim));
-        for pair in PRESETS.chunks(2) {
-            ui.horizontal(|ui| {
-                for (name, b, s) in pair {
-                    let btn_w = (ui.available_width() - 8.0) / 2.0;
-                    let rect = ui
-                        .allocate_exact_size(vec2(btn_w.max(110.0), 30.0), Sense::click())
-                        .0;
-                    let response =
-                        ui.interact(rect, Id::unique(("lyric_preset", *name)), Sense::click());
-                    let active = base == b && sing == s;
-                    ui.painter().rect_filled(
-                        rect,
-                        theme::RADIUS,
-                        if active {
-                            theme::with_opacity(accent, 0.16)
-                        } else if response.hovered() {
-                            p.card_hover
-                        } else {
-                            p.card
-                        },
-                    );
-                    if active {
-                        ui.painter().rect_stroke(
-                            rect,
-                            theme::RADIUS,
-                            egui::Stroke::new(1.5, accent),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let sw = 22.0;
-                    let bs = Rect::from_min_size(
-                        pos2(rect.left() + 6.0, rect.center().y - 7.0),
-                        vec2(sw, 14.0),
-                    );
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(bs.min, vec2(sw / 2.0, 14.0)),
-                        0,
-                        resolve_base(b),
-                    );
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            pos2(bs.left() + sw / 2.0, bs.top()),
-                            vec2(sw / 2.0, 14.0),
-                        ),
-                        0,
-                        resolve_sing(s),
-                    );
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        Rect::from_min_size(
-                            pos2(rect.left() + 34.0, rect.top()),
-                            vec2(rect.width() - 40.0, rect.height()),
-                        ),
-                        name,
-                        11.0,
-                        if active { accent } else { p.text },
-                    );
-                    if response.clicked() {
-                        *base = (*b).to_string();
-                        *sing = (*s).to_string();
-                    }
-                }
-            });
+        // 帧末回写：设置窗口持续实时生效；有改动才打脏标记，主循环延迟落盘。
+        if self.config.lyric_style != st {
+            self.config.lyric_style = st;
+            self.config_dirty_at = Some(std::time::Instant::now());
         }
-        ui.add_space(10.0);
-
-        self.plan_group(
-            ui,
-            "字号与字重（规划中）",
-            &[
-                "拼音 / 原文 / 译文三档独立字号",
-                "动态字号",
-                "字重 11 档",
-                "CJK / 西文字体分离",
-            ],
-            p,
-            accent,
-        );
-        self.plan_group(
-            ui,
-            "透明度与对齐（规划中）",
-            &[
-                "拼音 / 已播 / 未播 / 译文四档透明度",
-                "左 / 中 / 右对齐、横排 / 竖排",
-                "层顺序（原文 / 译文 / 拼音）",
-                "行距（整体 / 内部）",
-            ],
-            p,
-            accent,
-        );
-        self.plan_group(
-            ui,
-            "颜色方案（规划中）",
-            &[
-                "背景字 / 已播 / 未播 / 描边各一组",
-                "自适应彩色 / 自适应灰度 / 自定义",
-                "当前行位置（50%）",
-                "固定行布局",
-            ],
-            p,
-            accent,
-        );
     }
-
     // ---------------------------------------------------------------- 子卡片 2：歌词效果设置
     fn draw_tab_lyric_effect(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
         ui.label(theme::heading("歌词效果设置", 14.0, p.text));
@@ -567,28 +1335,26 @@ impl MusicApp {
     ) {
         ui.label(theme::rich(title, 11.5, p.text));
         ui.add_space(2.0);
-        let full_w = ui.available_width().max(200.0);
-        ui.allocate_ui(vec2(full_w, 0.0), |ui| {
-            egui::Frame::new()
-                .fill(p.card_hover)
-                .corner_radius(theme::RADIUS)
-                .stroke(egui::Stroke::new(1.0, p.divider))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(full_w - 20.0);
-                    for item in items {
-                        ui.horizontal(|ui| {
-                            let dot = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover()).0;
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                2.0,
-                                theme::with_alpha(accent, 180),
-                            );
-                            ui.label(theme::rich(*item, 11.0, p.text_dim));
-                        });
-                    }
-                });
-        });
+        let full_w = ui.available_width();
+        egui::Frame::new()
+            .fill(p.card_hover)
+            .corner_radius(theme::RADIUS)
+            .stroke(egui::Stroke::new(1.0, p.divider))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(full_w - 20.0);
+                for item in items {
+                    ui.horizontal(|ui| {
+                        let dot = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover()).0;
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            2.0,
+                            theme::with_alpha(accent, 180),
+                        );
+                        ui.label(theme::rich(*item, 11.0, p.text_dim));
+                    });
+                }
+            });
         ui.add_space(8.0);
     }
 }

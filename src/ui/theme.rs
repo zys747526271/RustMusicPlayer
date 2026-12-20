@@ -5,7 +5,7 @@
 //! 明暗由 `ThemeMode` 决定（`auto` 按本地时钟实时切换），通过 `Palette` 传递。
 
 use crate::fonts;
-use eframe::egui::{self, Color32, FontId, Rect, Stroke, pos2};
+use eframe::egui::{self, Color32, FontId, Rect, Stroke, pos2, vec2};
 
 /// 全局统一圆角：卡片、播放栏、预选框、搜索框、菜单、控件底色共用同一弧度。
 /// 窗口圆角也以此为准（egui 绘制层精确匹配；系统 DWM 层只能取预设档，见 wnd.rs）。
@@ -572,8 +572,9 @@ pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
-/// 歌词样式共享 API（UI-124）：把散落在配置里的歌词外观参数收拢为一处，
-/// 播放条卡拉 OK 与播放页逐字高亮共用同一份解析，保证两处显示完全一致。
+/// 歌词样式共享 API（UI-124，历史结构）：早期播放条/播放页共用的精简样式。
+/// 播放页已迁移到 [`LyricVisual`]；此结构保留供旧调用方与预览兼容。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct LyricStyle {
     /// 未唱到的字颜色
@@ -582,7 +583,8 @@ pub struct LyricStyle {
     pub sing_color: Color32,
     /// 字号倍率（已钳制到 0.7~1.6）
     pub font_scale: f32,
-    /// 当前行是否加粗
+    /// 当前行是否加粗（历史字段，播放页改用 LyricVisual.weight_index）
+    #[allow(dead_code)]
     pub bold: bool,
     /// 非当前行是否模糊
     pub blur_others: bool,
@@ -590,6 +592,7 @@ pub struct LyricStyle {
     pub blur_strength: f32,
 }
 
+#[allow(dead_code)]
 impl LyricStyle {
     /// 从配置聚合样式；`sing_color` 由调用方按当前曲目取色后传入。
     pub fn from_config(config: &crate::config::Config, dark: bool, sing_color: Color32) -> Self {
@@ -600,6 +603,160 @@ impl LyricStyle {
             bold: config.lyric_bold,
             blur_others: config.lyric_blur_others,
             blur_strength: config.lyric_blur_strength.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// 播放页歌词的完整解析样式（对齐 BetterLyrics `LyricsStyleSettings`）。
+///
+/// 由 [`LyricVisual::resolve`] 从配置 + 主题 + 封面取色一次性解析出所有绘制参数，
+/// 绘制层只消费此结构，所见即所得。颜色三模式（自适应彩色 / 自适应灰度 / 自定义）
+/// 在此统一解析：
+/// - 自适应彩色：以封面极光主色为种子派生
+/// - 自适应灰度：跟随主题的明度灰阶（`auto_base_color`）
+/// - 自定义：解析配置里的 `#rrggbb`
+#[derive(Clone, Debug)]
+pub struct LyricVisual {
+    /// 非当前行 / 未播底色
+    pub base: Color32,
+    /// 当前行已播（扫色）
+    pub played: Color32,
+    /// 当前行未播
+    pub unplayed: Color32,
+    /// 已播描边色
+    pub played_stroke: Color32,
+    /// 未播描边色
+    pub unplayed_stroke: Color32,
+    /// 描边宽度（0~10）
+    pub stroke_width: u8,
+    /// 字重索引（0~10）
+    pub weight_index: usize,
+    /// 原文字号（12~256）；动态字号开启时作为基准，关闭时作为绝对像素
+    pub font_size: f32,
+    /// 动态字号：跟随窗口缩放
+    pub dynamic_font: bool,
+    /// 已播透明度（0~1）
+    pub played_opacity: f32,
+    /// 未播透明度（0~1）
+    pub unplayed_opacity: f32,
+    /// 对齐方式
+    pub alignment: crate::core::lyric_style::TextAlign,
+    /// 排版方向
+    pub orientation: crate::core::lyric_style::LayoutOrientation,
+    /// 布局模式
+    pub layout_mode: crate::core::lyric_style::LayoutMode,
+    /// 整体行距倍率（0~2）：只改变行与行之间的距离，不改变字号。
+    pub line_spacing: f32,
+    /// 行内间距（字间距，points）：BetterLyrics `lineInnerSpacing` 对应 egui 的 extra_letter_spacing。
+    pub letter_spacing: f32,
+    /// 自动换行：长歌词按歌词区宽度折成多行（横排）；关闭时单行缩放适配。
+    pub auto_wrap: bool,
+    /// 当前行顶部位置百分比（1~99）
+    pub top_offset: u8,
+    /// 固定行数
+    pub fixed_row_count: u8,
+    /// 播放行槽位（1-based）
+    pub fixed_row_playing_position: u8,
+    /// 非当前行模糊（沿用旧的视图效果配置）
+    pub blur_others: bool,
+    pub blur_strength: f32,
+}
+
+impl LyricVisual {
+    /// 解析一组字体颜色：三模式 → 具体颜色。
+    pub fn resolve_color(
+        kind: crate::core::lyric_style::FontColorType,
+        custom: &str,
+        seed: Color32,
+        dark: bool,
+        default_auto: Color32,
+    ) -> Color32 {
+        use crate::core::lyric_style::FontColorType as T;
+        match kind {
+            T::AdaptiveColored => auto_sing_color(seed, dark),
+            T::AdaptiveGrayed => {
+                // 灰度：跟随主题的自动底色（已经是明度安全的灰阶）
+                let _ = default_auto;
+                auto_base_color(dark)
+            }
+            T::Custom => parse_hex(custom).unwrap_or_else(|| auto_base_color(dark)),
+        }
+    }
+
+    /// 从配置解析完整视觉样式；`seed` 为当前曲目封面极光主色，`legacy_sing` 为旧字段解析出的扫色。
+    pub fn resolve(
+        cfg: &crate::config::Config,
+        dark: bool,
+        seed: Color32,
+        legacy_sing: Color32,
+    ) -> Self {
+        let s = &cfg.lyric_style;
+        let auto_gray = auto_base_color(dark);
+        let resolve = |kind, custom| Self::resolve_color(kind, custom, seed, dark, auto_gray);
+        // 描边色单独解析：BetterLyrics 的描边是柔和白色轮廓，作用是让字从背景浮起。
+        // 旧版把描边绑定「自适应灰度」，浅色主题下解析成深墨色 → 黑边毛刺。
+        // 这里把「自适应灰度」的描边改成始终偏亮的白描边，自定义/彩色仍按原语义。
+        let resolve_stroke = |kind, custom| match kind {
+            crate::core::lyric_style::FontColorType::AdaptiveGrayed => {
+                Color32::from_white_alpha(255)
+            }
+            _ => resolve(kind, custom),
+        };
+
+        // 配色融合：新配置组为权威；旧字段仅在「新组仍是默认自定义白」时被视作
+        // 旧版用户的选择（兼容历史预设）。这样新 UI 里改颜色/模式后立即生效，
+        // 老用户升级后若没动过设置，仍能保留原有的底色/扫色。
+        let legacy_sing_raw = cfg.lyric_sing_color.trim();
+        let legacy_base_raw = cfg.lyric_base_color.trim();
+        let sing_is_legacy_custom = !legacy_sing_raw.is_empty()
+            && !legacy_sing_raw.eq_ignore_ascii_case("auto")
+            && s.custom_played_fg_color.eq_ignore_ascii_case("#ffffff");
+        let base_is_legacy_custom = !legacy_base_raw.is_empty()
+            && !legacy_base_raw.eq_ignore_ascii_case("auto")
+            && s.custom_bg_color.eq_ignore_ascii_case("#ffffff");
+
+        let played = if sing_is_legacy_custom {
+            parse_hex(legacy_sing_raw).unwrap_or(legacy_sing)
+        } else {
+            resolve(s.played_fg_color_type, &s.custom_played_fg_color)
+        };
+
+        let base = if base_is_legacy_custom {
+            resolve_lyric_base(legacy_base_raw, dark)
+        } else {
+            resolve(s.bg_color_type, &s.custom_bg_color)
+        };
+
+        Self {
+            base,
+            played,
+            unplayed: resolve(s.unplayed_fg_color_type, &s.custom_unplayed_fg_color),
+            played_stroke: resolve_stroke(
+                s.played_stroke_color_type,
+                &s.custom_played_stroke_color,
+            ),
+            unplayed_stroke: resolve_stroke(
+                s.unplayed_stroke_color_type,
+                &s.custom_unplayed_stroke_color,
+            ),
+            stroke_width: s.font_stroke_width,
+            weight_index: s.font_weight.index(),
+            font_size: s.original_font_size as f32,
+            dynamic_font: s.dynamic_font_size,
+            played_opacity: s.played_opacity as f32 / 100.0,
+            unplayed_opacity: s.unplayed_opacity as f32 / 100.0,
+            alignment: s.alignment,
+            orientation: s.orientation,
+            layout_mode: s.layout_mode,
+            line_spacing: s.line_overall_spacing.clamp(0.0, 2.0),
+            // 行内间距：配置范围 -0.1~2.0，映射到 egui 字间距(points)，0 时不加间距。
+            letter_spacing: s.line_inner_spacing,
+            auto_wrap: s.auto_wrap,
+            top_offset: s.playing_line_top_offset.clamp(1, 99),
+            fixed_row_count: s.fixed_row_count.clamp(1, 10),
+            fixed_row_playing_position: s.fixed_row_playing_position.clamp(1, 10),
+            blur_others: cfg.lyric_blur_others,
+            blur_strength: cfg.lyric_blur_strength.clamp(0.0, 1.0),
         }
     }
 }
@@ -1467,6 +1624,8 @@ pub fn depth_blur_style(distance: f32, strength: f32) -> (f32, f32) {
 /// 虚化歌词行：整行文字按高斯偏移多次半透明叠加，形成景深虚化。
 /// 不绘制任何底板——文字随传入 color 的透明度自然融入背景，不出现矩形框。
 /// strength=0 时退化为普通单行文字。
+/// 播放页已改用 [`draw_lyric_line`] 内置的虚化分支；此函数保留供外部复用。
+#[allow(dead_code)]
 pub fn frosted_line(
     painter: &egui::Painter,
     ui: &egui::Ui,
@@ -1511,7 +1670,358 @@ pub fn frosted_line(
     }
 }
 
-/// 卡拉 OK 逐字染色：先画底色文本，再按进度裁剪出强调色文本。
+/// 播放页歌词绘制参数（颜色 + 分层透明度），由调用方按视图淡出系数计算好 alpha。
+#[derive(Clone, Copy, Debug)]
+pub struct LyricPaint {
+    /// 未播 / 底色（RGB，alpha 由 base_alpha 决定）
+    pub base: Color32,
+    /// 已播扫色（RGB）
+    pub active: Color32,
+    /// 描边色（RGB）
+    pub stroke: Color32,
+    pub base_alpha: u8,
+    pub active_alpha: u8,
+    pub stroke_alpha: u8,
+}
+
+/// 11 档字重里，7 档（Bold）之后内嵌字体已到最粗，靠"假粗"多次半像素叠加
+/// 继续加粗，让 8/9/10 档在视觉上逐级变粗（BetterLyrics 的 ExtraBold/Black/ExtraBlack）。
+/// 0~3 档走系统细体族，4~6 常规族，7~10 粗体族 + 叠加。
+fn fake_bold_passes(weight_index: usize) -> &'static [(f32, f32)] {
+    match weight_index {
+        8 => &[(0.0, 0.0), (0.4, 0.0), (-0.4, 0.0)],
+        9 => &[
+            (0.0, 0.0),
+            (0.5, 0.0),
+            (-0.5, 0.0),
+            (0.0, 0.45),
+            (0.0, -0.45),
+        ],
+        10 => &[
+            (0.0, 0.0),
+            (0.55, 0.0),
+            (-0.55, 0.0),
+            (0.0, 0.5),
+            (0.0, -0.5),
+            (0.38, 0.38),
+            (-0.38, -0.38),
+        ],
+        _ => &[(0.0, 0.0)],
+    }
+}
+
+/// 描边：沿圆周密集采样，半径 = 描边宽度的一半（向外扩半宽）。
+/// 24 点 + 两圈（内外各半宽）保证字形的凹角与抗锯齿边缘也被均匀覆盖，
+/// 不会出现 BetterLyrics 对照图里那种断续毛刺。
+fn stroke_offsets(stroke_width: u8) -> Vec<(f32, f32)> {
+    if stroke_width == 0 {
+        return Vec::new();
+    }
+    let w = stroke_width as f32;
+    let mut out = Vec::with_capacity(48);
+    const N: usize = 24;
+    for ring in [0.35, 0.7] {
+        let r = w * ring;
+        for i in 0..N {
+            let a = std::f32::consts::TAU * i as f32 / N as f32;
+            out.push((a.cos() * r, a.sin() * r));
+        }
+    }
+    out
+}
+
+/// 构造歌词 galley：支持自动换行与行内字间距。
+/// `wrap_width` 为 Some 时按该宽度折行（每行从 x=0 开始，整体由调用方对齐）。
+fn lyric_galley(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    letter_spacing: f32,
+    wrap_width: Option<f32>,
+) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat {
+        font_id: font,
+        color: Color32::PLACEHOLDER,
+        extra_letter_spacing: letter_spacing,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
+    job.wrap = match wrap_width {
+        Some(w) => egui::text::TextWrapping {
+            max_width: w.max(24.0),
+            break_anywhere: true,
+            ..Default::default()
+        },
+        None => egui::text::TextWrapping::no_max_width(),
+    };
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
+}
+
+/// 歌词按指定宽度折行后的真实高度：播放页用它预留行高，
+/// 大字号长句折成多行时行高跟着实测值走，不再被裁掉下半截。
+pub fn lyric_wrapped_height(
+    ui: &egui::Ui,
+    text: &str,
+    size: f32,
+    weight_index: usize,
+    letter_spacing: f32,
+    wrap_width: f32,
+) -> f32 {
+    if text.is_empty() {
+        return size;
+    }
+    let font = crate::fonts::font_for_weight(size, weight_index);
+    let letter_points = letter_spacing * size * 0.12;
+    let galley = lyric_galley(ui, text, font, letter_points, Some(wrap_width.max(24.0)));
+    galley.size().y.max(size)
+}
+
+/// 绘制一个 galley 的描边 + 底色 + 逐字扫色（支持多行折行）。
+#[allow(clippy::too_many_arguments)]
+fn paint_lyric_galley(
+    clip: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    paint: LyricPaint,
+    progress: Option<f32>,
+    weight_index: usize,
+    stroke_width: u8,
+) {
+    let passes = fake_bold_passes(weight_index);
+    let strokes = stroke_offsets(stroke_width);
+
+    // 描边：整行所有字一起描（16 点圆周采样），再画底字覆盖内部 → 只留外轮廓。
+    if !strokes.is_empty() {
+        for (dx, dy) in &strokes {
+            clip.galley(
+                origin + vec2(*dx, *dy),
+                galley.clone(),
+                with_alpha(paint.stroke, paint.stroke_alpha),
+            );
+        }
+    }
+    for (dx, dy) in passes {
+        clip.galley(
+            origin + vec2(*dx, *dy),
+            galley.clone(),
+            with_alpha(paint.base, paint.base_alpha),
+        );
+    }
+
+    // 扫色：按「已播字数 + 当前字内进度」求像素级填充边界，字内平滑推进，
+    // 而不是整字 floor() 跳变（后者会让逐字扫色看起来一卡一卡）。
+    if let Some(progress) = progress {
+        let total: usize = galley.rows.iter().map(|r| r.glyphs.len()).sum();
+        if total == 0 {
+            return;
+        }
+        let filled_f = progress.clamp(0.0, 1.0) * total as f32;
+        let filled = filled_f.floor() as usize;
+        let frac = filled_f - filled as f32;
+        let mut consumed = 0usize;
+        let mut row_y = 0.0f32;
+        for row in &galley.rows {
+            let n = row.glyphs.len();
+            let row_h = row.size.y;
+            let local = filled.saturating_sub(consumed).min(n);
+            if n > 0 {
+                // 本行是否包含「正在唱的那个字」：整字已填数落在本行且仍有小数进度。
+                let has_current = consumed + local == filled && frac > 0.0 && filled < total;
+                let end_x = if local >= n {
+                    row.size.x
+                } else {
+                    let g = &row.glyphs[local];
+                    let partial = if has_current { frac } else { 0.0 };
+                    g.pos.x + g.advance_width * partial
+                };
+                if end_x > 0.0 {
+                    // 描边向外扩约 0.7×宽度：左缘 / 首行上缘 / 整行已播的右缘
+                    // 都留余量，扫色不再把描边切掉一半；部分填充的右缘是扫光边界，保持锐利。
+                    let pad = stroke_width as f32 * 0.7 + 0.6;
+                    let right = if local >= n {
+                        origin.x + end_x + pad
+                    } else {
+                        origin.x + end_x
+                    };
+                    let top = origin.y + row_y - if row_y <= 0.0 { pad } else { 0.0 };
+                    let bottom = origin.y + row_y + row_h;
+                    let row_clip = clip.with_clip_rect(Rect::from_min_max(
+                        pos2(origin.x - pad, top),
+                        pos2(right, bottom),
+                    ));
+                    for (dx, dy) in passes {
+                        row_clip.galley(
+                            origin + vec2(*dx, *dy),
+                            galley.clone(),
+                            with_alpha(paint.active, paint.active_alpha),
+                        );
+                    }
+                }
+            }
+            consumed += n;
+            row_y += row_h;
+        }
+    }
+}
+
+/// 播放页歌词单行绘制（支持 11 档字重、描边、对齐、横排/竖排、自动换行、逐字扫色）。
+///
+/// `progress`：Some 表示逐字扫色（0~1），None 表示普通单行。
+/// 横排用真实字形宽度求扫光边界（中英混排不错位）；竖排逐字自上而下排列。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_lyric_line(
+    painter: &egui::Painter,
+    ui: &egui::Ui,
+    region: Rect,
+    text: &str,
+    size: f32,
+    weight_index: usize,
+    paint: LyricPaint,
+    progress: Option<f32>,
+    align: crate::core::lyric_style::TextAlign,
+    vertical: bool,
+    stroke_width: u8,
+    blur: f32,
+    letter_spacing: f32,
+    auto_wrap: bool,
+) {
+    use crate::core::lyric_style::TextAlign as A;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let font = crate::fonts::font_for_weight(size, weight_index);
+    let clip = painter.with_clip_rect(region);
+
+    // 非当前行的景深虚化：仅对普通行（无扫色）生效，按高斯核多次半透明叠加。
+    if blur > 0.0 && progress.is_none() && !vertical {
+        let fill = with_alpha(paint.base, paint.base_alpha);
+        if fill.a() < 4 {
+            return;
+        }
+        let galley = lyric_galley(ui, text, font, letter_spacing, None);
+        let gw = galley.size().x;
+        let x = match align {
+            A::Left => region.left(),
+            A::Center => region.center().x - gw / 2.0,
+            A::Right | A::Justify => region.right() - gw,
+        };
+        let text_y = region.center().y - galley.size().y / 2.0 + size * 0.045;
+        let s = blur.clamp(0.0, 1.0);
+        let radius = 1.0 + s * 6.0;
+        let samples = if fill.a() < 90 {
+            samples_from(&KERNEL_3, 3, radius)
+        } else {
+            samples_from(&KERNEL_5, 5, radius * 0.5)
+        };
+        for (dx, dy, w) in samples {
+            let a = (fill.a() as f32 * w).clamp(0.0, 255.0) as u8;
+            if a == 0 {
+                continue;
+            }
+            clip.galley(
+                pos2(x + dx, text_y + dy),
+                galley.clone(),
+                with_alpha(fill, a),
+            );
+        }
+        return;
+    }
+
+    if vertical {
+        // 竖排：逐字自上而下，一列显示；对齐决定该列在 region 内的水平位置。
+        // 字距随「行内间距」倍率微调，默认 0.1 时接近字高的 1.1 倍（对齐 BetterLyrics）。
+        let char_h = size * (1.02 + letter_spacing * 0.18);
+        let total_h = char_h * chars.len() as f32;
+        let start_y = region.center().y - total_h / 2.0;
+        let col_w = size;
+        let col_x = match align {
+            A::Left => region.left(),
+            A::Center => region.center().x - col_w / 2.0,
+            A::Right | A::Justify => region.right() - col_w,
+        };
+        let prog_chars = progress.unwrap_or(0.0) * chars.len() as f32;
+        let active_paint = LyricPaint {
+            base: paint.active,
+            active: paint.active,
+            stroke: paint.stroke,
+            base_alpha: paint.active_alpha,
+            active_alpha: paint.active_alpha,
+            stroke_alpha: paint.stroke_alpha,
+        };
+        // 描边 / 假粗向外扩的余量：扫色裁剪四周都留出来，否则字缘描边被切掉。
+        let pad = stroke_width as f32 * 0.7 + 0.6;
+        for (i, _) in chars.iter().enumerate() {
+            // 竖排逐字自上而下：先画未播底色，再按进度小数裁剪出已进入的字高画扫色，
+            // 与横排一样做到字内平滑、不整字跳变。
+            let ch = chars[i];
+            let g = single_line(ui, &ch.to_string(), font.clone(), Color32::PLACEHOLDER);
+            let cell = pos2(col_x, start_y + i as f32 * char_h);
+            // 字形真实高度约 1.2×字号，比字格高：在字格内垂直居中，
+            // 扫色裁剪也按真实字形高算（原来按字格高裁，字底永远扫不到）。
+            let glyph_h = g.size().y;
+            let glyph_top = cell.y + (char_h - glyph_h) / 2.0;
+            let origin = pos2(cell.x, glyph_top);
+            paint_lyric_galley(&clip, origin, &g, paint, None, weight_index, stroke_width);
+            if progress.is_some() {
+                let into = (prog_chars - i as f32).clamp(0.0, 1.0);
+                if into > 0.0 {
+                    let bottom = glyph_top + glyph_h * into;
+                    let row_clip = clip.with_clip_rect(Rect::from_min_max(
+                        pos2(cell.x - pad, glyph_top - pad),
+                        pos2(cell.x + col_w + pad, bottom),
+                    ));
+                    paint_lyric_galley(
+                        &row_clip,
+                        origin,
+                        &g,
+                        active_paint,
+                        None,
+                        weight_index,
+                        stroke_width,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // 横排：整行 galley（可折行），用 PLACEHOLDER 生成以便 base / active 分别作回退色。
+    // 行内间距按字号缩放：设置里的倍率(0.1~2.0)映射到 points，大小字都可见。
+    let letter_points = letter_spacing * size * 0.12;
+    let galley = lyric_galley(
+        ui,
+        text,
+        font,
+        letter_points,
+        if auto_wrap {
+            Some(region.width() - 4.0)
+        } else {
+            None
+        },
+    );
+    let gw = galley.size().x;
+    let gh = galley.size().y;
+    let x = match align {
+        A::Left => region.left(),
+        A::Center => region.center().x - gw / 2.0,
+        // 左右交替由调用方按行号解析成左/右再传入；直接传 Justify 时兜底右贴边。
+        A::Right | A::Justify => region.right() - gw,
+    };
+    let y = region.center().y - gh / 2.0 + size * 0.045;
+    paint_lyric_galley(
+        &clip,
+        pos2(x, y),
+        &galley,
+        paint,
+        progress,
+        weight_index,
+        stroke_width,
+    );
+}
+
+/// 卡拉 OK 整行染色：播放页已改用 [`draw_lyric_line`]；此函数保留供预览/外部复用。
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn karaoke(
     painter: &egui::Painter,

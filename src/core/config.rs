@@ -120,6 +120,9 @@ pub struct Config {
     /// 非当前行毛玻璃模糊强度（0~1），越大越虚；0 时即便开启也不模糊
     #[serde(default = "default_half")]
     pub lyric_blur_strength: f32,
+    /// 歌词样式完整配置（对齐 BetterLyrics LyricsStyleSettings），缺省时全部取默认值
+    #[serde(default)]
+    pub lyric_style: crate::core::lyric_style::LyricStyleConfig,
     /// 封面呼吸光圈驱动：off（正常呼吸）/ none（整圈关闭）/ rms（能量探针）/ fft（频段驱动）
     #[serde(default = "default_glow_driver")]
     pub glow_driver: String,
@@ -284,6 +287,7 @@ impl Default for Config {
             lyric_bold: true,
             lyric_blur_others: false,
             lyric_blur_strength: 0.5,
+            lyric_style: crate::core::lyric_style::LyricStyleConfig::default(),
             glow_driver: default_glow_driver(),
             aurora_mode: default_aurora_mode(),
             list_mode: default_list_mode(),

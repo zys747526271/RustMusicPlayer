@@ -127,6 +127,7 @@ pub fn button(
 /// 等页面的顶部切换。宽度自动铺满可用宽度，返回新选中项索引。
 pub fn segmented_apple(
     ui: &mut egui::Ui,
+    id_salt: &str,
     labels: &[&str],
     selected: usize,
     p: Palette,
@@ -135,7 +136,8 @@ pub fn segmented_apple(
     if labels.is_empty() {
         return None;
     }
-    let seg_w = ui.available_width().max(180.0);
+    // 严格使用可用宽度：不再用 180px 兜底反向撑大父容器（设置窗体曾被滑条/分段撑宽）。
+    let seg_w = ui.available_width().max(120.0);
     let seg_h = 36.0;
     let (seg_rect, _) = ui.allocate_exact_size(vec2(seg_w, seg_h), Sense::hover());
     // 轨道：与按钮同款的浅灰底，明暗主题自动适配。
@@ -154,7 +156,11 @@ pub fn segmented_apple(
             vec2(cell_w, seg_h - pad * 2.0),
         );
         let response = ui
-            .interact(cell, ui.scope_id().with(("seg_apple", i)), Sense::click())
+            .interact(
+                cell,
+                ui.scope_id().with(("seg_apple", id_salt, i)),
+                Sense::click(),
+            )
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = selected == i;
         if active {
@@ -175,7 +181,9 @@ pub fn segmented_apple(
                 .rect_filled(cell, theme::RADIUS - 4.0, p.hover_wash());
         }
         let color = if active { accent } else { p.text_muted };
-        theme::text_center(ui.painter(), ui, cell, label, 12.0, color);
+        // 段格太窄时（窄屏 + 多段）标签字号自适应收缩，不溢出段格。
+        let label_size = theme::fitted_size(ui, label, 12.0, cell_w - 6.0, 0.7);
+        theme::text_center(ui.painter(), ui, cell, label, label_size, color);
         if response.clicked() {
             changed = Some(i);
         }

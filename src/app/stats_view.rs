@@ -43,9 +43,14 @@ impl MusicApp {
         if self.stats_tab >= Self::STATS_TABS.len() {
             self.stats_tab = 0;
         }
-        if let Some(index) =
-            widgets::segmented_apple(ui, &Self::STATS_TABS, self.stats_tab, p, self.accent())
-        {
+        if let Some(index) = widgets::segmented_apple(
+            ui,
+            "stats_tabs",
+            &Self::STATS_TABS,
+            self.stats_tab,
+            p,
+            self.accent(),
+        ) {
             self.stats_tab = index;
         }
         ui.add_space(12.0);

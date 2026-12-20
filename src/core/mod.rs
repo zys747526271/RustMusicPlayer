@@ -10,6 +10,7 @@ pub(crate) mod greeting;
 pub(crate) mod heat;
 pub(crate) mod keymap;
 pub(crate) mod library;
+pub(crate) mod lyric_style;
 pub(crate) mod lyrics;
 pub(crate) mod marquee;
 pub(crate) mod paging;

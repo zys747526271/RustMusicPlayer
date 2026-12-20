@@ -44,6 +44,25 @@ pub fn font(size: f32, bold: bool) -> egui::FontId {
     egui::FontId::new(size, family(bold))
 }
 
+/// 按 BetterLyrics 的 11 档字重取字族。
+///
+/// 项目内嵌 Noto Sans SC 只有 Regular / Bold 两档，无法渲染 11 个真实字重。
+/// 这里用「系统字体 + 内嵌兜底」做最接近的映射：
+/// - Thin / ExtraLight / Light / SemiLight（0~3）→ 系统细体 msyhl（雅黑 Light），兜底 Regular
+/// - Normal / Medium / SemiLight（4~6）→ 常规族
+/// - Bold / ExtraBold / Black / ExtraBlack（7~10）→ 粗体族（内嵌 Noto Bold）
+/// 索引来自 `FontWeight::index()`（0..10）。
+pub fn font_for_weight(size: f32, weight_index: usize) -> egui::FontId {
+    match weight_index {
+        0..=3 => egui::FontId::new(size, egui::FontFamily::Name(LIGHT.into())),
+        4..=6 => egui::FontId::new(size, egui::FontFamily::Proportional),
+        _ => egui::FontId::new(size, egui::FontFamily::Name(BOLD.into())),
+    }
+}
+
+/// 细体字族名（映射 BetterLyrics 的 Thin~SemiLight）。
+pub const LIGHT: &str = "ui-light";
+
 /// 注册字体。重复调用是幂等的（每帧都会走一次全局样式，但字体只设置一次）。
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -114,6 +133,20 @@ pub fn setup(ctx: &egui::Context) {
         .families
         .insert(egui::FontFamily::Name(BOLD.into()), bold_chain);
 
+    // 细体族：优先用系统雅黑 Light（msyhl.ttc），缺失时回退到常规族。
+    // 用于 BetterLyrics 11 档字重里的 Thin~SemiLight 四档。
+    let mut light_chain: Vec<String> = Vec::new();
+    if let Some(light) = system_light_font(&mut fonts) {
+        light_chain.push(light);
+    }
+    light_chain.extend(proportional_chain.iter().cloned());
+    if light_chain.is_empty() {
+        light_chain.push("Ubuntu-Light".to_owned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(LIGHT.into()), light_chain);
+
     ctx.set_fonts(fonts);
     tracing::info!(
         bundled_regular = loaded_regular,
@@ -165,6 +198,27 @@ fn looks_like_font(bytes: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// 细体字重候选：雅黑 Light。缺失时 `font_for_weight` 会回退到常规族。
+fn system_light_font(fonts: &mut egui::FontDefinitions) -> Option<String> {
+    let candidates = [
+        ("system-light", r"C:\Windows\Fonts\msyhl.ttc"),
+        ("system-light-deng", r"C:\Windows\Fonts\Dengl.ttf"),
+    ];
+    for (key, path) in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if !looks_like_font(&bytes) {
+            continue;
+        }
+        fonts
+            .font_data
+            .insert(key.to_owned(), egui::FontData::from_owned(bytes).into());
+        return Some(key.to_owned());
+    }
+    None
 }
 
 /// 内置字体缺失时用系统中文兜底：雅黑 > 黑体。
