@@ -205,9 +205,13 @@ impl MusicApp {
 
     // ---------------------------------------------------------------- 歌词样式控件辅助（Apple 分组风格）
 
-    /// BetterLyrics 风格折叠分组：标题行（左侧语义图标 + 名称 + 右侧当前值摘要 + 展开箭头）
+    /// BetterLyrics 风格折叠分组：标题行（左侧语义图标 + 名称 + 右侧当前值摘要 + 恢复按钮 + 展开箭头）
     /// 与展开内容合并为**一张连续卡片**（上圆角标题 + 下圆角内容），不再出现
     /// 「标题一条、内容另一条且宽度不一致」的碎裂布局。点击标题行展开/收起。
+    ///
+    /// `reset_enabled` 为 true 时在标题行右侧显示可点击的「恢复」按钮，
+    /// 点击只重置本分组参数（返回值 true），不影响其它分组；已在默认值时按钮置灰。
+    #[allow(clippy::too_many_arguments)]
     fn style_group(
         &self,
         ui: &mut egui::Ui,
@@ -218,8 +222,9 @@ impl MusicApp {
         title: &str,
         summary: &str,
         default_open: bool,
+        reset_enabled: bool,
         add: impl FnOnce(&mut egui::Ui),
-    ) {
+    ) -> bool {
         let state_id = ui.scope_id().with(("fold_state", key));
         let open = ui
             .data(|d| d.get_temp::<bool>(state_id))
@@ -264,9 +269,14 @@ impl MusicApp {
             accent,
         );
         // 右侧摘要：先量宽再右对齐，长摘要在标题与摘要之间自动省略，不再截成「已播 1…」。
+        // 标题行自右向左依次为：折叠箭头（chev_w）→ 恢复按钮（reset_w）→ 当前值摘要 → 标题。
         let chev_w = 30.0;
+        let reset_w = 42.0;
+        let reset_gap = 4.0;
         let title_x = row.left() + 42.0;
-        let max_summary_w = (full_w * 0.52).max(60.0);
+        let max_summary_w = (full_w * 0.52)
+            .min(row.width() - 42.0 - chev_w - reset_w - reset_gap - 6.0 - 60.0)
+            .max(40.0);
         let summary_galley = if summary.is_empty() {
             None
         } else {
@@ -279,7 +289,8 @@ impl MusicApp {
             ))
         };
         let summary_w = summary_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
-        let title_w = (row.width() - 42.0 - chev_w - summary_w - 14.0).max(40.0);
+        let title_w = (row.width() - 42.0 - chev_w - reset_w - reset_gap - summary_w - 14.0)
+            .max(40.0);
         theme::text_in(
             ui.painter(),
             ui,
@@ -288,8 +299,54 @@ impl MusicApp {
             12.5,
             p.text,
         );
+        // 恢复按钮：标题行内的小胶囊，右边缘紧贴折叠箭头左侧；不占用展开内容区的布局。
+        let reset_rect = Rect::from_center_size(
+            pos2(
+                row.right() - chev_w - reset_gap - reset_w / 2.0,
+                row.center().y,
+            ),
+            vec2(reset_w, 22.0),
+        );
+        let reset_resp = ui.interact(
+            reset_rect,
+            ui.scope_id().with(("group_reset", key)),
+            if reset_enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let reset_hover = reset_enabled && reset_resp.hovered();
+        let reset_fill = if !reset_enabled {
+            theme::with_alpha(p.text_muted, 8)
+        } else if reset_hover {
+            theme::with_alpha(accent, 34)
+        } else {
+            theme::with_alpha(p.text_muted, 20)
+        };
+        ui.painter()
+            .rect_filled(reset_rect, reset_rect.height() / 2.0, reset_fill);
+        let reset_fg = if !reset_enabled {
+            theme::with_alpha(p.text_dim, 130)
+        } else if reset_hover {
+            accent
+        } else {
+            p.text_muted
+        };
+        theme::text_center(ui.painter(), ui, reset_rect, "恢复", 10.5, reset_fg);
+        let reset_resp = reset_resp.on_hover_text(if reset_enabled {
+            format!("恢复「{}」的默认参数", title)
+        } else {
+            "已是默认参数".to_string()
+        });
+        if reset_enabled {
+            reset_resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+        }
+        let reset_clicked = reset_enabled && reset_resp.clicked();
+
         if let Some(g) = summary_galley {
-            let x = row.right() - chev_w - 6.0 - g.size().x;
+            // 摘要右边界让出恢复按钮的位置，避免与其重叠。
+            let x = reset_rect.left() - 6.0 - g.size().x;
             let y = row.center().y - g.size().y / 2.0;
             ui.painter().galley(pos2(x, y), g, p.text_dim);
         }
@@ -304,7 +361,7 @@ impl MusicApp {
             },
             p.text_muted,
         );
-        if resp.clicked() {
+        if resp.clicked() && !reset_clicked {
             ui.data_mut(|d| d.insert_temp(state_id, !open));
         }
         if open {
@@ -326,6 +383,7 @@ impl MusicApp {
                 });
         }
         ui.add_space(8.0);
+        reset_clicked
     }
 
     /// 分组内细分隔线（首尾不画，交由卡片边距留白）。
@@ -600,7 +658,9 @@ impl MusicApp {
         ui.add_space(4.0);
     }
 
-    /// 一行枚举选择：标签 + 公共分段控件（单行居中）。
+    /// 一行枚举选择：标签 + 公共分段控件（单行居中）。`enabled=false` 时置灰不可选，
+    /// 悬停提示 `disabled_tip`。
+    #[allow(clippy::too_many_arguments)]
     fn style_enum<T: Copy + PartialEq>(
         &self,
         ui: &mut egui::Ui,
@@ -610,10 +670,25 @@ impl MusicApp {
         options: &[T],
         labels: &[&str],
         current: &mut T,
+        enabled: bool,
+        disabled_tip: &str,
     ) {
-        ui.label(theme::rich(label, 11.5, p.text));
+        ui.label(theme::rich(
+            label,
+            11.5,
+            if enabled { p.text } else { p.text_dim },
+        ));
         let selected = options.iter().position(|o| *o == *current).unwrap_or(0);
-        if let Some(i) = widgets::segmented_apple(ui, label, labels, selected, p, accent) {
+        if let Some(i) = widgets::segmented_apple_ex(
+            ui,
+            label,
+            labels,
+            selected,
+            p,
+            accent,
+            enabled,
+            disabled_tip,
+        ) {
             *current = options[i];
         }
         ui.add_space(2.0);
@@ -792,7 +867,8 @@ impl MusicApp {
         sing: &mut String,
     ) {
         use crate::core::lyric_style::{
-            FontColorType as FCT, FontWeight, LayoutMode, LayoutOrientation, TextAlign,
+            FontColorType as FCT, FontWeight, LayoutMode, LayoutOrientation, StyleGroup, TextAlign,
+            VerticalAlign,
         };
         // 工作副本：控件 writes 到这里，帧末统一回写并保存（实时生效）。
         let mut st = self.config.lyric_style.clone();
@@ -867,7 +943,7 @@ impl MusicApp {
         } else {
             format!("{}px", st.original_font_size)
         };
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
@@ -876,6 +952,7 @@ impl MusicApp {
             "字号",
             &font_summary,
             true,
+            !st.group_is_default(StyleGroup::FontSize),
             |ui| {
                 self.style_toggle(
                     ui,
@@ -890,10 +967,12 @@ impl MusicApp {
                 self.style_slider(ui, p, "原文字号", &mut v, 12.0, 72.0, 1.0, "px");
                 st.original_font_size = v as u16;
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::FontSize);
+        }
 
         // ---------------- 透明度
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
@@ -905,6 +984,7 @@ impl MusicApp {
                 st.played_opacity, st.unplayed_opacity
             ),
             false,
+            !st.group_is_default(StyleGroup::Opacity),
             |ui| {
                 let mut v = st.played_opacity as f32;
                 self.style_slider(ui, p, "原文（已播放）", &mut v, 0.0, 100.0, 1.0, "%");
@@ -914,29 +994,60 @@ impl MusicApp {
                 self.style_slider(ui, p, "原文（未播放）", &mut v, 0.0, 100.0, 1.0, "%");
                 st.unplayed_opacity = v as u8;
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::Opacity);
+        }
 
         // ---------------- 对齐与排版方向
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
             "layout",
             Icon::Sort,
             "对齐与排版",
-            &format!("{} / {}", st.alignment.label(), st.orientation.label()),
+            &if st.orientation == LayoutOrientation::Vertical {
+                format!(
+                    "{} / {}",
+                    st.vertical_alignment.label(),
+                    st.orientation.label()
+                )
+            } else {
+                format!("{} / {}", st.alignment.label(), st.orientation.label())
+            },
             false,
+            !st.group_is_default(StyleGroup::Layout),
             |ui| {
-                let align_labels: Vec<&str> = TextAlign::ALL.iter().map(|a| a.label()).collect();
-                self.style_enum(
-                    ui,
-                    p,
-                    accent,
-                    "对齐方式",
-                    &TextAlign::ALL,
-                    &align_labels,
-                    &mut st.alignment,
-                );
+                // 对齐方式随排版方向自动切换：横排为左/中/右/左右交替，竖排为顶/中/底/上下交替。
+                if st.orientation == LayoutOrientation::Vertical {
+                    let align_labels: Vec<&str> =
+                        VerticalAlign::ALL.iter().map(|a| a.label()).collect();
+                    self.style_enum(
+                        ui,
+                        p,
+                        accent,
+                        "对齐方式",
+                        &VerticalAlign::ALL,
+                        &align_labels,
+                        &mut st.vertical_alignment,
+                        true,
+                        "",
+                    );
+                } else {
+                    let align_labels: Vec<&str> =
+                        TextAlign::ALL.iter().map(|a| a.label()).collect();
+                    self.style_enum(
+                        ui,
+                        p,
+                        accent,
+                        "对齐方式",
+                        &TextAlign::ALL,
+                        &align_labels,
+                        &mut st.alignment,
+                        true,
+                        "",
+                    );
+                }
                 self.style_sep(ui, p, false);
                 // 当前歌词源（LRC）不含逐行对齐信息，此开关暂无数据可用 → 明确标注待接入并禁用。
                 self.style_toggle(
@@ -950,6 +1061,7 @@ impl MusicApp {
                 self.style_sep(ui, p, false);
                 let orient_labels: Vec<&str> =
                     LayoutOrientation::ALL.iter().map(|o| o.label()).collect();
+                let prev_orient = st.orientation;
                 self.style_enum(
                     ui,
                     p,
@@ -958,19 +1070,52 @@ impl MusicApp {
                     &LayoutOrientation::ALL,
                     &orient_labels,
                     &mut st.orientation,
+                    true,
+                    "",
                 );
+                // 切换排版方向时对齐方式自动切换到对应语义并保留原选择的相对位置：
+                // 左→顶部、居中→居中、右→底部、左右交替→上下交替，反之亦然。
+                if st.orientation != prev_orient {
+                    match st.orientation {
+                        LayoutOrientation::Vertical => {
+                            st.vertical_alignment = match st.alignment {
+                                TextAlign::Left => VerticalAlign::Top,
+                                TextAlign::Center => VerticalAlign::Center,
+                                TextAlign::Right => VerticalAlign::Bottom,
+                                TextAlign::Justify => VerticalAlign::Alternate,
+                            };
+                        }
+                        LayoutOrientation::Horizontal => {
+                            st.alignment = match st.vertical_alignment {
+                                VerticalAlign::Top => TextAlign::Left,
+                                VerticalAlign::Center => TextAlign::Center,
+                                VerticalAlign::Bottom => TextAlign::Right,
+                                VerticalAlign::Alternate => TextAlign::Justify,
+                            };
+                        }
+                    }
+                }
                 self.style_sep(ui, p, false);
                 self.style_toggle(ui, p, "自动换行", &mut st.auto_wrap, "长歌词折行显示", true);
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::Layout);
+        }
 
-        // ---------------- 布局模式
+        // ---------------- 布局模式（竖排时「行」对应竖列：固定行数=纵线/列数）
+        let layout_vertical = st.orientation == LayoutOrientation::Vertical;
         let mode_summary = if st.layout_mode == LayoutMode::Continuous {
-            format!("连续 / 位置 {}%", st.playing_line_top_offset)
+            if layout_vertical {
+                format!("连续 / 纵向 {}%", st.playing_line_top_offset)
+            } else {
+                format!("连续 / 位置 {}%", st.playing_line_top_offset)
+            }
+        } else if layout_vertical {
+            format!("固定 {} 列", st.fixed_row_count)
         } else {
             format!("固定 {} 行", st.fixed_row_count)
         };
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
@@ -979,6 +1124,7 @@ impl MusicApp {
             "排版方式",
             &mode_summary,
             false,
+            !st.group_is_default(StyleGroup::LayoutMode),
             |ui| {
                 let mode_labels: Vec<&str> = LayoutMode::ALL.iter().map(|m| m.label()).collect();
                 self.style_enum(
@@ -989,22 +1135,51 @@ impl MusicApp {
                     &LayoutMode::ALL,
                     &mode_labels,
                     &mut st.layout_mode,
+                    true,
+                    "",
                 );
                 self.style_sep(ui, p, false);
+                let vertical_l = st.orientation == LayoutOrientation::Vertical;
                 if st.layout_mode == LayoutMode::Continuous {
                     let mut v = st.playing_line_top_offset as f32;
-                    self.style_slider(ui, p, "播放行垂直位置", &mut v, 1.0, 99.0, 1.0, "%");
+                    self.style_slider(
+                        ui,
+                        p,
+                        if vertical_l {
+                            "播放行纵向位置"
+                        } else {
+                            "播放行垂直位置"
+                        },
+                        &mut v,
+                        1.0,
+                        99.0,
+                        1.0,
+                        "%",
+                    );
                     st.playing_line_top_offset = v as u8;
                 } else {
                     let mut v = st.fixed_row_count as f32;
-                    self.style_slider(ui, p, "固定行数", &mut v, 1.0, 10.0, 1.0, "行");
+                    self.style_slider(
+                        ui,
+                        p,
+                        if vertical_l { "固定列数" } else { "固定行数" },
+                        &mut v,
+                        1.0,
+                        10.0,
+                        1.0,
+                        if vertical_l { "列" } else { "行" },
+                    );
                     st.fixed_row_count = v as u8;
                     self.style_sep(ui, p, false);
                     let mut v = st.fixed_row_playing_position as f32;
                     self.style_slider(
                         ui,
                         p,
-                        "播放行所在行",
+                        if vertical_l {
+                            "播放行所在列"
+                        } else {
+                            "播放行所在行"
+                        },
                         &mut v,
                         1.0,
                         st.fixed_row_count.max(1) as f32,
@@ -1014,34 +1189,74 @@ impl MusicApp {
                     st.fixed_row_playing_position = v as u8;
                 }
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::LayoutMode);
+        }
 
-        // ---------------- 行距与字符间距
-        self.style_group(
+        // ---------------- 行距与字符间距（竖排：整体=句与句左右列距，行内=每个字上下字距）
+        let spacing_vertical = st.orientation == LayoutOrientation::Vertical;
+        if self.style_group(
             ui,
             p,
             accent,
             "spacing",
             Icon::Equalizer,
             "行间距",
-            &format!(
-                "整体 {:.1}x / 行内 {:.1}x",
-                st.line_overall_spacing, st.line_inner_spacing
-            ),
+            &if spacing_vertical {
+                format!(
+                    "列距 {:.1}x / 字距 {:.1}x",
+                    st.line_overall_spacing, st.line_inner_spacing
+                )
+            } else {
+                format!(
+                    "整体 {:.1}x / 行内 {:.1}x",
+                    st.line_overall_spacing, st.line_inner_spacing
+                )
+            },
             false,
+            !st.group_is_default(StyleGroup::Spacing),
             |ui| {
+                let vertical_s = st.orientation == LayoutOrientation::Vertical;
                 let mut v = st.line_overall_spacing;
-                self.style_slider(ui, p, "整体行间距", &mut v, 0.0, 2.0, 0.1, "x");
+                self.style_slider(
+                    ui,
+                    p,
+                    if vertical_s {
+                        "整体列间距（每句左右）"
+                    } else {
+                        "整体行间距"
+                    },
+                    &mut v,
+                    0.0,
+                    2.0,
+                    0.1,
+                    "x",
+                );
                 st.line_overall_spacing = v;
                 self.style_sep(ui, p, false);
                 let mut v = st.line_inner_spacing;
-                self.style_slider(ui, p, "行内间距（字间距）", &mut v, -0.1, 2.0, 0.1, "x");
+                self.style_slider(
+                    ui,
+                    p,
+                    if vertical_s {
+                        "字间距（每字上下）"
+                    } else {
+                        "行内间距（字间距）"
+                    },
+                    &mut v,
+                    -0.1,
+                    2.0,
+                    0.1,
+                    "x",
+                );
                 st.line_inner_spacing = v;
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::Spacing);
+        }
 
         // ---------------- 字体
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
@@ -1054,6 +1269,7 @@ impl MusicApp {
                 st.font_stroke_width
             ),
             false,
+            !st.group_is_default(StyleGroup::Font),
             |ui| {
                 // 字重 11 档：用档位名作为数值显示，拖动真实切换 0~10。
                 let mut v = st.font_weight.index() as f32;
@@ -1067,10 +1283,16 @@ impl MusicApp {
                 self.style_slider(ui, p, "歌词描边宽度", &mut v, 0.0, 10.0, 1.0, "px");
                 st.font_stroke_width = v as u8;
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::Font);
+        }
 
         // ---------------- 字体颜色：5 组 × 3 模式（统一布局，移除预设配色）
-        self.style_group(
+        // 旧「底色 / 扫色」字段若残留非默认值，渲染层兼容逻辑会覆盖新配色组，
+        // 因此这里也把旧字段视为「可恢复」，点恢复时一并清掉。
+        let colors_legacy_dirty = !base.trim().is_empty()
+            || (!sing.trim().is_empty() && !sing.trim().eq_ignore_ascii_case("auto"));
+        if self.style_group(
             ui,
             p,
             accent,
@@ -1079,6 +1301,7 @@ impl MusicApp {
             "字体颜色",
             "5 组配色",
             false,
+            !st.group_is_default(StyleGroup::Colors) || colors_legacy_dirty,
             |ui| {
                 // 背景字（非当前行）：与旧「底色」字段联动
                 self.style_color_row(
@@ -1145,10 +1368,15 @@ impl MusicApp {
                     &mut st.custom_unplayed_stroke_color,
                 );
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::Colors);
+            // 旧「底色 / 扫色」兼容字段同步回到默认语义，避免残留的旧色值覆盖新配色组。
+            base.clear();
+            *sing = "auto".to_string();
+        }
 
         // ---------------- 歌词层顺序
-        self.style_group(
+        if self.style_group(
             ui,
             p,
             accent,
@@ -1157,6 +1385,7 @@ impl MusicApp {
             "歌词层顺序",
             "原文 / 译文 / 拼音",
             false,
+            !st.group_is_default(StyleGroup::LayerOrder),
             |ui| {
                 ui.label(theme::rich(
                     "从上到下决定绘制先后；译文 / 拼音需歌词源分层后生效。",
@@ -1172,7 +1401,9 @@ impl MusicApp {
                     ));
                 }
             },
-        );
+        ) {
+            st.reset_group(StyleGroup::LayerOrder);
+        }
 
         ui.label(theme::rich(
             "说明：拼音 / 译文 / 内嵌对齐需要歌词文件提供对应分层或标记；当前 LRC 仅含原文与逐字时间轴，相关项暂不生效。",

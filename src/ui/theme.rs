@@ -641,6 +641,8 @@ pub struct LyricVisual {
     pub unplayed_opacity: f32,
     /// 对齐方式
     pub alignment: crate::core::lyric_style::TextAlign,
+    /// 竖排上下对齐方式（顶部 / 居中 / 底部 / 上下交替）
+    pub vertical_alignment: crate::core::lyric_style::VerticalAlign,
     /// 排版方向
     pub orientation: crate::core::lyric_style::LayoutOrientation,
     /// 布局模式
@@ -746,6 +748,7 @@ impl LyricVisual {
             played_opacity: s.played_opacity as f32 / 100.0,
             unplayed_opacity: s.unplayed_opacity as f32 / 100.0,
             alignment: s.alignment,
+            vertical_alignment: s.vertical_alignment,
             orientation: s.orientation,
             layout_mode: s.layout_mode,
             line_spacing: s.line_overall_spacing.clamp(0.0, 2.0),
@@ -1757,23 +1760,74 @@ fn lyric_galley(
     ui.ctx().fonts_mut(|f| f.layout_job(job))
 }
 
-/// 歌词按指定宽度折行后的真实高度：播放页用它预留行高，
-/// 大字号长句折成多行时行高跟着实测值走，不再被裁掉下半截。
-pub fn lyric_wrapped_height(
+/// 竖排整句的字号适配：按真实字形盒高计算在 `avail_h` 内从上到下完整放下的最大字号。
+/// 与 [`draw_lyric_line`] 竖排分支共用同一套字格高度规则，保证顶端对齐后不溢出、不重叠。
+pub fn vertical_lyric_fit_size(
+    _ui: &egui::Ui,
+    text: &str,
+    _weight_index: usize,
+    letter_spacing: f32,
+    base_size: f32,
+    avail_h: f32,
+) -> f32 {
+    let n = text.chars().count().max(1) as f32;
+    if base_size <= 0.0 {
+        return base_size;
+    }
+    // 竖排「行内间距」= 每个字上下的字格倍率：默认 0.1 → 1.1×字号，0 → 紧贴，2.0 → 3×字号。
+    let cell_ratio = (1.0 + letter_spacing).max(0.7);
+    let fit = avail_h.max(1.0) / (n * cell_ratio);
+    base_size.min(fit).max(8.0)
+}
+
+/// 长歌词自动换行：按真实字形宽度把一句拆成多行/多段（每段当作独立行排版）。
+/// 采用均衡分行：先按最大宽度确定行数，再让每行宽度尽量接近平均值，避免末行只剩一两个字。
+/// `max_width` 为可用宽度；放得下时原样返回一行。
+pub fn wrap_lyric_rows(
     ui: &egui::Ui,
     text: &str,
     size: f32,
     weight_index: usize,
     letter_spacing: f32,
-    wrap_width: f32,
-) -> f32 {
-    if text.is_empty() {
-        return size;
+    max_width: f32,
+) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
     }
     let font = crate::fonts::font_for_weight(size, weight_index);
     let letter_points = letter_spacing * size * 0.12;
-    let galley = lyric_galley(ui, text, font, letter_points, Some(wrap_width.max(24.0)));
-    galley.size().y.max(size)
+    let galley = lyric_galley(ui, text, font, letter_points, None);
+    let glyphs = galley.rows.first().map(|r| r.glyphs.as_slice()).unwrap_or(&[]);
+    let widths: Vec<f32> = if glyphs.len() == chars.len() {
+        glyphs.iter().map(|g| g.advance_width.max(0.0)).collect()
+    } else {
+        vec![size.max(1.0); chars.len()]
+    };
+    let max_w = max_width.max(size.max(1.0) * 2.0);
+    let total: f32 = widths.iter().sum();
+    if total <= max_w {
+        return vec![text.to_string()];
+    }
+    let row_count = (total / max_w).ceil().max(2.0) as usize;
+    let target = (total / row_count as f32).min(max_w);
+    let mut rows = Vec::with_capacity(row_count);
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    for (ch, w) in chars.iter().zip(widths.iter()) {
+        // 行数已够时余下字符全部并入最后一行，避免多切出空行/单字行。
+        let last_row = rows.len() + 1 >= row_count;
+        if !cur.is_empty() && !last_row && cur_w + *w > target {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+        }
+        cur.push(*ch);
+        cur_w += *w;
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(cur);
+    }
+    rows
 }
 
 /// 绘制一个 galley 的描边 + 底色 + 逐字扫色（支持多行折行）。
@@ -1879,6 +1933,7 @@ pub fn draw_lyric_line(
     paint: LyricPaint,
     progress: Option<f32>,
     align: crate::core::lyric_style::TextAlign,
+    valign: crate::core::lyric_style::VerticalAlign,
     vertical: bool,
     stroke_width: u8,
     blur: f32,
@@ -1929,58 +1984,88 @@ pub fn draw_lyric_line(
     }
 
     if vertical {
-        // 竖排：逐字自上而下，一列显示；对齐决定该列在 region 内的水平位置。
+        // 竖排：顶端对齐，逐字自上而下排成一列；列在 region 内水平居中
+        // （竖排不使用对齐方式，设置页里该控件会置灰）。
         // 字距随「行内间距」倍率微调，默认 0.1 时接近字高的 1.1 倍（对齐 BetterLyrics）。
-        let char_h = size * (1.02 + letter_spacing * 0.18);
-        let total_h = char_h * chars.len() as f32;
-        let start_y = region.center().y - total_h / 2.0;
-        let col_w = size;
-        let col_x = match align {
-            A::Left => region.left(),
-            A::Center => region.center().x - col_w / 2.0,
-            A::Right | A::Justify => region.right() - col_w,
+        let n = chars.len();
+        let glyphs: Vec<std::sync::Arc<egui::Galley>> = chars
+            .iter()
+            .map(|ch| single_line(ui, &ch.to_string(), font.clone(), Color32::PLACEHOLDER))
+            .collect();
+        let nominal_h = size * (1.0 + letter_spacing).max(0.7);
+        // 字格沿用「行内间距」设定的字距（每个字上下的间距），只调整字形在格内居中。
+        // 注意必须先画完整列底色再叠加扫色，否则相邻字会互相覆盖导致扫色缺失。
+        let cell_h = nominal_h;
+        let total_h = cell_h * n as f32;
+        // 竖排对齐：调用方已把「上下交替」按行号解析成顶部 / 底部，这里只处理三种位置。
+        let start_y = match valign {
+            crate::core::lyric_style::VerticalAlign::Top
+            | crate::core::lyric_style::VerticalAlign::Alternate => region.top(),
+            crate::core::lyric_style::VerticalAlign::Center => region.center().y - total_h / 2.0,
+            crate::core::lyric_style::VerticalAlign::Bottom => region.bottom() - total_h,
         };
-        let prog_chars = progress.unwrap_or(0.0) * chars.len() as f32;
-        let active_paint = LyricPaint {
-            base: paint.active,
-            active: paint.active,
-            stroke: paint.stroke,
-            base_alpha: paint.active_alpha,
-            active_alpha: paint.active_alpha,
-            stroke_alpha: paint.stroke_alpha,
+        let cx = region.center().x;
+        let origin_of = |g: &egui::Galley, i: usize| {
+            pos2(
+                cx - g.size().x / 2.0,
+                start_y + i as f32 * cell_h + (cell_h - g.size().y) / 2.0,
+            )
         };
-        // 描边 / 假粗向外扩的余量：扫色裁剪四周都留出来，否则字缘描边被切掉。
-        let pad = stroke_width as f32 * 0.7 + 0.6;
-        for (i, _) in chars.iter().enumerate() {
-            // 竖排逐字自上而下：先画未播底色，再按进度小数裁剪出已进入的字高画扫色，
-            // 与横排一样做到字内平滑、不整字跳变。
-            let ch = chars[i];
-            let g = single_line(ui, &ch.to_string(), font.clone(), Color32::PLACEHOLDER);
-            let cell = pos2(col_x, start_y + i as f32 * char_h);
-            // 字形真实高度约 1.2×字号，比字格高：在字格内垂直居中，
-            // 扫色裁剪也按真实字形高算（原来按字格高裁，字底永远扫不到）。
-            let glyph_h = g.size().y;
-            let glyph_top = cell.y + (char_h - glyph_h) / 2.0;
-            let origin = pos2(cell.x, glyph_top);
-            paint_lyric_galley(&clip, origin, &g, paint, None, weight_index, stroke_width);
-            if progress.is_some() {
-                let into = (prog_chars - i as f32).clamp(0.0, 1.0);
-                if into > 0.0 {
-                    let bottom = glyph_top + glyph_h * into;
-                    let row_clip = clip.with_clip_rect(Rect::from_min_max(
-                        pos2(cell.x - pad, glyph_top - pad),
-                        pos2(cell.x + col_w + pad, bottom),
-                    ));
-                    paint_lyric_galley(
-                        &row_clip,
-                        origin,
-                        &g,
-                        active_paint,
-                        None,
-                        weight_index,
-                        stroke_width,
-                    );
-                }
+        // 第一遍：整列未播底色（含描边）一次画完。
+        for (i, g) in glyphs.iter().enumerate() {
+            paint_lyric_galley(
+                &clip,
+                origin_of(g, i),
+                g,
+                paint,
+                None,
+                weight_index,
+                stroke_width,
+            );
+        }
+        if let Some(progress) = progress {
+            // 第二遍：已唱整字 + 当前字按字内进度自上而下裁剪，字内平滑推进。
+            let filled_f = progress.clamp(0.0, 1.0) * n as f32;
+            let full = (filled_f.floor() as usize).min(n);
+            let frac = (filled_f - full as f32).clamp(0.0, 1.0);
+            let active_paint = LyricPaint {
+                base: paint.active,
+                active: paint.active,
+                stroke: paint.stroke,
+                base_alpha: paint.active_alpha,
+                active_alpha: paint.active_alpha,
+                stroke_alpha: paint.stroke_alpha,
+            };
+            let pad = stroke_width as f32 * 0.7 + 0.6;
+            for i in 0..full {
+                let g = &glyphs[i];
+                paint_lyric_galley(
+                    &clip,
+                    origin_of(g, i),
+                    g,
+                    active_paint,
+                    None,
+                    weight_index,
+                    stroke_width,
+                );
+            }
+            if full < n && frac > 0.0 {
+                let g = &glyphs[full];
+                let origin = origin_of(g, full);
+                let bottom = origin.y + g.size().y * frac;
+                let row_clip = clip.with_clip_rect(Rect::from_min_max(
+                    pos2(origin.x - pad, origin.y - pad),
+                    pos2(origin.x + g.size().x + pad, bottom),
+                ));
+                paint_lyric_galley(
+                    &row_clip,
+                    origin,
+                    g,
+                    active_paint,
+                    None,
+                    weight_index,
+                    stroke_width,
+                );
             }
         }
         return;
@@ -2140,6 +2225,46 @@ pub fn karaoke_words(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_fit_keeps_column_inside_height() {
+        let ctx = egui::Context::default();
+        let avail = 300.0_f32;
+        let text = "一二三四五六七八九十";
+        let mut cases = Vec::new();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for base in [18.0_f32, 40.0, 80.0] {
+                let s = vertical_lyric_fit_size(ui, text, 4, 0.1, base, avail);
+                cases.push((base, s));
+            }
+        });
+        // 测试里不上传纹理，显式清空避免 epaint 在 Drop 时 panic
+        output.textures_delta.clear();
+        for (base, s) in cases {
+            assert!(s <= base && s >= 8.0, "字号应落在 [8, base] 内");
+            let cell = s * (1.0_f32 + 0.1).max(0.7);
+            assert!(
+                cell * text.chars().count() as f32 <= avail + 0.5,
+                "竖排整列高度溢出：cell={cell} base={base} size={s}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_helper_splits_and_preserves_text() {
+        let ctx = egui::Context::default();
+        let text = "千万次落墨只写下这一场注定";
+        let mut rows_out = Vec::new();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            rows_out = wrap_lyric_rows(ui, text, 40.0, 4, 0.1, 220.0);
+            // 宽度足够时不拆分
+            let one = wrap_lyric_rows(ui, "短句", 40.0, 4, 0.1, 220.0);
+            assert_eq!(one.len(), 1);
+        });
+        output.textures_delta.clear();
+        assert!(rows_out.len() >= 2, "长句应拆成多行，实际 {:?}", rows_out);
+        assert_eq!(rows_out.concat(), text, "拆行不得丢字或改字");
+    }
 
     #[test]
     fn hex_color_round_trip() {

@@ -56,6 +56,37 @@ impl LayoutOrientation {
         [LayoutOrientation::Horizontal, LayoutOrientation::Vertical];
 }
 
+/// 竖排歌词的纵向对齐方式（横排用 [`TextAlign`]，竖排自动切换为这一组）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VerticalAlign {
+    /// 顶部对齐：整列从歌词区顶部向下排
+    #[default]
+    Top,
+    /// 居中
+    Center,
+    /// 底部对齐
+    Bottom,
+    /// 上下交替：奇数行（0-based 偶数）顶部、偶数行（奇数）底部
+    Alternate,
+}
+
+impl VerticalAlign {
+    pub fn label(self) -> &'static str {
+        match self {
+            VerticalAlign::Top => "顶部对齐",
+            VerticalAlign::Center => "居中",
+            VerticalAlign::Bottom => "底部对齐",
+            VerticalAlign::Alternate => "上下交替",
+        }
+    }
+    pub const ALL: [VerticalAlign; 4] = [
+        VerticalAlign::Top,
+        VerticalAlign::Center,
+        VerticalAlign::Bottom,
+        VerticalAlign::Alternate,
+    ];
+}
+
 /// 布局模式（`LyricsLayoutMode`）：连续流动 / 固定行槽位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LayoutMode {
@@ -206,6 +237,8 @@ pub struct LyricStyleConfig {
 
     // ---- 对齐与方向 ----
     pub alignment: TextAlign,
+    /// 竖排时的上下对齐方式（切换成竖排自动切换，与横排各自独立记忆）
+    pub vertical_alignment: VerticalAlign,
     /// 使用歌词内嵌的时间戳对齐（BetterLyrics `UseInternalLyricsAlignment`）
     pub use_internal_alignment: bool,
     pub orientation: LayoutOrientation,
@@ -274,6 +307,7 @@ impl Default for LyricStyleConfig {
             unplayed_opacity: 30,
             translated_opacity: 60,
             alignment: TextAlign::Left,
+            vertical_alignment: VerticalAlign::Top,
             use_internal_alignment: true,
             orientation: LayoutOrientation::Horizontal,
             layer_order: [
@@ -311,9 +345,160 @@ impl Default for LyricStyleConfig {
     }
 }
 
+/// 歌词样式设置页里的功能分组。用于按组恢复默认值：
+/// 只重置该功能自己的字段，不影响其它分组已经调好的参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleGroup {
+    /// 字号
+    FontSize,
+    /// 字体不透明度
+    Opacity,
+    /// 对齐与排版
+    Layout,
+    /// 排版方式
+    LayoutMode,
+    /// 行间距
+    Spacing,
+    /// 字体与描边
+    Font,
+    /// 字体颜色
+    Colors,
+    /// 歌词层顺序
+    LayerOrder,
+}
+
+impl LyricStyleConfig {
+    /// 把指定功能分组的字段恢复为默认值，其余字段保持不变。
+    pub fn reset_group(&mut self, group: StyleGroup) {
+        let d = Self::default();
+        match group {
+            StyleGroup::FontSize => {
+                self.dynamic_font_size = d.dynamic_font_size;
+                self.phonetic_font_size = d.phonetic_font_size;
+                self.original_font_size = d.original_font_size;
+                self.translated_font_size = d.translated_font_size;
+            }
+            StyleGroup::Opacity => {
+                self.phonetic_opacity = d.phonetic_opacity;
+                self.played_opacity = d.played_opacity;
+                self.unplayed_opacity = d.unplayed_opacity;
+                self.translated_opacity = d.translated_opacity;
+            }
+            StyleGroup::Layout => {
+                self.alignment = d.alignment;
+                self.vertical_alignment = d.vertical_alignment;
+                self.use_internal_alignment = d.use_internal_alignment;
+                self.orientation = d.orientation;
+                self.auto_wrap = d.auto_wrap;
+            }
+            StyleGroup::LayoutMode => {
+                self.layout_mode = d.layout_mode;
+                self.playing_line_top_offset = d.playing_line_top_offset;
+                self.fixed_row_count = d.fixed_row_count;
+                self.fixed_row_count_with_aux = d.fixed_row_count_with_aux;
+                self.fixed_row_playing_position = d.fixed_row_playing_position;
+                self.fixed_row_phonetic_ratio = d.fixed_row_phonetic_ratio;
+                self.fixed_row_translation_ratio = d.fixed_row_translation_ratio;
+            }
+            StyleGroup::Spacing => {
+                self.line_overall_spacing = d.line_overall_spacing;
+                self.line_inner_spacing = d.line_inner_spacing;
+            }
+            StyleGroup::Font => {
+                self.cjk_font_family = d.cjk_font_family;
+                self.western_font_family = d.western_font_family;
+                self.font_weight = d.font_weight;
+                self.font_stroke_width = d.font_stroke_width;
+            }
+            StyleGroup::Colors => {
+                self.bg_color_type = d.bg_color_type;
+                self.custom_bg_color = d.custom_bg_color;
+                self.played_fg_color_type = d.played_fg_color_type;
+                self.custom_played_fg_color = d.custom_played_fg_color;
+                self.unplayed_fg_color_type = d.unplayed_fg_color_type;
+                self.custom_unplayed_fg_color = d.custom_unplayed_fg_color;
+                self.played_stroke_color_type = d.played_stroke_color_type;
+                self.custom_played_stroke_color = d.custom_played_stroke_color;
+                self.unplayed_stroke_color_type = d.unplayed_stroke_color_type;
+                self.custom_unplayed_stroke_color = d.custom_unplayed_stroke_color;
+            }
+            StyleGroup::LayerOrder => {
+                self.layer_order = d.layer_order;
+            }
+        }
+    }
+
+    /// 指定功能分组当前是否全部处于默认值。
+    pub fn group_is_default(&self, group: StyleGroup) -> bool {
+        let mut probe = self.clone();
+        probe.reset_group(group);
+        probe == *self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_group_only_touches_its_own_fields() {
+        use FontColorType as FCT;
+        let mut c = LyricStyleConfig::default();
+        // 把每个功能都改成非默认值
+        c.dynamic_font_size = false;
+        c.original_font_size = 48;
+        c.played_opacity = 80;
+        c.unplayed_opacity = 60;
+        c.alignment = TextAlign::Center;
+        c.orientation = LayoutOrientation::Vertical;
+        c.auto_wrap = false;
+        c.layout_mode = LayoutMode::FixedRows;
+        c.playing_line_top_offset = 30;
+        c.fixed_row_count = 8;
+        c.fixed_row_playing_position = 2;
+        c.line_overall_spacing = 1.2;
+        c.line_inner_spacing = 0.5;
+        c.font_weight = FontWeight::Thin;
+        c.font_stroke_width = 4;
+        c.bg_color_type = FCT::Custom;
+        c.custom_bg_color = "#112233".to_string();
+        c.played_fg_color_type = FCT::AdaptiveGrayed;
+        c.unplayed_fg_color_type = FCT::Custom;
+        c.layer_order = [
+            LyricLayer::Primary,
+            LyricLayer::Secondary,
+            LyricLayer::Tertiary,
+        ];
+        let all_changed = c.clone();
+
+        // 只重置「字号」：字号回到默认，其它分组仍是改过的值
+        c.reset_group(StyleGroup::FontSize);
+        assert_eq!(c.original_font_size, 24);
+        assert!(c.dynamic_font_size);
+        assert!(c.group_is_default(StyleGroup::FontSize));
+        assert!(!c.group_is_default(StyleGroup::Opacity));
+        assert_eq!(c.played_opacity, 80);
+        assert_eq!(c.alignment, TextAlign::Center);
+        assert_eq!(c.font_weight, FontWeight::Thin);
+        assert_eq!(c.bg_color_type, FCT::Custom);
+
+        // 逐个分组恢复后，整体应回到默认配置
+        let mut c = all_changed;
+        for g in [
+            StyleGroup::FontSize,
+            StyleGroup::Opacity,
+            StyleGroup::Layout,
+            StyleGroup::LayoutMode,
+            StyleGroup::Spacing,
+            StyleGroup::Font,
+            StyleGroup::Colors,
+            StyleGroup::LayerOrder,
+        ] {
+            c.reset_group(g);
+            assert!(c.group_is_default(g));
+        }
+        assert_eq!(c, LyricStyleConfig::default());
+    }
 
     #[test]
     fn default_matches_betterlyrics() {

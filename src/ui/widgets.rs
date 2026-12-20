@@ -133,6 +133,22 @@ pub fn segmented_apple(
     p: Palette,
     accent: Color32,
 ) -> Option<usize> {
+    segmented_apple_ex(ui, id_salt, labels, selected, p, accent, true, "")
+}
+
+/// 可禁用的 Apple 分段控件：`enabled=false` 时整体置灰、不可点击，悬停显示 `disabled_tip`。
+/// 用于「竖排时对齐方式不生效」这类需要保留结构但暂不可选的控件。
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_apple_ex(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    labels: &[&str],
+    selected: usize,
+    p: Palette,
+    accent: Color32,
+    enabled: bool,
+    disabled_tip: &str,
+) -> Option<usize> {
     if labels.is_empty() {
         return None;
     }
@@ -140,9 +156,13 @@ pub fn segmented_apple(
     let seg_w = ui.available_width().max(120.0);
     let seg_h = 36.0;
     let (seg_rect, _) = ui.allocate_exact_size(vec2(seg_w, seg_h), Sense::hover());
-    // 轨道：与按钮同款的浅灰底，明暗主题自动适配。
-    ui.painter()
-        .rect_filled(seg_rect, theme::RADIUS, theme::button_fill(p));
+    // 轨道：与按钮同款的浅灰底，明暗主题自动适配；禁用时整体减淡。
+    let track = if enabled {
+        theme::button_fill(p)
+    } else {
+        theme::with_alpha(theme::button_fill(p), 110)
+    };
+    ui.painter().rect_filled(seg_rect, theme::RADIUS, track);
     let pad = 3.0;
     let count = labels.len() as f32;
     let cell_w = (seg_w - pad * 2.0) / count;
@@ -159,15 +179,30 @@ pub fn segmented_apple(
             .interact(
                 cell,
                 ui.scope_id().with(("seg_apple", id_salt, i)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+        let response = if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else if !disabled_tip.is_empty() {
+            response.on_hover_text(disabled_tip)
+        } else {
+            response
+        };
         let active = selected == i;
         if active {
             let raised = if p.dark {
                 p.card_active
             } else {
                 Color32::WHITE
+            };
+            let raised = if enabled {
+                raised
+            } else {
+                theme::with_alpha(raised, 90)
             };
             ui.painter().rect_filled(cell, theme::RADIUS - 4.0, raised);
             ui.painter().rect_stroke(
@@ -176,15 +211,21 @@ pub fn segmented_apple(
                 Stroke::new(0.5, p.hairline),
                 StrokeKind::Inside,
             );
-        } else if response.hovered() {
+        } else if enabled && response.hovered() {
             ui.painter()
                 .rect_filled(cell, theme::RADIUS - 4.0, p.hover_wash());
         }
-        let color = if active { accent } else { p.text_muted };
+        let color = if !enabled {
+            theme::with_alpha(p.text_dim, 170)
+        } else if active {
+            accent
+        } else {
+            p.text_muted
+        };
         // 段格太窄时（窄屏 + 多段）标签字号自适应收缩，不溢出段格。
         let label_size = theme::fitted_size(ui, label, 12.0, cell_w - 6.0, 0.7);
         theme::text_center(ui.painter(), ui, cell, label, label_size, color);
-        if response.clicked() {
+        if enabled && response.clicked() {
             changed = Some(i);
         }
     }
