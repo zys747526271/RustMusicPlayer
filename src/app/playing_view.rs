@@ -311,7 +311,7 @@ impl MusicApp {
                 );
             }
         }
-        self.draw_cover(ui, drawn_cover, index, (10.0 + 6.0 * t) as u8);
+        self.draw_stage_cover(ui, drawn_cover, index);
         // 封面只负责飞行，不承载收起点击；收起按钮与曲目信息留在底栏原位。
 
         if info_rect.width() < 140.0 || info_rect.height() < 60.0 {
@@ -342,7 +342,7 @@ impl MusicApp {
             vec2(info_rect.width(), 34.0),
         )
         .translate(vec2(0.0, slide_dy));
-        let title_size = 25.0;
+        let title_size = 25.0_f32;
 
         // 副标题的排版度量按最终字号 13.0 计算，展开完成后与旧版布局完全一致。
         let meta_top = info_top + 36.0;
@@ -386,22 +386,184 @@ impl MusicApp {
         )
         .translate(vec2(0.0, slide_dy));
 
+        // 专辑封面设置：歌曲信息阴影与长标题跑马灯。
+        let info_shadow = self.config.album_art.song_info_shadow.clamp(0.0, 100.0) / 100.0;
+        let marquee_on = self.config.album_art.marquee_enabled;
+        let marquee_speed = self.config.album_art.marquee_speed.clamp(10.0, 100.0);
+        let title_color = self.on_media();
+        let sh_pow = info_shadow.powf(0.65);
+        // 深浅主题适配：深色底用纯黑投影让浅色文字浮起；浅色底文字是深墨色，
+        // 纯黑叠影会糊成粗体，改用主题阴影色（冷灰蓝）低透明柔化。
+        let (shadow_title, shadow_title_soft, shadow_meta, shadow_meta_soft, depth) =
+            if self.dark() {
+                (
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 235.0) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 160.0) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 220.0) as u8),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 150.0) as u8),
+                    1.0,
+                )
+            } else {
+                let base = p.shadow;
+                (
+                    theme::with_alpha(base, (sh_pow * 128.0) as u8),
+                    theme::with_alpha(base, (sh_pow * 86.0) as u8),
+                    theme::with_alpha(base, (sh_pow * 116.0) as u8),
+                    theme::with_alpha(base, (sh_pow * 78.0) as u8),
+                    0.85,
+                )
+            };
+        let scale = depth * (0.35 + 0.65 * info_shadow);
+        let title_shadow_dy = (title_size * 0.14).max(1.8) * scale;
+        let title_shadow_dx = (title_size * 0.07).max(0.9) * scale;
+        let meta_shadow_dy = 1.9_f32 * scale;
+        let meta_shadow_dx = 0.95_f32 * scale;
+        // 标题超出可用宽度且开启自动滚动时，按单行完整宽度做循环跑马灯。
+        let title_galley = if marquee_on {
+            Some(theme::single_line(
+                ui,
+                &title,
+                crate::fonts::font(title_size, true),
+                title_color,
+            ))
+        } else {
+            None
+        };
+        let title_scroll = title_galley.as_ref().and_then(|g| {
+            (g.size().x > title_rect.width() + 1.0).then(|| {
+                let gap = (title_rect.width() * 0.35).clamp(32.0, 72.0);
+                let cycle = g.size().x + gap;
+                let speed = 24.0 + marquee_speed * 0.7;
+                (cycle, (self.clock * speed) % cycle)
+            })
+        });
+
+        // 歌手 / 专辑整行超出可用宽度且开启自动滚动时，合并成一行跑马灯。
+        let full_meta = if album.trim().is_empty() {
+            artist_text.to_string()
+        } else {
+            format!("{artist_text}{sep}{album_text}")
+        };
+        let meta_galley = if marquee_on {
+            let g = theme::single_line(
+                ui,
+                &full_meta,
+                crate::fonts::font(13.0, false),
+                meta_color,
+            );
+            (g.size().x > info_rect.width() + 1.0).then_some(g)
+        } else {
+            None
+        };
+        let meta_scroll = meta_galley.as_ref().map(|g| {
+            let gap = (info_rect.width() * 0.35).clamp(24.0, 64.0);
+            let cycle = g.size().x + gap;
+            let speed = 24.0 + marquee_speed * 0.7;
+            (cycle, (self.clock * speed) % cycle)
+        });
+        let meta_scrolling = meta_galley.is_some();
+
         // 收起末段内容已滑出舞台，不再接收点击。
         let interactive = slide > 0.85;
         // 点击只记录意图，scope 结束后再切换集合，避免绘制中重建列表。
         let mut detail_request: Option<(DetailKind, String)> = None;
         ui.scope(|ui| {
             ui.set_clip_rect(stage);
-            theme::text_aligned(
-                ui.painter(),
-                ui,
-                title_rect,
-                &title,
-                title_size,
-                true,
-                self.on_media(),
-                egui::Align2::LEFT_CENTER,
-            );
+            if let (Some(galley), Some((cycle, offset))) = (meta_galley.as_ref(), meta_scroll) {
+                let meta_strip = Rect::from_min_size(
+                    pos2(info_rect.left(), meta_top),
+                    vec2(info_rect.width(), 20.0),
+                )
+                .translate(vec2(0.0, slide_dy));
+                let clip_painter = ui.painter().with_clip_rect(meta_strip.intersect(stage));
+                let y = meta_strip.center().y - galley.size().y / 2.0 + 13.0 * 0.045;
+                let x0 = meta_strip.left() - offset;
+                if info_shadow > 0.01 {
+                    let passes = [
+                        (meta_shadow_dx, meta_shadow_dy, shadow_meta),
+                        (meta_shadow_dx * 0.2, meta_shadow_dy * 0.6, shadow_meta_soft),
+                        (
+                            -meta_shadow_dx * 0.55,
+                            meta_shadow_dy * 0.65,
+                            shadow_meta_soft,
+                        ),
+                    ];
+                    for (ox, oy, c) in passes {
+                        clip_painter.galley(pos2(x0 + ox, y + oy), galley.clone(), c);
+                        clip_painter.galley(
+                            pos2(x0 + cycle + ox, y + oy),
+                            galley.clone(),
+                            c,
+                        );
+                    }
+                }
+                clip_painter.galley(pos2(x0, y), galley.clone(), meta_color);
+                clip_painter.galley(pos2(x0 + cycle, y), galley.clone(), meta_color);
+            }
+            if let (Some(galley), Some((cycle, offset))) = (title_galley.as_ref(), title_scroll) {
+                let clip_painter = ui.painter().with_clip_rect(title_rect.intersect(stage));
+                let y = title_rect.center().y - galley.size().y / 2.0 + title_size * 0.045;
+                let x0 = title_rect.left() - offset;
+                if info_shadow > 0.01 {
+                    let passes = [
+                        (title_shadow_dx, title_shadow_dy, shadow_title),
+                        (title_shadow_dx * 0.2, title_shadow_dy * 0.6, shadow_title_soft),
+                        (
+                            -title_shadow_dx * 0.55,
+                            title_shadow_dy * 0.65,
+                            shadow_title_soft,
+                        ),
+                    ];
+                    for (ox, oy, c) in passes {
+                        clip_painter.galley(
+                            pos2(x0 + ox, y + oy),
+                            galley.clone(),
+                            c,
+                        );
+                        clip_painter.galley(
+                            pos2(x0 + cycle + ox, y + oy),
+                            galley.clone(),
+                            c,
+                        );
+                    }
+                }
+                clip_painter.galley(pos2(x0, y), galley.clone(), title_color);
+                clip_painter.galley(pos2(x0 + cycle, y), galley.clone(), title_color);
+            } else {
+                if info_shadow > 0.01 {
+                    let passes = [
+                        (title_shadow_dx, title_shadow_dy, shadow_title),
+                        (title_shadow_dx * 0.2, title_shadow_dy * 0.6, shadow_title_soft),
+                        (
+                            -title_shadow_dx * 0.55,
+                            title_shadow_dy * 0.65,
+                            shadow_title_soft,
+                        ),
+                    ];
+                    for (ox, oy, c) in passes {
+                        theme::text_aligned(
+                            ui.painter(),
+                            ui,
+                            title_rect.translate(vec2(ox, oy)),
+                            &title,
+                            title_size,
+                            true,
+                            c,
+                            egui::Align2::LEFT_CENTER,
+                        );
+                    }
+                }
+                theme::text_aligned(
+                    ui.painter(),
+                    ui,
+                    title_rect,
+                    &title,
+                    title_size,
+                    true,
+                    title_color,
+                    egui::Align2::LEFT_CENTER,
+                );
+            }
 
             let artist_hover = interactive
                 && ui
@@ -417,18 +579,37 @@ impl MusicApp {
                 ui.painter()
                     .rect_filled(artist_rect, theme::RADIUS_SM, p.hover_wash());
             }
-            theme::text_in(
-                ui.painter(),
-                ui,
-                artist_rect.shrink2(vec2(3.0, 0.0)),
-                artist_text,
-                13.0,
-                if artist_hover {
-                    self.on_media()
-                } else {
-                    meta_color
-                },
-            );
+            if info_shadow > 0.01 && !meta_scrolling {
+                for &(ox, oy, c) in &[
+                    (meta_shadow_dx, meta_shadow_dy, shadow_meta),
+                    (meta_shadow_dx * 0.2, meta_shadow_dy * 0.6, shadow_meta_soft),
+                ] {
+                    theme::text_in(
+                        ui.painter(),
+                        ui,
+                        artist_rect
+                            .shrink2(vec2(3.0, 0.0))
+                            .translate(vec2(ox, oy)),
+                        artist_text,
+                        13.0,
+                        c,
+                    );
+                }
+            }
+            if !meta_scrolling {
+                theme::text_in(
+                    ui.painter(),
+                    ui,
+                    artist_rect.shrink2(vec2(3.0, 0.0)),
+                    artist_text,
+                    13.0,
+                    if artist_hover {
+                        self.on_media()
+                    } else {
+                        meta_color
+                    },
+                );
+            }
             if interactive
                 && ui
                     .interact(
@@ -442,7 +623,24 @@ impl MusicApp {
             }
 
             if !album.trim().is_empty() {
-                theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
+                if info_shadow > 0.01 && !meta_scrolling {
+                    for &(ox, oy, c) in &[
+                        (meta_shadow_dx, meta_shadow_dy, shadow_meta),
+                        (meta_shadow_dx * 0.2, meta_shadow_dy * 0.6, shadow_meta_soft),
+                    ] {
+                        theme::text_in(
+                            ui.painter(),
+                            ui,
+                            sep_rect.translate(vec2(ox, oy)),
+                            sep,
+                            13.0,
+                            c,
+                        );
+                    }
+                }
+                if !meta_scrolling {
+                    theme::text_in(ui.painter(), ui, sep_rect, sep, 13.0, meta_color);
+                }
                 if album_rect.width() > 8.0 {
                     let album_hover = interactive
                         && ui
@@ -458,18 +656,37 @@ impl MusicApp {
                         ui.painter()
                             .rect_filled(album_rect, theme::RADIUS_SM, p.hover_wash());
                     }
-                    theme::text_in(
-                        ui.painter(),
-                        ui,
-                        album_rect.shrink2(vec2(3.0, 0.0)),
-                        album_text,
-                        13.0,
-                        if album_hover {
-                            self.on_media()
-                        } else {
-                            meta_color
-                        },
-                    );
+                    if info_shadow > 0.01 && !meta_scrolling {
+                        for &(ox, oy, c) in &[
+                            (meta_shadow_dx, meta_shadow_dy, shadow_meta),
+                            (meta_shadow_dx * 0.2, meta_shadow_dy * 0.6, shadow_meta_soft),
+                        ] {
+                            theme::text_in(
+                                ui.painter(),
+                                ui,
+                                album_rect
+                                    .shrink2(vec2(3.0, 0.0))
+                                    .translate(vec2(ox, oy)),
+                                album_text,
+                                13.0,
+                                c,
+                            );
+                        }
+                    }
+                    if !meta_scrolling {
+                        theme::text_in(
+                            ui.painter(),
+                            ui,
+                            album_rect.shrink2(vec2(3.0, 0.0)),
+                            album_text,
+                            13.0,
+                            if album_hover {
+                                self.on_media()
+                            } else {
+                                meta_color
+                            },
+                        );
+                    }
                     if interactive
                         && ui
                             .interact(
@@ -496,6 +713,147 @@ impl MusicApp {
                 ui.set_clip_rect(stage);
                 self.draw_lyrics_page(ui, body, stage, index, active_y, slide_dy);
             });
+        }
+    }
+
+    /// 播放页大封面：应用「专辑封面设置」里的圆角 / 投影 / 淡出遮罩 / 鼠标视差 /
+    /// 切歌过渡（淡入淡出、滑动）。占位封面同样遵循这些效果。
+    fn draw_stage_cover(&mut self, ui: &egui::Ui, rect: Rect, index: usize) {
+        use crate::core::album_art::AlbumSwitch;
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return;
+        }
+        let cfg = self.config.album_art.clone();
+
+        // 鼠标视差：悬停封面时跟随指针做平滑 3D 倾斜，移出后回正。
+        let target = if cfg.parallax_enabled {
+            ui.input(|i| i.pointer.hover_pos())
+                .filter(|p| rect.contains(*p))
+                .map(|p| {
+                    egui::vec2(
+                        ((p.x - rect.center().x) / (rect.width() * 0.5)).clamp(-1.0, 1.0),
+                        ((p.y - rect.center().y) / (rect.height() * 0.5)).clamp(-1.0, 1.0),
+                    )
+                })
+                .unwrap_or(egui::Vec2::ZERO)
+        } else {
+            egui::Vec2::ZERO
+        };
+        let smooth = (1.0 - (-self.dt.max(0.0) * 10.0).exp()).clamp(0.0, 1.0);
+        self.cover_tilt += (target - self.cover_tilt) * smooth;
+        if self.cover_tilt.length_sq() < 1e-6 {
+            self.cover_tilt = egui::Vec2::ZERO;
+        }
+        let strength = cfg.parallax_strength.clamp(0.0, 100.0) / 100.0;
+        let tilt = (self.cover_tilt.length_sq() > 1e-6)
+            .then_some((self.cover_tilt.x * strength, self.cover_tilt.y * strength));
+
+        let short = rect.width().min(rect.height());
+        let radius = short * cfg.corner_radius_pct.clamp(0.0, 100.0) / 200.0;
+
+        // 封面投影：强度越高，扩散范围与浓度越大。
+        if cfg.shadow_strength > 0.5 {
+            let amount = cfg.shadow_strength.clamp(0.0, 100.0) / 100.0;
+            let spread = short * (0.015 + 0.085 * amount);
+            let alpha = (amount * 165.0).clamp(24.0, 190.0) as u8;
+            theme::soft_shadow_f32(
+                ui.painter(),
+                rect,
+                radius,
+                spread,
+                short * 0.02,
+                theme::with_alpha(Color32::BLACK, alpha),
+            );
+        }
+
+        let fade = cfg.fade_mask_enabled.then(|| cfg.fade_params());
+        let p = theme::ease_in_out(self.cover_switch_t.clamp(0.0, 1.0));
+        let from = self
+            .cover_switch_from
+            .filter(|_| self.cover_switch_t < 1.0 && cfg.switch_animation != AlbumSwitch::None);
+        match (cfg.switch_animation, from) {
+            (AlbumSwitch::Crossfade, Some(prev)) if prev != index => {
+                // 旧封面淡出、新封面淡入，两层都沿用同一圆角 / 遮罩 / 视差。
+                let painter = ui.painter().clone();
+                self.draw_album_cover_styled(
+                    ui, &painter, rect, prev, radius, 1.0 - p, fade, tilt,
+                );
+                self.draw_album_cover_styled(ui, &painter, rect, index, radius, p, fade, tilt);
+            }
+            (AlbumSwitch::Slide, Some(prev)) if prev != index => {
+                // 旧封面留在原位，新封面从切歌方向滑入并裁剪在封面框内。
+                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                self.draw_album_cover_styled(
+                    ui, &painter, rect, prev, radius, 1.0, fade, tilt,
+                );
+                let dir = if self.aurora_dir < 0 { -1.0 } else { 1.0 };
+                let dx = dir * (1.0 - p) * rect.width();
+                let incoming = rect.translate(egui::vec2(dx, 0.0));
+                self.draw_album_cover_styled(ui, &painter, incoming, index, radius, 1.0, fade, tilt);
+            }
+            _ => {
+                let painter = ui.painter().clone();
+                self.draw_album_cover_styled(ui, &painter, rect, index, radius, 1.0, fade, tilt);
+            }
+        }
+    }
+
+    /// 按专辑封面设置绘制单张封面（纹理或渐变占位）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_album_cover_styled(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        rect: Rect,
+        index: usize,
+        radius: f32,
+        opacity: f32,
+        fade: Option<[f32; 4]>,
+        tilt: Option<(f32, f32)>,
+    ) {
+        let Some(track) = self.tracks.get(index) else {
+            return;
+        };
+        let path = track.path.clone();
+        let bytes = track.cover_bytes.as_deref();
+        let max_side = rect.width().max(rect.height()) * ui.pixels_per_point();
+        let texture = self.covers.get_or_load(ui.ctx(), &path, bytes, max_side);
+        let texture_id = texture.as_ref().map(|t| t.id());
+        let placeholder = if texture_id.is_none() {
+            let title = self.track_title(index);
+            let base = theme::cover_color(&title, self.accent);
+            let shade = theme::mix(base, Color32::from_rgb(12, 14, 18), 0.35);
+            let initial = title.chars().next().unwrap_or('♪').to_string();
+            Some((base, shade, initial))
+        } else {
+            None
+        };
+        theme::paint_album_art(
+            painter,
+            rect,
+            texture_id,
+            radius,
+            fade,
+            tilt,
+            opacity,
+            placeholder.as_ref().map(|(a, b, _)| (*a, *b)),
+        );
+        if let Some((_, _, initial)) = placeholder {
+            let mask = fade
+                .map(|f| theme::album_fade_factor(0.5, 0.5, f))
+                .unwrap_or(1.0);
+            let alpha = opacity.clamp(0.0, 1.0) * mask;
+            if alpha > 0.01 {
+                let size = (rect.width() * 0.34).clamp(13.0, 92.0);
+                theme::text_center(
+                    painter,
+                    ui,
+                    rect,
+                    &initial,
+                    size,
+                    theme::with_opacity(Color32::WHITE, 220.0 / 255.0 * alpha),
+                );
+            }
         }
     }
 
@@ -1024,7 +1382,8 @@ impl MusicApp {
                     stroke: visual.unplayed_stroke,
                     base_alpha: unplayed_a(a),
                     active_alpha: unplayed_a(a),
-                    stroke_alpha: a,
+                    // 非当前行描边随未播透明度一起淡出（浅色主题深色描边不会比字更抢眼）。
+                    stroke_alpha: unplayed_a(a),
                 };
                 (paint, None, if is_focus { 0.0 } else { row_blur })
             };

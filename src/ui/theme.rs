@@ -5,7 +5,7 @@
 //! 明暗由 `ThemeMode` 决定（`auto` 按本地时钟实时切换），通过 `Palette` 传递。
 
 use crate::fonts;
-use eframe::egui::{self, Color32, FontId, Rect, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 
 /// 全局统一圆角：卡片、播放栏、预选框、搜索框、菜单、控件底色共用同一弧度。
 /// 窗口圆角也以此为准（egui 绘制层精确匹配；系统 DWM 层只能取预设档，见 wnd.rs）。
@@ -695,12 +695,16 @@ impl LyricVisual {
         let s = &cfg.lyric_style;
         let auto_gray = auto_base_color(dark);
         let resolve = |kind, custom| Self::resolve_color(kind, custom, seed, dark, auto_gray);
-        // 描边色单独解析：BetterLyrics 的描边是柔和白色轮廓，作用是让字从背景浮起。
-        // 旧版把描边绑定「自适应灰度」，浅色主题下解析成深墨色 → 黑边毛刺。
-        // 这里把「自适应灰度」的描边改成始终偏亮的白描边，自定义/彩色仍按原语义。
+        // 描边色单独解析：BetterLyrics 的描边是主题自适应的柔和轮廓——
+// 深色主题用白色把字从暗背景托起，浅色主题用冷墨灰描边避免白边糊在浅底上。
+// 自定义 / 彩色仍按原语义。
         let resolve_stroke = |kind, custom| match kind {
             crate::core::lyric_style::FontColorType::AdaptiveGrayed => {
-                Color32::from_white_alpha(255)
+                if dark {
+                    Color32::from_white_alpha(255)
+                } else {
+                    Color32::from_rgb(70, 78, 96)
+                }
             }
             _ => resolve(kind, custom),
         };
@@ -789,6 +793,7 @@ pub fn vertical_gradient(painter: &egui::Painter, rect: Rect, top: Color32, bott
 }
 
 /// 水平渐变填充（跑马灯两端渐隐）。
+#[allow(dead_code)]
 pub fn horizontal_gradient(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
     let mut mesh = egui::epaint::Mesh::default();
     mesh.colored_vertex(rect.left_top(), left);
@@ -899,6 +904,240 @@ pub fn vertical_gradient_rounded(
     }
     for i in 0..n {
         mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 方向性淡出遮罩的可见度（0=完全透明，1=完全清晰）。
+/// `fade = [start_x, start_y, end_x, end_y]`，坐标均为 0..1 的封面归一化坐标；
+/// 从起点（不透明）沿直线过渡到终点（透明），起点之前保持清晰、终点之后完全透明。
+pub fn album_fade_factor(u: f32, v: f32, fade: [f32; 4]) -> f32 {
+    let (dx, dy) = (fade[2] - fade[0], fade[3] - fade[1]);
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-6 {
+        return 1.0;
+    }
+    let t = ((u - fade[0]) * dx + (v - fade[1]) * dy) / len2;
+    (1.0 - t).clamp(0.0, 1.0)
+}
+
+/// 支持任意浮点圆角的柔和投影（供播放页封面使用）。
+/// 与 [`soft_shadow`] 的区别：圆角不再受 `u8` 限制，可按封面尺寸算出大圆角。
+pub fn soft_shadow_f32(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    spread: f32,
+    offset_y: f32,
+    color: Color32,
+) {
+    if spread <= 0.1 || color.a() == 0 {
+        return;
+    }
+    const LAYERS: usize = 12;
+    let peak = color.a() as f32;
+    for i in (0..LAYERS).rev() {
+        let t = i as f32 / (LAYERS - 1) as f32;
+        let grow = spread * t;
+        // 越外层越淡，叠加后边缘自然过渡
+        let alpha = (peak * (1.0 - t) * 0.30) as u8;
+        if alpha == 0 {
+            continue;
+        }
+        let layer = rect
+            .expand(grow)
+            .translate(vec2(0.0, offset_y * (1.0 - t * 0.35)));
+        fill_rounded_rect(
+            painter,
+            layer,
+            (radius + grow).min(layer.width().min(layer.height()) * 0.5),
+            with_alpha(color, alpha),
+        );
+    }
+}
+
+/// 用三角扇填充任意浮点圆角的矩形（不受 egui `CornerRadius` 的 u8 上限限制）。
+fn fill_rounded_rect(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.5 || h <= 0.5 {
+        return;
+    }
+    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(rect.center(), color);
+    let rim = rounded_rect_outline(w, h, r);
+    let n = rim.len();
+    for &(lx, ly) in &rim {
+        mesh.colored_vertex(pos2(rect.left() + lx, rect.top() + ly), color);
+    }
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 每个圆角的采样段数：按弧长自适应，大圆角也能保持平滑（避免 24 边形感）。
+fn corner_segments(radius: f32) -> usize {
+    ((radius * std::f32::consts::FRAC_PI_2 / 2.5).ceil() as usize).clamp(8, 64)
+}
+
+/// 圆角矩形轮廓采样（局部坐标，顺时针）。
+fn rounded_rect_outline_seg(w: f32, h: f32, r: f32, seg: usize) -> Vec<(f32, f32)> {
+    let corners = [
+        (r, r, std::f32::consts::PI),
+        (w - r, r, 1.5 * std::f32::consts::PI),
+        (w - r, h - r, 0.0),
+        (r, h - r, 0.5 * std::f32::consts::PI),
+    ];
+    let mut out = Vec::with_capacity(corners.len() * seg);
+    for (cx, cy, a0) in corners {
+        for s in 0..seg {
+            let a = a0 + 0.5 * std::f32::consts::PI * (s as f32 / (seg - 1) as f32);
+            out.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    out
+}
+
+fn rounded_rect_outline(w: f32, h: f32, r: f32) -> Vec<(f32, f32)> {
+    let seg = corner_segments(r);
+    rounded_rect_outline_seg(w, h, r, seg)
+}
+
+/// 播放页封面专用绘制：同时承载自定义圆角、投影由调用方另画、淡出遮罩、3D 视差与整体透明度。
+///
+/// - `texture = Some(id)` 绘制封面纹理；`None` 时用 `placeholder` 的上下渐变色占位。
+/// - `radius`：封面局部像素圆角（0 方图，短边一半为圆）。
+/// - `fade`：`Some([sx, sy, ex, ey])` 启用方向性透明渐变（归一化坐标）。
+/// - `tilt`：`Some((nx, ny))`，取值 -1..1 的鼠标归一化位置，按小角度 3D 旋转 + 透视投影。
+/// - `opacity`：整体不透明度 0..1（切歌淡入淡出用）。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_album_art(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture: Option<egui::TextureId>,
+    radius: f32,
+    fade: Option<[f32; 4]>,
+    tilt: Option<(f32, f32)>,
+    opacity: f32,
+    placeholder: Option<(Color32, Color32)>,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    let opacity = opacity.clamp(0.0, 1.0);
+    if w <= 0.5 || h <= 0.5 || opacity <= 0.003 {
+        return;
+    }
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    let fade_on = fade.filter(|f| {
+        let (dx, dy) = (f[2] - f[0], f[3] - f[1]);
+        dx * dx + dy * dy > 1e-6
+    });
+
+    let tilt = tilt.and_then(|(tx, ty)| {
+        let tx = tx.clamp(-1.0, 1.0);
+        let ty = ty.clamp(-1.0, 1.0);
+        if tx.abs() > 0.002 || ty.abs() > 0.002 {
+            Some((tx, ty))
+        } else {
+            None
+        }
+    });
+    let project = |lx: f32, ly: f32| -> Pos2 {
+        let Some((tx, ty)) = tilt else {
+            return pos2(rect.left() + lx, rect.top() + ly);
+        };
+        let nx = (lx - hw) / hw;
+        let ny = (ly - hh) / hh;
+        const MAX_ANGLE: f32 = 0.20;
+        let ay = tx * MAX_ANGLE;
+        let ax = -ty * MAX_ANGLE;
+        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.sin_cos();
+        let x1 = nx * cy;
+        let z1 = -nx * sy;
+        let y2 = ny * cx - z1 * sx;
+        let z2 = ny * sx + z1 * cx;
+        let scale = 1.0 / (1.0 + z2 * 0.32);
+        pos2(rect.center().x + x1 * hw * scale, rect.center().y + y2 * hh * scale)
+    };
+
+    let uv_at = |lx: f32, ly: f32| -> (f32, f32) { (lx / w, ly / h) };
+    let alpha_at = |lx: f32, ly: f32, base: f32| -> f32 {
+        let (u, v) = uv_at(lx, ly);
+        let mask = fade_on
+            .map(|f| album_fade_factor(u, v, f))
+            .unwrap_or(1.0);
+        (base * mask).clamp(0.0, 1.0)
+    };
+
+    let mut mesh = egui::epaint::Mesh::with_texture(texture.unwrap_or_default());
+    let color_for = |lx: f32, ly: f32| -> Color32 {
+        let a = alpha_at(lx, ly, opacity);
+        if texture.is_some() {
+            Color32::from_white_alpha((a * 255.0).round() as u8)
+        } else {
+            let (top, bottom) = placeholder.unwrap_or((
+                Color32::from_rgb(120, 124, 136),
+                Color32::from_rgb(60, 64, 74),
+            ));
+            let base = mix(top, bottom, (ly / h).clamp(0.0, 1.0));
+            with_alpha(base, (a * 255.0).round() as u8)
+        }
+    };
+
+    // 扇心（0 号顶点）
+    let c_local = (hw, hh);
+    let (cu, cv) = uv_at(c_local.0, c_local.1);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: project(c_local.0, c_local.1),
+        uv: Pos2::new(cu, cv),
+        color: color_for(c_local.0, c_local.1),
+    });
+    let seg = corner_segments(r);
+    let rim = rounded_rect_outline_seg(w, h, r, seg);
+    let n = rim.len();
+    for &(lx, ly) in &rim {
+        let (u, v) = uv_at(lx, ly);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: project(lx, ly),
+            uv: Pos2::new(u, v),
+            color: color_for(lx, ly),
+        });
+    }
+    // 外圈 1px 透明羽化环：网格三角形本身没有抗锯齿，靠顶点 alpha 渐变把边缘磨平。
+    const FEATHER: f32 = 0.9;
+    let outer = rounded_rect_outline_seg(w + 2.0 * FEATHER, h + 2.0 * FEATHER, r + FEATHER, seg);
+    let outer_zero = if texture.is_some() {
+        Color32::TRANSPARENT
+    } else {
+        let (top, _) = placeholder.unwrap_or((
+            Color32::from_rgb(120, 124, 136),
+            Color32::from_rgb(60, 64, 74),
+        ));
+        with_alpha(top, 0)
+    };
+    for &(lx, ly) in &outer {
+        let ox = lx - FEATHER;
+        let oy = ly - FEATHER;
+        let (u, v) = uv_at(ox, oy);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: project(ox, oy),
+            uv: Pos2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
+            color: outer_zero,
+        });
+    }
+    for i in 0..n {
+        let cur = 1 + i as u32;
+        let next = 1 + ((i + 1) % n) as u32;
+        mesh.add_triangle(0, cur, next);
+        let out_cur = 1 + n as u32 + i as u32;
+        let out_next = 1 + n as u32 + ((i + 1) % n) as u32;
+        mesh.add_triangle(cur, out_cur, next);
+        mesh.add_triangle(next, out_cur, out_next);
     }
     painter.add(egui::Shape::mesh(mesh));
 }
@@ -1519,6 +1758,7 @@ pub fn text_center(
 
 /// 跑马灯文本：内容超宽时按 `offset` 左移，两端做渐隐。
 /// 返回文本实际宽度，供调用方推进偏移量。
+#[allow(dead_code)]
 pub fn marquee(
     painter: &egui::Painter,
     ui: &egui::Ui,

@@ -26,6 +26,7 @@ pub(crate) fn logging_dir() -> PathBuf {
 }
 
 /// 文本是否超出给定宽度（决定要不要跑马灯）
+#[allow(dead_code)]
 pub(crate) fn overflows(ui: &egui::Ui, text: &str, size: f32, width: f32) -> bool {
     theme::single_line(ui, text, crate::fonts::font(size, false), Color32::WHITE)
         .size()

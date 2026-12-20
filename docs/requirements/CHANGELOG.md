@@ -2,6 +2,43 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v3.6.2 — 2026-12-20
+
+三十六轮收尾｜播放栏歌曲信息阴影展示位收敛。
+
+- 变更类型：Bug 修复 / 视觉收敛。
+- 原因：用户实测反馈播放栏左下角及主页底部播放栏的歌曲信息仍带阴影，明确要求删除播放栏阴影，仅保留播放页歌词上方信息头阴影。
+- 改动：
+  1. `player_bar.rs::draw_info_text` 增加 `with_shadow` 参数；主页底栏歌名 / 歌手 / 播放副行与播放页底栏左下角歌名 / 歌手均传 `false`，不再绘制任何投影，长标题滚动逻辑保持不变。
+  2. 播放页歌词上方歌曲信息头继续使用「歌曲信息阴影」设置。
+- 验证：`cargo test`（350 passed / 0 failed / 3 ignored）+ `cargo build --release` 通过，release 已更新。
+
+## v3.6.1 — 2026-12-20
+
+三十六轮｜浅色主题下歌曲信息阴影与歌词描边适配。
+
+- 变更类型：Bug 修复（主题适配）。
+- 原因：用户浅色主题截图反馈——歌曲信息阴影为纯黑叠加，深墨色文字被糊成粗黑脏边；歌词自适应描边固定纯白，贴在近白背景上呈灰白毛边不协调。
+- 改动：
+  1. **歌曲信息阴影深浅适配**：`playing_view.rs::draw_stage` 与 `player_bar.rs::draw_info_text` 按 `self.dark()` 区分：深色主题保留纯黑多层柔化投影；浅色主题改用主题阴影色（冷灰蓝 `Palette::shadow`）+ 更低透明度 + 更小偏移，避免文字发脏。
+  2. **歌词描边主题自适应**：`ui/theme.rs::LyricVisual::resolve` 的 `resolve_stroke` 对「自适应灰度」改为深色主题白色描边、浅色主题冷墨灰（70,78,96）描边，自定义 / 彩色描边语义不变。
+  3. **非当前行描边淡出**：`playing_view.rs` 非当前行 `stroke_alpha` 改为随未播透明度联动，浅色主题深描边不会比正文更抢眼。
+- 验证：`cargo test`（350 passed / 0 failed / 3 ignored）+ `cargo build --release` 通过，release 已更新。
+
+## v3.6.0 — 2026-12-20
+
+三十五轮｜专辑封面设置功能补全（参考 BetterLyrics）+ 多轮视觉修复。
+
+- 变更类型：功能新增 + 视觉打磨 + Bug 修复。
+- 原因：用户要求按 BetterLyrics 补全「专辑封面」设置功能，沿用现有歌词样式设置页的折叠卡片 / 摘要 / 分组恢复 / Apple 风格控件布局；随后逐轮反馈圆角不圆、示例预览多余、歌曲信息阴影与长标题滚动无效果等问题。
+- 改动：
+  1. **数据模型**：新增 `core/album_art.rs`，`AlbumArtConfig` 覆盖封面圆角百分比、阴影强度、列表封面圆角联动、切歌动画（无 / 淡入淡出 / 滑动）、鼠标视差及强度、淡出遮罩及起止坐标/方向、歌曲信息阴影、长标题自动滚动及速度；提供三组（封面样式 / 封面动效 / 歌曲信息）`reset_group` / `group_is_default` 与单元测试；`Config` 增加带 serde 默认值的 `album_art` 字段。
+  2. **设置页**：`lyric_settings_view.rs::draw_tab_album_art` 从占位改为真实设置页，三组折叠卡片沿用 `style_group` / `style_slider` / `style_toggle` / `style_enum`，每组独立恢复，底部全局恢复联动重置 `album_art` 与切歌 / 视差过渡状态；按反馈删除顶部「示例歌曲」静态预览卡片。
+  3. **封面绘制**：`ui/theme.rs` 新增 `paint_album_art`（高分段自适应圆角网格 + 1px 透明羽化、方向性透明遮罩、3D 视差、透明度）、`soft_shadow_f32`、`album_fade_factor`；修正 egui `CornerRadius` 的 u8 上限 / 多边形棱角问题；播放页 `draw_stage_cover` 接入切歌淡入淡出 / 滑动 / 鼠标视差 / 淡出遮罩 / 阴影，列表小封面按同比例联动圆角。
+  4. **歌曲信息**：`player_bar.rs::draw_info_text` 与 `playing_view.rs::draw_stage` 支持「歌曲信息阴影」多层投影与「长标题自动滚动」跑马灯，覆盖播放页信息头、底部播放栏、播放页左下角三个展示位（后续按 v3.6.2 收敛阴影范围）；仅当文字实际超出可用宽度时触发滚动。
+- 验证：`cargo test`（350 passed / 0 failed / 3 ignored）+ `cargo build --release` 通过，release 已更新。
+- 工作区：v3.6.0 ~ v3.6.2 一并提交。
+
 ## v3.5.8 — 2026-12-20
 
 三十五轮｜竖排行间距 / 排版方式语义适配 + 换行按独立行适配 + 竖排对齐四选项。

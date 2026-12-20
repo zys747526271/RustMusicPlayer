@@ -179,6 +179,10 @@ impl MusicApp {
             base.clear();
             sing.clear();
             self.config.lyric_style = crate::core::lyric_style::LyricStyleConfig::default();
+            self.config.album_art = crate::core::album_art::AlbumArtConfig::default();
+            self.cover_switch_from = None;
+            self.cover_switch_t = 1.0;
+            self.cover_tilt = egui::Vec2::ZERO;
         }
 
         // 统一回写配置（无论是否关闭，实时生效）。
@@ -819,37 +823,211 @@ impl MusicApp {
 
     // ---------------------------------------------------------------- 子卡片 0：专辑封面设置
     fn draw_tab_album_art(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
+        use crate::core::album_art::{
+            AlbumArtGroup as G, AlbumSwitch, FadeDirection,
+        };
+        // 工作副本：控件写入这里，帧末比较后统一回写配置（实时生效）。
+        let mut cfg = self.config.album_art.clone();
+
         ui.label(theme::heading("专辑封面设置", 14.0, p.text));
         ui.label(theme::rich(
-            "管理播放页封面区的圆角、阴影、切歌动画与视差。对应 BetterLyrics 的 AlbumArtAreaStyleSettings / EffectSettings。",
+            "管理播放页封面区的圆角、阴影、切歌动画、遮罩与视差；改动实时生效。",
             10.5,
             p.text_dim,
         ));
         ui.add_space(10.0);
-        self.plan_group(
+
+        // ---------------- 分组一：封面样式（圆角 / 投影 / 列表联动）
+        let style_summary = format!(
+            "圆角 {:.0}% · 阴影 {:.0}%{}",
+            cfg.corner_radius_pct,
+            cfg.shadow_strength,
+            if cfg.sync_list_covers {
+                " · 列表联动"
+            } else {
+                ""
+            }
+        );
+        if self.style_group(
             ui,
+            p,
+            accent,
+            "album_style",
+            Icon::Grid,
             "封面样式",
-            &[
-                "封面圆角（约 12%）",
-                "封面阴影强度",
-                "歌曲信息阴影",
-                "封面与信息的圆角联动",
-            ],
-            p,
-            accent,
+            &style_summary,
+            true,
+            !cfg.group_is_default(G::Style),
+            |ui| {
+                let mut radius = cfg.corner_radius_pct;
+                self.style_slider(ui, p, "封面圆角", &mut radius, 0.0, 100.0, 1.0, "%");
+                cfg.corner_radius_pct = radius;
+                self.style_sep(ui, p, false);
+                let mut shadow = cfg.shadow_strength;
+                self.style_slider(ui, p, "封面阴影", &mut shadow, 0.0, 100.0, 1.0, "%");
+                cfg.shadow_strength = shadow;
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "列表封面联动",
+                    &mut cfg.sync_list_covers,
+                    "歌单 / 搜索 / 播放条的小封面沿用该圆角",
+                    true,
+                );
+            },
+        ) {
+            cfg.reset_group(G::Style);
+        }
+
+        // ---------------- 分组二：封面动效（切歌过渡 / 视差 / 淡出遮罩）
+        let effect_summary = format!(
+            "{} · 视差 {} · 遮罩 {}",
+            cfg.switch_animation.label(),
+            if cfg.parallax_enabled { "开" } else { "关" },
+            if cfg.fade_mask_enabled { "开" } else { "关" }
         );
-        self.plan_group(
+        if self.style_group(
             ui,
-            "封面效果",
-            &[
-                "歌曲信息自动滚动",
-                "切歌滑入动画",
-                "淡出渐变（四方向）",
-                "鼠标视差",
-            ],
             p,
             accent,
+            "album_effect",
+            Icon::Sparkle,
+            "封面动效",
+            &effect_summary,
+            true,
+            !cfg.group_is_default(G::Effect),
+            |ui| {
+                let switch_labels: Vec<&str> =
+                    AlbumSwitch::ALL.iter().map(|s| s.label()).collect();
+                let mut switch = cfg.switch_animation;
+                self.style_enum(
+                    ui,
+                    p,
+                    accent,
+                    "切歌动画",
+                    &AlbumSwitch::ALL,
+                    &switch_labels,
+                    &mut switch,
+                    true,
+                    "",
+                );
+                cfg.switch_animation = switch;
+
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "鼠标视差",
+                    &mut cfg.parallax_enabled,
+                    "悬停封面时跟随指针做 3D 倾斜",
+                    true,
+                );
+                if cfg.parallax_enabled {
+                    let mut strength = cfg.parallax_strength;
+                    self.style_slider(ui, p, "视差强度", &mut strength, 0.0, 100.0, 1.0, "%");
+                    cfg.parallax_strength = strength;
+                }
+
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "淡出遮罩",
+                    &mut cfg.fade_mask_enabled,
+                    "封面沿指定方向逐渐透明",
+                    true,
+                );
+                if cfg.fade_mask_enabled {
+                    let dir_labels: Vec<&str> =
+                        FadeDirection::ALL.iter().map(|d| d.label()).collect();
+                    let current = cfg.fade_direction();
+                    let mut dir = current;
+                    self.style_enum(
+                        ui,
+                        p,
+                        accent,
+                        "淡出方向",
+                        &FadeDirection::ALL,
+                        &dir_labels,
+                        &mut dir,
+                        true,
+                        "",
+                    );
+                    if dir != current {
+                        cfg.apply_fade_direction(dir);
+                    }
+                    let mut v = cfg.fade_start_x;
+                    self.style_slider(ui, p, "起点 X", &mut v, 0.0, 100.0, 1.0, "%");
+                    cfg.fade_start_x = v;
+                    let mut v = cfg.fade_start_y;
+                    self.style_slider(ui, p, "起点 Y", &mut v, 0.0, 100.0, 1.0, "%");
+                    cfg.fade_start_y = v;
+                    let mut v = cfg.fade_end_x;
+                    self.style_slider(ui, p, "终点 X", &mut v, 0.0, 100.0, 1.0, "%");
+                    cfg.fade_end_x = v;
+                    let mut v = cfg.fade_end_y;
+                    self.style_slider(ui, p, "终点 Y", &mut v, 0.0, 100.0, 1.0, "%");
+                    cfg.fade_end_y = v;
+                }
+            },
+        ) {
+            cfg.reset_group(G::Effect);
+        }
+
+        // ---------------- 分组三：歌曲信息（阴影 / 长标题自动滚动）
+        let info_summary = format!(
+            "阴影 {:.0}% · 滚动 {}",
+            cfg.song_info_shadow,
+            if cfg.marquee_enabled { "开" } else { "关" }
         );
+        if self.style_group(
+            ui,
+            p,
+            accent,
+            "album_song_info",
+            Icon::MusicNote,
+            "歌曲信息",
+            &info_summary,
+            true,
+            !cfg.group_is_default(G::SongInfo),
+            |ui| {
+                let mut shadow = cfg.song_info_shadow;
+                self.style_slider(
+                    ui,
+                    p,
+                    "歌曲信息阴影",
+                    &mut shadow,
+                    0.0,
+                    100.0,
+                    1.0,
+                    "%",
+                );
+                cfg.song_info_shadow = shadow;
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "长标题自动滚动",
+                    &mut cfg.marquee_enabled,
+                    "标题超出信息栏宽度时循环滚动",
+                    true,
+                );
+                if cfg.marquee_enabled {
+                    let mut speed = cfg.marquee_speed;
+                    self.style_slider(ui, p, "滚动速度", &mut speed, 10.0, 100.0, 1.0, "");
+                    cfg.marquee_speed = speed;
+                }
+            },
+        ) {
+            cfg.reset_group(G::SongInfo);
+        }
+
+        // 帧末回写：有变化才覆盖配置并打脏标记，主循环停手 500ms 后落盘。
+        if cfg != self.config.album_art {
+            self.config.album_art = cfg;
+            self.config_dirty_at = Some(std::time::Instant::now());
+        }
     }
 
     // ---------------------------------------------------------------- 子卡片 1：歌词样式设置

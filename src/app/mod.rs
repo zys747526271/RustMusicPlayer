@@ -281,6 +281,12 @@ pub struct MusicApp {
     aurora_dir: i8,
     /// 下一次载入曲目时使用的方向，由 advance 写入、start_track 消费
     aurora_dir_hint: i8,
+    /// 切歌过渡期间的旧封面曲目索引（无过渡为 None）
+    cover_switch_from: Option<usize>,
+    /// 切歌过渡进度：0 = 刚开始，1 = 新封面完全落位
+    cover_switch_t: f32,
+    /// 鼠标视差平滑后的归一化倾斜量（-1..1）
+    cover_tilt: egui::Vec2,
     /// 播放页进入/退出动画进度
     zoom: f32,
     zoom_target: f32,
@@ -637,6 +643,9 @@ impl MusicApp {
             aurora_to: [accent.accent(); 3],
             aurora_dir: 1,
             aurora_dir_hint: 1,
+            cover_switch_from: None,
+            cover_switch_t: 1.0,
+            cover_tilt: egui::Vec2::ZERO,
             zoom: 0.0,
             zoom_target: 0.0,
             zoom_from: Rect::NOTHING,
@@ -2160,6 +2169,7 @@ impl MusicApp {
         // 切歌极光：在 current 改写前留下旧配色，方向由 advance 指定（上一曲为 -1）。
         // 首次载入（启动恢复、曲库第一次点播）没有旧曲目可滑出，不算切歌。
         let first_load = self.was_empty;
+        let previous_index = self.current;
         let previous_colors = self.theme_colors().map(|colors| colors.aurora);
         let direction = std::mem::replace(&mut self.aurora_dir_hint, 1);
         let mut switched = false;
@@ -2269,6 +2279,10 @@ impl MusicApp {
             self.aurora_to = next;
             self.aurora_dir = direction;
             self.aurora_progress = Self::aurora_progress_after_load(first_load);
+            // 封面切歌过渡：只有真正换曲（非首次载入）且曲目变了才启动。
+            let cover_changed = !first_load && previous_index != Some(index);
+            self.cover_switch_from = if cover_changed { previous_index } else { None };
+            self.cover_switch_t = if cover_changed { 0.0 } else { 1.0 };
         }
     }
 
@@ -2999,6 +3013,13 @@ impl MusicApp {
         if self.aurora_progress < 1.0 {
             let duration = Self::aurora_duration();
             self.aurora_progress = (self.aurora_progress + dt / duration).min(1.0);
+        }
+        // 封面切歌过渡约 0.45 秒；到点清掉旧封面状态。
+        if self.cover_switch_t < 1.0 {
+            self.cover_switch_t = (self.cover_switch_t + dt / 0.45).min(1.0);
+            if self.cover_switch_t >= 1.0 {
+                self.cover_switch_from = None;
+            }
         }
 
         // 播放页展开/收起固定时长推进，到点立即落位并切回主页视图。
@@ -4269,6 +4290,14 @@ impl MusicApp {
         // 高分屏按物理像素选档：小图标只解 60 档，播放页大封面才解 640 档。
         let max_side = rect.width().max(rect.height()) * ui.pixels_per_point();
         let texture = self.covers.get_or_load(ui.ctx(), &path, bytes, max_side);
+        // 专辑封面设置开启「列表封面联动」后，小封面也按同一圆角百分比绘制。
+        let radius = if self.config.album_art.sync_list_covers {
+            let short = rect.width().min(rect.height());
+            (short * self.config.album_art.corner_radius_pct.clamp(0.0, 100.0) / 200.0)
+                .clamp(0.0, short * 0.5)
+        } else {
+            radius as f32
+        };
         match texture {
             Some(texture) => {
                 egui::Image::new(&texture)

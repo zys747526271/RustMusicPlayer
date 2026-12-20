@@ -123,6 +123,9 @@ pub struct Config {
     /// 歌词样式完整配置（对齐 BetterLyrics LyricsStyleSettings），缺省时全部取默认值
     #[serde(default)]
     pub lyric_style: crate::core::lyric_style::LyricStyleConfig,
+    /// 专辑封面设置（圆角 / 投影 / 切歌过渡 / 淡出遮罩 / 视差 / 歌曲信息效果）
+    #[serde(default)]
+    pub album_art: crate::core::album_art::AlbumArtConfig,
     /// 封面呼吸光圈驱动：off（正常呼吸）/ none（整圈关闭）/ rms（能量探针）/ fft（频段驱动）
     #[serde(default = "default_glow_driver")]
     pub glow_driver: String,
@@ -288,6 +291,7 @@ impl Default for Config {
             lyric_blur_others: false,
             lyric_blur_strength: 0.5,
             lyric_style: crate::core::lyric_style::LyricStyleConfig::default(),
+            album_art: crate::core::album_art::AlbumArtConfig::default(),
             glow_driver: default_glow_driver(),
             aurora_mode: default_aurora_mode(),
             list_mode: default_list_mode(),

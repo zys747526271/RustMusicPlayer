@@ -231,21 +231,131 @@ impl MusicApp {
         };
         let text_left = collapse.right() + 12.0;
         let text_w = (left_rect.right() - text_left - 8.0).max(40.0);
-        theme::text_in_bold(
-            ui.painter(),
+        let title_rect = Rect::from_min_size(pos2(text_left, cy - 20.0), vec2(text_w, 20.0));
+        let artist_rect = Rect::from_min_size(pos2(text_left, cy + 1.0), vec2(text_w, 18.0));
+        let title = self.track_title(index);
+        let artist = self.track_artist(index);
+        self.draw_info_text(
             ui,
-            Rect::from_min_size(pos2(text_left, cy - 20.0), vec2(text_w, 20.0)),
-            &self.track_title(index),
+            title_rect,
+            &title,
             13.2,
+            true,
             theme::with_alpha(p.text, alpha),
+            alpha,
+            true,
+            false,
         );
-        theme::text_in(
+        self.draw_info_text(
+            ui,
+            artist_rect,
+            &artist,
+            11.4,
+            false,
+            theme::with_alpha(p.text_muted, alpha),
+            alpha,
+            false,
+            false,
+        );
+    }
+
+    /// 播放条 / 播放页底栏的歌曲信息单行文字：应用「歌曲信息阴影」，
+    /// `allow_scroll` 为 true 时在开启「长标题自动滚动」且文字溢出时循环滚动。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_info_text(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        text: &str,
+        size: f32,
+        bold: bool,
+        color: Color32,
+        alpha: u8,
+        allow_scroll: bool,
+        with_shadow: bool,
+    ) {
+        let cfg = &self.config.album_art;
+        let sh = if with_shadow {
+            cfg.song_info_shadow.clamp(0.0, 100.0) / 100.0
+        } else {
+            0.0
+        };
+        let fade_a = alpha as f32 / 255.0;
+        let sh_pow = sh.powf(0.65);
+        // 主题适配：深色底用高浓度纯黑投影；浅色底文字本身已是深墨色，纯黑叠影会糊成粗体，
+        // 改用主题阴影色（冷灰蓝）+ 较低透明度与更小偏移，保持干净的柔和层次。
+        let (shadow_strong, shadow_soft, depth) = if self.dark() {
+            (
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 235.0 * fade_a) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 165.0 * fade_a) as u8),
+                1.0,
+            )
+        } else {
+            let base = self.p().shadow;
+            (
+                theme::with_alpha(base, (sh_pow * 128.0 * fade_a) as u8),
+                theme::with_alpha(base, (sh_pow * 86.0 * fade_a) as u8),
+                0.85,
+            )
+        };
+        let scale = depth * (0.35 + 0.65 * sh);
+        let dy = (size * 0.14).max(1.4) * scale;
+        let dx = (size * 0.07).max(0.7) * scale;
+        if allow_scroll && cfg.marquee_enabled {
+            let galley = theme::single_line(ui, text, crate::fonts::font(size, bold), color);
+            if galley.size().x > rect.width() + 1.0 {
+                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let gap = (rect.width() * 0.4).clamp(24.0, 64.0);
+                let cycle = galley.size().x + gap;
+                let speed = 24.0 + cfg.marquee_speed.clamp(10.0, 100.0) * 0.7;
+                let offset = (self.clock * speed) % cycle;
+                let y = rect.center().y - galley.size().y / 2.0 + size * 0.045;
+                let x0 = rect.left() - offset;
+                if sh > 0.01 && alpha > 0 {
+                    for &(px, py, c) in &[
+                        (x0 + dx, y + dy, shadow_strong),
+                        (x0 + cycle + dx, y + dy, shadow_strong),
+                        (x0 + dx * 0.2, y + dy * 0.6, shadow_soft),
+                        (x0 + cycle + dx * 0.2, y + dy * 0.6, shadow_soft),
+                        (x0 - dx * 0.55, y + dy * 0.65, shadow_soft),
+                        (x0 + cycle - dx * 0.55, y + dy * 0.65, shadow_soft),
+                    ] {
+                        painter.galley(pos2(px, py), galley.clone(), c);
+                    }
+                }
+                painter.galley(pos2(x0, y), galley.clone(), color);
+                painter.galley(pos2(x0 + cycle, y), galley.clone(), color);
+                return;
+            }
+        }
+        if sh > 0.01 && alpha > 0 {
+            // 多层柔化投影：主投影向右下偏移，再叠一层更近更淡的过渡，暗色背景上也有轮廓层次。
+            for &(ox, oy, c) in &[
+                (dx, dy, shadow_strong),
+                (dx * 0.2, dy * 0.6, shadow_soft),
+                (-dx * 0.55, dy * 0.65, shadow_soft),
+            ] {
+                theme::text_aligned(
+                    ui.painter(),
+                    ui,
+                    rect.translate(vec2(ox, oy)),
+                    text,
+                    size,
+                    bold,
+                    c,
+                    egui::Align2::LEFT_CENTER,
+                );
+            }
+        }
+        theme::text_aligned(
             ui.painter(),
             ui,
-            Rect::from_min_size(pos2(text_left, cy + 1.0), vec2(text_w, 18.0)),
-            &self.track_artist(index),
-            11.4,
-            theme::with_alpha(p.text_muted, alpha),
+            rect,
+            text,
+            size,
+            bold,
+            color,
+            egui::Align2::LEFT_CENTER,
         );
     }
 
@@ -345,42 +455,35 @@ impl MusicApp {
                 true,
                 false,
             );
-            theme::text_in(
-                ui.painter(),
+            let sub = format!("{title} · {artist}");
+            self.draw_info_text(
                 ui,
                 Rect::from_min_size(pos2(text_left, cy + 2.0), vec2(text_w, 16.0)),
-                &format!("{title} · {artist}"),
+                &sub,
                 10.6,
+                false,
                 p.text_dim,
+                255,
+                true,
+                false,
             );
             return;
         }
 
         let title_region = Rect::from_min_size(pos2(text_left, cy - 20.0), vec2(text_w, 20.0));
-        if overflows(ui, &title, 13.2, title_region.width()) {
-            let scroll = (self.clock * 26.0) % 100_000.0;
-            let text_w_px = theme::single_line(ui, &title, FontId::proportional(13.2), p.text)
-                .size()
-                .x;
-            let max_scroll = (text_w_px - title_region.width() + 24.0).max(1.0);
-            let cycle = max_scroll / 26.0 + 1.2;
-            let phase = scroll / 26.0 % cycle;
-            let offset = if phase < 1.2 {
-                0.0
-            } else {
-                ((phase - 1.2) * 26.0).min(max_scroll)
-            };
-            theme::marquee(ui.painter(), ui, title_region, &title, 13.2, p.text, offset);
-        } else {
-            theme::text_in_bold(ui.painter(), ui, title_region, &title, 13.2, p.text);
-        }
-        theme::text_in(
-            ui.painter(),
+        self.draw_info_text(
+            ui, title_region, &title, 13.2, true, p.text, 255, true, false,
+        );
+        self.draw_info_text(
             ui,
             Rect::from_min_size(pos2(text_left, cy + 1.0), vec2(text_w, 18.0)),
             &artist,
             11.4,
+            false,
             p.text_muted,
+            255,
+            false,
+            false,
         );
     }
 
