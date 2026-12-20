@@ -48,8 +48,6 @@ impl MusicApp {
         // 旧字段保留兼容：绘制层仍在读，这里原样带回，不因打开窗口而被清空。
         let scale = self.config.lyric_font_scale;
         let bold = self.config.lyric_bold;
-        let blur = self.config.lyric_blur_others;
-        let blur_strength = self.config.lyric_blur_strength;
 
         let initial = screen.center() - vec2(width / 2.0, 260.0);
         let area = egui::Area::new(Id::unique("lyric_settings"))
@@ -161,7 +159,8 @@ impl MusicApp {
                                 widgets::ButtonKind::Secondary,
                                 p,
                                 accent,
-                            ) {
+                            ) && tab <= 2
+                            {
                                 reset = true;
                             }
                             ui.add_space(ui.available_width().max(0.0) - 62.0);
@@ -176,13 +175,27 @@ impl MusicApp {
         let _ = area;
 
         if reset {
-            base.clear();
-            sing.clear();
-            self.config.lyric_style = crate::core::lyric_style::LyricStyleConfig::default();
-            self.config.album_art = crate::core::album_art::AlbumArtConfig::default();
-            self.cover_switch_from = None;
-            self.cover_switch_t = 1.0;
-            self.cover_tilt = egui::Vec2::ZERO;
+            // 只恢复当前所在页面的设置，其他页面的配置保持不变。
+            match tab {
+                0 => {
+                    self.config.album_art = crate::core::album_art::AlbumArtConfig::default();
+                    self.cover_switch_from = None;
+                    self.cover_switch_t = 1.0;
+                    self.cover_tilt = egui::Vec2::ZERO;
+                }
+                1 => {
+                    base.clear();
+                    sing.clear();
+                    self.config.lyric_style = crate::core::lyric_style::LyricStyleConfig::default();
+                }
+                2 => {
+                    let defaults = crate::core::lyric_effect::LyricEffectConfig::default();
+                    self.config.lyric_blur_others = defaults.blur_enabled;
+                    self.config.lyric_blur_strength = defaults.blur_strength;
+                    self.config.lyric_effect = defaults;
+                }
+                _ => {}
+            }
         }
 
         // 统一回写配置（无论是否关闭，实时生效）。
@@ -194,8 +207,6 @@ impl MusicApp {
         self.config.lyric_sing_color = sing;
         self.config.lyric_font_scale = scale;
         self.config.lyric_bold = bold;
-        self.config.lyric_blur_others = blur;
-        self.config.lyric_blur_strength = blur_strength;
         // 不再每帧写盘：有改动才打脏标记，主循环停手 500ms 后统一落盘。
         if changed || reset || close {
             self.config_dirty_at = Some(std::time::Instant::now());
@@ -251,11 +262,8 @@ impl MusicApp {
         } else {
             egui::CornerRadius::same(theme::RADIUS as u8)
         };
-        ui.painter().rect_filled(
-            row,
-            radius,
-            if hovered { p.card_hover } else { p.card },
-        );
+        ui.painter()
+            .rect_filled(row, radius, if hovered { p.card_hover } else { p.card });
         ui.painter().rect_stroke(
             row,
             radius,
@@ -293,8 +301,8 @@ impl MusicApp {
             ))
         };
         let summary_w = summary_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
-        let title_w = (row.width() - 42.0 - chev_w - reset_w - reset_gap - summary_w - 14.0)
-            .max(40.0);
+        let title_w =
+            (row.width() - 42.0 - chev_w - reset_w - reset_gap - summary_w - 14.0).max(40.0);
         theme::text_in(
             ui.painter(),
             ui,
@@ -492,14 +500,7 @@ impl MusicApp {
         let label_rect = ui
             .allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover())
             .0;
-        theme::text_in(
-            ui.painter(),
-            ui,
-            label_rect,
-            label,
-            11.5,
-            p.text,
-        );
+        theme::text_in(ui.painter(), ui, label_rect, label, 11.5, p.text);
         let value_text = if step >= 1.0 {
             format!("{:.0}{}", *value, suffix)
         } else {
@@ -589,22 +590,8 @@ impl MusicApp {
         let label_rect = ui
             .allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover())
             .0;
-        theme::text_in(
-            ui.painter(),
-            ui,
-            label_rect,
-            label,
-            11.5,
-            p.text,
-        );
-        theme::text_right(
-            ui.painter(),
-            ui,
-            label_rect,
-            shown,
-            11.0,
-            self.accent(),
-        );
+        theme::text_in(ui.painter(), ui, label_rect, label, 11.5, p.text);
+        theme::text_right(ui.painter(), ui, label_rect, shown, 11.0, self.accent());
         let track_h = 18.0;
         let (rect, _) = ui.allocate_exact_size(
             vec2(ui.available_width().max(80.0), track_h),
@@ -698,6 +685,78 @@ impl MusicApp {
         ui.add_space(2.0);
     }
 
+    /// 多选项的分段网格（用于滚动缓动等选项较多的枚举）：胶囊按钮按 `cols` 列换行，
+    /// 选中态与分段控件保持一致（强调色底 + 描边 + 文字）。
+    #[allow(clippy::too_many_arguments)]
+    fn style_enum_flow<T: Copy + PartialEq>(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        accent: Color32,
+        label: &str,
+        options: &[T],
+        labels: &[&str],
+        current: &mut T,
+        cols: usize,
+    ) {
+        ui.label(theme::rich(label, 11.5, p.text));
+        let cols = cols.max(1);
+        let gap = 6.0;
+        let full = ui.available_width().max(120.0);
+        let w = ((full - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(24.0);
+        let mut picked: Option<T> = None;
+        for (row_idx, row) in options.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, opt) in row.iter().enumerate() {
+                    let text = labels.get(row_idx * cols + idx).copied().unwrap_or("");
+                    let selected = *current == *opt;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    let hovered = resp.hovered();
+                    let fill = if selected {
+                        theme::with_alpha(accent, 34)
+                    } else if hovered {
+                        p.card_hover
+                    } else {
+                        p.card
+                    };
+                    ui.painter().rect_filled(rect, 8.0, fill);
+                    ui.painter().rect_stroke(
+                        rect,
+                        8.0,
+                        egui::Stroke::new(
+                            1.0,
+                            if selected {
+                                theme::with_alpha(accent, 190)
+                            } else {
+                                p.divider
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    theme::text_center(
+                        ui.painter(),
+                        ui,
+                        rect,
+                        text,
+                        10.5,
+                        if selected { accent } else { p.text_muted },
+                    );
+                    if hovered {
+                        resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        picked = Some(*opt);
+                    }
+                }
+            });
+        }
+        if let Some(v) = picked {
+            *current = v;
+        }
+        ui.add_space(4.0);
+    }
+
     /// 一组字体颜色：标签行（含生效色圆点）+ 三模式分段；自定义时展开 Apple 色板编辑器。
     fn style_color_row(
         &self,
@@ -725,7 +784,10 @@ impl MusicApp {
         theme::text_in(
             ui.painter(),
             ui,
-            Rect::from_min_size(label_rect.min, vec2(label_rect.width() - 26.0, label_rect.height())),
+            Rect::from_min_size(
+                label_rect.min,
+                vec2(label_rect.width() - 26.0, label_rect.height()),
+            ),
             label,
             11.5,
             p.text,
@@ -823,9 +885,7 @@ impl MusicApp {
 
     // ---------------------------------------------------------------- 子卡片 0：专辑封面设置
     fn draw_tab_album_art(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
-        use crate::core::album_art::{
-            AlbumArtGroup as G, AlbumSwitch, FadeDirection,
-        };
+        use crate::core::album_art::{AlbumArtGroup as G, AlbumSwitch, FadeDirection};
         // 工作副本：控件写入这里，帧末比较后统一回写配置（实时生效）。
         let mut cfg = self.config.album_art.clone();
 
@@ -898,8 +958,7 @@ impl MusicApp {
             true,
             !cfg.group_is_default(G::Effect),
             |ui| {
-                let switch_labels: Vec<&str> =
-                    AlbumSwitch::ALL.iter().map(|s| s.label()).collect();
+                let switch_labels: Vec<&str> = AlbumSwitch::ALL.iter().map(|s| s.label()).collect();
                 let mut switch = cfg.switch_animation;
                 self.style_enum(
                     ui,
@@ -993,16 +1052,7 @@ impl MusicApp {
             !cfg.group_is_default(G::SongInfo),
             |ui| {
                 let mut shadow = cfg.song_info_shadow;
-                self.style_slider(
-                    ui,
-                    p,
-                    "歌曲信息阴影",
-                    &mut shadow,
-                    0.0,
-                    100.0,
-                    1.0,
-                    "%",
-                );
+                self.style_slider(ui, p, "歌曲信息阴影", &mut shadow, 0.0, 100.0, 1.0, "%");
                 cfg.song_info_shadow = shadow;
                 self.style_sep(ui, p, false);
                 self.style_toggle(
@@ -1075,13 +1125,7 @@ impl MusicApp {
                 (st.original_font_size as f32 * 0.7).clamp(12.0, 30.0)
             };
             // 按预览可用宽度自适应：字再大也完整显示，不被卡片裁掉。
-            let size = theme::fitted_size(
-                ui,
-                text,
-                wanted,
-                preview_rect.width() - 16.0,
-                0.4,
-            );
+            let size = theme::fitted_size(ui, text, wanted, preview_rect.width() - 16.0, 0.4);
             let font = crate::fonts::font_for_weight(size, st.font_weight.index());
             let mut job = egui::text::LayoutJob::default();
             for (i, ch) in chars.iter().enumerate() {
@@ -1340,7 +1384,11 @@ impl MusicApp {
                     self.style_slider(
                         ui,
                         p,
-                        if vertical_l { "固定列数" } else { "固定行数" },
+                        if vertical_l {
+                            "固定列数"
+                        } else {
+                            "固定行数"
+                        },
                         &mut v,
                         1.0,
                         10.0,
@@ -1598,49 +1646,469 @@ impl MusicApp {
     }
     // ---------------------------------------------------------------- 子卡片 2：歌词效果设置
     fn draw_tab_lyric_effect(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
+        use crate::core::lyric_effect::{
+            EffectGroup as EG, EffectScope, ScrollEasing, WordByWordMode,
+        };
+        // 工作副本：控件写入这里，帧末比较后统一回写配置（实时生效）。
+        let mut fx = self.config.lyric_effect.clone();
+
         ui.label(theme::heading("歌词效果设置", 14.0, p.text));
         ui.label(theme::rich(
-            "对应 BetterLyrics 的 LyricsEffectSettings。逐字扫色基础已具备，其余效果待接入。",
+            "逐项对应 BetterLyrics 的 LyricsEffectSettings；全部实时生效。原有模糊经评估效果可用，已保留并补齐竖排支持。",
             10.5,
             p.text_dim,
         ));
         ui.add_space(10.0);
-        self.plan_group(
+
+        // ---------------- 逐字与动态
+        let hl_summary = format!(
+            "{} · 呼吸{} · 间奏点{}",
+            fx.word_by_word_mode.label(),
+            if fx.breathing_enabled { "开" } else { "关" },
+            if fx.gap_dots_enabled { "开" } else { "关" }
+        );
+        if self.style_group(
             ui,
+            p,
+            accent,
+            "fx_highlight",
+            Icon::Sparkle,
             "逐字与动态",
-            &[
-                "逐字扫色模式（自动 / 从不 / 总是）",
-                "长音节范围与自动强度",
-                "呼吸效果 / 停顿圆点",
-                "缩放（长音节放大）",
-            ],
+            &hl_summary,
+            true,
+            !fx.group_is_default(EG::Highlight),
+            |ui| {
+                let labels: Vec<&str> = WordByWordMode::ALL.iter().map(|m| m.label()).collect();
+                self.style_enum(
+                    ui,
+                    p,
+                    accent,
+                    "逐字高亮模式",
+                    &WordByWordMode::ALL,
+                    &labels,
+                    &mut fx.word_by_word_mode,
+                    true,
+                    "",
+                );
+                ui.label(theme::rich(
+                    "自动：有逐字时间轴时逐字扫色，否则整行匀速扫色；从不：当前行直接整行高亮。",
+                    10.0,
+                    p.text_dim,
+                ));
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "呼吸效果",
+                    &mut fx.breathing_enabled,
+                    "当前行随节奏轻微放大缩小",
+                    true,
+                );
+                if fx.breathing_enabled {
+                    let mut v = fx.breathing_intensity as f32;
+                    self.style_slider(ui, p, "呼吸强度", &mut v, 0.0, 200.0, 5.0, "%");
+                    fx.breathing_intensity = v.round().clamp(0.0, 200.0) as u8;
+                }
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "间奏呼吸点",
+                    &mut fx.gap_dots_enabled,
+                    "长间奏时作为独立一行显示三点呼吸动画（横排 / 竖排均生效）",
+                    true,
+                );
+                if fx.gap_dots_enabled {
+                    let mut v = fx.gap_dots_min_ms as f32;
+                    self.style_slider(ui, p, "最短间奏时长", &mut v, 2000.0, 30000.0, 500.0, "ms");
+                    fx.gap_dots_min_ms = v.round().clamp(2000.0, 30000.0) as u16;
+                }
+            },
+        ) {
+            fx.reset_group(EG::Highlight);
+        }
+
+        // ---------------- 景深与边缘
+        let depth_summary = format!(
+            "模糊{} · 淡出{} · 羽化{}",
+            if fx.blur_enabled { "开" } else { "关" },
+            if fx.fade_out_enabled { "开" } else { "关" },
+            if fx.edge_feathering_enabled {
+                "开"
+            } else {
+                "关"
+            }
+        );
+        if self.style_group(
+            ui,
             p,
             accent,
+            "fx_depth",
+            Icon::Eye,
+            "景深与边缘",
+            &depth_summary,
+            false,
+            !fx.group_is_default(EG::Depth),
+            |ui| {
+                self.style_toggle(
+                    ui,
+                    p,
+                    "模糊效果",
+                    &mut fx.blur_enabled,
+                    "非当前行按距离高斯虚化（横排 / 竖排均生效）",
+                    true,
+                );
+                if fx.blur_enabled {
+                    let mut v = fx.blur_strength * 100.0;
+                    self.style_slider(ui, p, "模糊强度", &mut v, 0.0, 100.0, 1.0, "%");
+                    fx.blur_strength = (v / 100.0).clamp(0.0, 1.0);
+                }
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "淡出",
+                    &mut fx.fade_out_enabled,
+                    "歌词区上下边缘逐渐透明",
+                    true,
+                );
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "边缘羽化",
+                    &mut fx.edge_feathering_enabled,
+                    "歌词区上下边缘平滑虚化并渐隐，与背景自然融合",
+                    true,
+                );
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "视野外",
+                    &mut fx.out_of_sight_enabled,
+                    "远离播放行的歌词逐渐隐入背景",
+                    true,
+                );
+            },
+        ) {
+            fx.reset_group(EG::Depth);
+        }
+
+        // ---------------- 光影
+        let light_summary = format!(
+            "阴影 {} · 辉光 {}",
+            fx.shadow_amount,
+            if fx.glow_enabled {
+                if fx.glow_auto {
+                    "自动".to_string()
+                } else {
+                    format!("{}", fx.glow_amount)
+                }
+            } else {
+                "关".to_string()
+            }
         );
-        self.plan_group(
+        if self.style_group(
             ui,
+            p,
+            accent,
+            "fx_light",
+            Icon::Sun,
             "光影",
-            &[
-                "模糊 / 渐隐 / 边缘羽化 / 出视野",
-                "发光（含 HDR）",
-                "阴影",
-                "浮动动画",
-            ],
-            p,
-            accent,
+            &light_summary,
+            false,
+            !fx.group_is_default(EG::Light),
+            |ui| {
+                self.style_toggle(
+                    ui,
+                    p,
+                    "阴影",
+                    &mut fx.shadow_enabled,
+                    "柔化投影，深色主题纯黑 / 浅色主题冷灰蓝",
+                    true,
+                );
+                if fx.shadow_enabled {
+                    let mut v = fx.shadow_amount as f32;
+                    self.style_slider(ui, p, "阴影强度", &mut v, 0.0, 32.0, 1.0, "");
+                    fx.shadow_amount = v.round().clamp(0.0, 32.0) as u8;
+                }
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "辉光",
+                    &mut fx.glow_enabled,
+                    "当前播放文字向外发出柔和光晕",
+                    true,
+                );
+                if fx.glow_enabled {
+                    self.style_toggle(
+                        ui,
+                        p,
+                        "HDR 辉光",
+                        &mut fx.hdr_glow_enabled,
+                        "SDR 下以更亮核心与更大光晕模拟",
+                        true,
+                    );
+                    self.style_sep(ui, p, false);
+                    let labels: Vec<&str> = EffectScope::ALL.iter().map(|s| s.label()).collect();
+                    self.style_enum(
+                        ui,
+                        p,
+                        accent,
+                        "辉光范围",
+                        &EffectScope::ALL,
+                        &labels,
+                        &mut fx.glow_scope,
+                        true,
+                        "",
+                    );
+                    if fx.glow_scope == EffectScope::LongDurationSyllable {
+                        let mut v = fx.glow_long_ms as f32;
+                        self.style_slider(ui, p, "长音节判定阈值", &mut v, 0.0, 1000.0, 50.0, "ms");
+                        fx.glow_long_ms = v.round().clamp(0.0, 1000.0) as u16;
+                    }
+                    self.style_sep(ui, p, false);
+                    self.style_toggle(
+                        ui,
+                        p,
+                        "自动强度",
+                        &mut fx.glow_auto,
+                        "按时长 / 进度自动计算辉光强度",
+                        true,
+                    );
+                    if !fx.glow_auto {
+                        let mut v = fx.glow_amount as f32;
+                        self.style_slider(ui, p, "辉光强度", &mut v, 0.0, 16.0, 1.0, "");
+                        fx.glow_amount = v.round().clamp(0.0, 16.0) as u8;
+                    }
+                }
+            },
+        ) {
+            fx.reset_group(EG::Light);
+        }
+
+        // ---------------- 缩放与浮动
+        let transform_summary = format!(
+            "缩放{} · 浮动{}",
+            if fx.scale_enabled {
+                if fx.scale_auto {
+                    "自动".to_string()
+                } else {
+                    format!("{}%", fx.scale_amount)
+                }
+            } else {
+                "关".to_string()
+            },
+            if fx.float_enabled { "开" } else { "关" }
         );
-        self.plan_group(
+        if self.style_group(
             ui,
-            "滚动与高级",
-            &[
-                "滚动缓动（Spring / 各类 Easing）",
-                "上下 duration / delay",
-                "扇形歌词",
-                "3D 歌词（X/Y/Z 角度与深度）",
-            ],
             p,
             accent,
+            "fx_transform",
+            Icon::Equalizer,
+            "缩放与浮动",
+            &transform_summary,
+            false,
+            !fx.group_is_default(EG::Transform),
+            |ui| {
+                self.style_toggle(
+                    ui,
+                    p,
+                    "长音节缩放",
+                    &mut fx.scale_enabled,
+                    "当前长音节随拖音放大",
+                    true,
+                );
+                if fx.scale_enabled {
+                    let mut v = fx.scale_long_ms as f32;
+                    self.style_slider(ui, p, "长音节判定阈值", &mut v, 0.0, 1000.0, 50.0, "ms");
+                    fx.scale_long_ms = v.round().clamp(0.0, 1000.0) as u16;
+                    self.style_toggle(
+                        ui,
+                        p,
+                        "自动缩放倍率",
+                        &mut fx.scale_auto,
+                        "根据音节时长自动计算（约 112%~130%）",
+                        true,
+                    );
+                    if !fx.scale_auto {
+                        let mut v = fx.scale_amount as f32;
+                        self.style_slider(ui, p, "缩放比例", &mut v, 100.0, 200.0, 1.0, "%");
+                        fx.scale_amount = v.round().clamp(100.0, 200.0) as u16;
+                    }
+                }
+                self.style_sep(ui, p, false);
+                self.style_toggle(
+                    ui,
+                    p,
+                    "浮动动画",
+                    &mut fx.float_enabled,
+                    "歌词在滚动或静止时轻微上下浮动",
+                    true,
+                );
+                if fx.float_enabled {
+                    self.style_toggle(
+                        ui,
+                        p,
+                        "自动幅度",
+                        &mut fx.float_auto,
+                        "按到播放行的距离自动计算浮动幅度",
+                        true,
+                    );
+                    if !fx.float_auto {
+                        let mut v = fx.float_amount as f32;
+                        self.style_slider(ui, p, "浮动幅度", &mut v, 0.0, 16.0, 1.0, "");
+                        fx.float_amount = v.round().clamp(0.0, 16.0) as u8;
+                    }
+                    let mut v = fx.float_duration_ms as f32;
+                    self.style_slider(ui, p, "浮动周期", &mut v, 0.0, 2000.0, 50.0, "ms");
+                    fx.float_duration_ms = v.round().clamp(0.0, 2000.0) as u16;
+                }
+            },
+        ) {
+            fx.reset_group(EG::Transform);
+        }
+
+        // ---------------- 3D 歌词
+        let space_summary = format!(
+            "3D{}",
+            if fx.d3_enabled {
+                if fx.d3_auto { "自动" } else { "手动" }.to_string()
+            } else {
+                "关".to_string()
+            }
         );
+        if self.style_group(
+            ui,
+            p,
+            accent,
+            "fx_space",
+            Icon::Palette,
+            "3D 歌词",
+            &space_summary,
+            false,
+            !fx.group_is_default(EG::Space),
+            |ui| {
+                self.style_toggle(
+                    ui,
+                    p,
+                    "3D 歌词",
+                    &mut fx.d3_enabled,
+                    "歌词在三维空间倾斜，带来纵深感",
+                    true,
+                );
+                if fx.d3_enabled {
+                    self.style_toggle(
+                        ui,
+                        p,
+                        "自动 3D",
+                        &mut fx.d3_auto,
+                        "角度随时间缓慢摆动，并叠加滚动速度",
+                        true,
+                    );
+                    if !fx.d3_auto {
+                        let mut v = fx.d3_x_deg as f32;
+                        self.style_slider(ui, p, "X 轴俯仰", &mut v, -60.0, 60.0, 1.0, "°");
+                        fx.d3_x_deg = v.round().clamp(-60.0, 60.0) as i16;
+                        let mut v = fx.d3_y_deg as f32;
+                        self.style_slider(ui, p, "Y 轴偏航", &mut v, -60.0, 60.0, 1.0, "°");
+                        fx.d3_y_deg = v.round().clamp(-60.0, 60.0) as i16;
+                        let mut v = fx.d3_z_deg as f32;
+                        self.style_slider(ui, p, "Z 轴翻滚", &mut v, -60.0, 60.0, 1.0, "°");
+                        fx.d3_z_deg = v.round().clamp(-60.0, 60.0) as i16;
+                    }
+                    let mut v = fx.d3_depth as f32;
+                    self.style_slider(ui, p, "透视深度", &mut v, 100.0, 1000.0, 10.0, "");
+                    fx.d3_depth = v.round().clamp(100.0, 1000.0) as u16;
+                }
+            },
+        ) {
+            fx.reset_group(EG::Space);
+        }
+
+        // ---------------- 滚动动画
+        let scroll_summary = if fx.scroll_easing == ScrollEasing::Spring {
+            "弹簧（Apple Music）".to_string()
+        } else {
+            format!("{} · {}ms", fx.scroll_easing.label(), fx.scroll_duration_ms)
+        };
+        if self.style_group(
+            ui,
+            p,
+            accent,
+            "fx_scroll",
+            Icon::List,
+            "滚动动画",
+            &scroll_summary,
+            false,
+            !fx.group_is_default(EG::Scroll),
+            |ui| {
+                let labels: Vec<&str> = ScrollEasing::ALL.iter().map(|e| e.label()).collect();
+                self.style_enum_flow(
+                    ui,
+                    p,
+                    accent,
+                    "缓动曲线",
+                    &ScrollEasing::ALL,
+                    &labels,
+                    &mut fx.scroll_easing,
+                    3,
+                );
+                let spring = fx.scroll_easing == ScrollEasing::Spring;
+                if spring {
+                    ui.label(theme::rich(
+                        "弹簧模式沿用 Apple Music 的物理阻尼滚动；选择其它曲线后可调整下方时长与延迟。",
+                        10.0,
+                        p.text_dim,
+                    ));
+                } else {
+                    ui.label(theme::rich(
+                        "除弹簧/线性外均为重新调校的 Apple 风格连续贝塞尔曲线，升降速平滑自然，各自自带合适的缓入缓出方向。",
+                        10.0,
+                        p.text_dim,
+                    ));
+                    self.style_sep(ui, p, false);
+                    let mut v = fx.scroll_duration_ms as f32;
+                    self.style_slider(ui, p, "普通滚动时长", &mut v, 0.0, 1000.0, 10.0, "ms");
+                    fx.scroll_duration_ms = v.round().clamp(0.0, 1000.0) as u16;
+                    let mut v = fx.scroll_top_duration_ms as f32;
+                    self.style_slider(ui, p, "滚动到顶部时长", &mut v, 0.0, 2000.0, 10.0, "ms");
+                    fx.scroll_top_duration_ms = v.round().clamp(0.0, 2000.0) as u16;
+                    let mut v = fx.scroll_bottom_duration_ms as f32;
+                    self.style_slider(
+                        ui,
+                        p,
+                        "滚动到底部时长",
+                        &mut v,
+                        0.0,
+                        2000.0,
+                        10.0,
+                        "ms",
+                    );
+                    fx.scroll_bottom_duration_ms = v.round().clamp(0.0,2000.0) as u16;
+                    self.style_sep(ui, p, false);
+                    let mut v = fx.scroll_top_delay_ms as f32;
+                    self.style_slider(ui, p, "到顶部延迟", &mut v, 0.0, 1000.0, 10.0, "ms");
+                    fx.scroll_top_delay_ms = v.round().clamp(0.0, 1000.0) as u16;
+                    let mut v = fx.scroll_bottom_delay_ms as f32;
+                    self.style_slider(ui, p, "到底部延迟", &mut v, 0.0, 1000.0, 10.0, "ms");
+                    fx.scroll_bottom_delay_ms = v.round().clamp(0.0, 1000.0) as u16;
+                }
+            },
+        ) {
+            fx.reset_group(EG::Scroll);
+        }
+
+        // 帧末回写：实时生效；同步旧的模糊字段以兼容旧版本配置。
+        if fx != self.config.lyric_effect {
+            self.config.lyric_blur_others = fx.blur_enabled;
+            self.config.lyric_blur_strength = fx.blur_strength;
+            self.config.lyric_effect = fx;
+            self.config_dirty_at = Some(std::time::Instant::now());
+        }
     }
 
     // ---------------------------------------------------------------- 子卡片 3：叠层设置

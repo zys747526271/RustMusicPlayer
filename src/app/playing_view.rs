@@ -394,25 +394,25 @@ impl MusicApp {
         let sh_pow = info_shadow.powf(0.65);
         // 深浅主题适配：深色底用纯黑投影让浅色文字浮起；浅色底文字是深墨色，
         // 纯黑叠影会糊成粗体，改用主题阴影色（冷灰蓝）低透明柔化。
-        let (shadow_title, shadow_title_soft, shadow_meta, shadow_meta_soft, depth) =
-            if self.dark() {
-                (
-                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 235.0) as u8),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 160.0) as u8),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 220.0) as u8),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 150.0) as u8),
-                    1.0,
-                )
-            } else {
-                let base = p.shadow;
-                (
-                    theme::with_alpha(base, (sh_pow * 128.0) as u8),
-                    theme::with_alpha(base, (sh_pow * 86.0) as u8),
-                    theme::with_alpha(base, (sh_pow * 116.0) as u8),
-                    theme::with_alpha(base, (sh_pow * 78.0) as u8),
-                    0.85,
-                )
-            };
+        let (shadow_title, shadow_title_soft, shadow_meta, shadow_meta_soft, depth) = if self.dark()
+        {
+            (
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 235.0) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 160.0) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 220.0) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (sh_pow * 150.0) as u8),
+                1.0,
+            )
+        } else {
+            let base = p.shadow;
+            (
+                theme::with_alpha(base, (sh_pow * 128.0) as u8),
+                theme::with_alpha(base, (sh_pow * 86.0) as u8),
+                theme::with_alpha(base, (sh_pow * 116.0) as u8),
+                theme::with_alpha(base, (sh_pow * 78.0) as u8),
+                0.85,
+            )
+        };
         let scale = depth * (0.35 + 0.65 * info_shadow);
         let title_shadow_dy = (title_size * 0.14).max(1.8) * scale;
         let title_shadow_dx = (title_size * 0.07).max(0.9) * scale;
@@ -445,12 +445,7 @@ impl MusicApp {
             format!("{artist_text}{sep}{album_text}")
         };
         let meta_galley = if marquee_on {
-            let g = theme::single_line(
-                ui,
-                &full_meta,
-                crate::fonts::font(13.0, false),
-                meta_color,
-            );
+            let g = theme::single_line(ui, &full_meta, crate::fonts::font(13.0, false), meta_color);
             (g.size().x > info_rect.width() + 1.0).then_some(g)
         } else {
             None
@@ -490,11 +485,7 @@ impl MusicApp {
                     ];
                     for (ox, oy, c) in passes {
                         clip_painter.galley(pos2(x0 + ox, y + oy), galley.clone(), c);
-                        clip_painter.galley(
-                            pos2(x0 + cycle + ox, y + oy),
-                            galley.clone(),
-                            c,
-                        );
+                        clip_painter.galley(pos2(x0 + cycle + ox, y + oy), galley.clone(), c);
                     }
                 }
                 clip_painter.galley(pos2(x0, y), galley.clone(), meta_color);
@@ -507,7 +498,11 @@ impl MusicApp {
                 if info_shadow > 0.01 {
                     let passes = [
                         (title_shadow_dx, title_shadow_dy, shadow_title),
-                        (title_shadow_dx * 0.2, title_shadow_dy * 0.6, shadow_title_soft),
+                        (
+                            title_shadow_dx * 0.2,
+                            title_shadow_dy * 0.6,
+                            shadow_title_soft,
+                        ),
                         (
                             -title_shadow_dx * 0.55,
                             title_shadow_dy * 0.65,
@@ -515,16 +510,8 @@ impl MusicApp {
                         ),
                     ];
                     for (ox, oy, c) in passes {
-                        clip_painter.galley(
-                            pos2(x0 + ox, y + oy),
-                            galley.clone(),
-                            c,
-                        );
-                        clip_painter.galley(
-                            pos2(x0 + cycle + ox, y + oy),
-                            galley.clone(),
-                            c,
-                        );
+                        clip_painter.galley(pos2(x0 + ox, y + oy), galley.clone(), c);
+                        clip_painter.galley(pos2(x0 + cycle + ox, y + oy), galley.clone(), c);
                     }
                 }
                 clip_painter.galley(pos2(x0, y), galley.clone(), title_color);
@@ -533,7 +520,11 @@ impl MusicApp {
                 if info_shadow > 0.01 {
                     let passes = [
                         (title_shadow_dx, title_shadow_dy, shadow_title),
-                        (title_shadow_dx * 0.2, title_shadow_dy * 0.6, shadow_title_soft),
+                        (
+                            title_shadow_dx * 0.2,
+                            title_shadow_dy * 0.6,
+                            shadow_title_soft,
+                        ),
                         (
                             -title_shadow_dx * 0.55,
                             title_shadow_dy * 0.65,
@@ -587,9 +578,7 @@ impl MusicApp {
                     theme::text_in(
                         ui.painter(),
                         ui,
-                        artist_rect
-                            .shrink2(vec2(3.0, 0.0))
-                            .translate(vec2(ox, oy)),
+                        artist_rect.shrink2(vec2(3.0, 0.0)).translate(vec2(ox, oy)),
                         artist_text,
                         13.0,
                         c,
@@ -664,9 +653,7 @@ impl MusicApp {
                             theme::text_in(
                                 ui.painter(),
                                 ui,
-                                album_rect
-                                    .shrink2(vec2(3.0, 0.0))
-                                    .translate(vec2(ox, oy)),
+                                album_rect.shrink2(vec2(3.0, 0.0)).translate(vec2(ox, oy)),
                                 album_text,
                                 13.0,
                                 c,
@@ -775,21 +762,19 @@ impl MusicApp {
             (AlbumSwitch::Crossfade, Some(prev)) if prev != index => {
                 // 旧封面淡出、新封面淡入，两层都沿用同一圆角 / 遮罩 / 视差。
                 let painter = ui.painter().clone();
-                self.draw_album_cover_styled(
-                    ui, &painter, rect, prev, radius, 1.0 - p, fade, tilt,
-                );
+                self.draw_album_cover_styled(ui, &painter, rect, prev, radius, 1.0 - p, fade, tilt);
                 self.draw_album_cover_styled(ui, &painter, rect, index, radius, p, fade, tilt);
             }
             (AlbumSwitch::Slide, Some(prev)) if prev != index => {
                 // 旧封面留在原位，新封面从切歌方向滑入并裁剪在封面框内。
                 let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                self.draw_album_cover_styled(
-                    ui, &painter, rect, prev, radius, 1.0, fade, tilt,
-                );
+                self.draw_album_cover_styled(ui, &painter, rect, prev, radius, 1.0, fade, tilt);
                 let dir = if self.aurora_dir < 0 { -1.0 } else { 1.0 };
                 let dx = dir * (1.0 - p) * rect.width();
                 let incoming = rect.translate(egui::vec2(dx, 0.0));
-                self.draw_album_cover_styled(ui, &painter, incoming, index, radius, 1.0, fade, tilt);
+                self.draw_album_cover_styled(
+                    ui, &painter, incoming, index, radius, 1.0, fade, tilt,
+                );
             }
             _ => {
                 let painter = ui.painter().clone();
@@ -879,8 +864,9 @@ impl MusicApp {
         let visual =
             theme::LyricVisual::resolve(&self.config, self.dark(), seed, self.sing_color());
         let on_media = self.on_media();
-        let blur_others = visual.blur_others;
-        let blur_strength = visual.blur_strength;
+        let fx = visual.effect.clone();
+        let anim_time = ui.input(|i| i.time) as f32;
+        let frame_dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
 
         // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「播放页/歌词设置」。
         // 滑移后的歌词可视区：交互与绘制裁剪都跟整组一起走。
@@ -948,6 +934,22 @@ impl MusicApp {
         line_h = line_h.max(focus_size * 1.05);
         let vertical = visual.orientation == crate::core::lyric_style::LayoutOrientation::Vertical;
         let fixed_count = visual.fixed_row_count.max(1) as f32;
+
+        // 3D 动效需要留出横向/纵向位移余量：文字排版区先内缩，再把 3D 位移限制在余量内，
+        // 这样倾斜时再也不会把歌词推出显示区、被左右/上下裁掉一截。
+        let d3_pad_x = if fx.d3_enabled {
+            (rect.width() * 0.07).clamp(14.0, 64.0)
+        } else {
+            0.0
+        };
+        let d3_pad_y = if fx.d3_enabled {
+            (rect.height() * 0.055).clamp(12.0, 42.0)
+        } else {
+            0.0
+        };
+        let text_width = (rect.width() - 10.0 - 2.0 * d3_pad_x).max(40.0);
+        let v_region_h = (rect.height() - 8.0 - 2.0 * d3_pad_y).max(60.0);
+
         // 列宽/列距：竖排时「整体行间距」对应句与句左右列距（固定行=等分列宽）；横排保留原命中宽度。
         let col_w = if vertical {
             if fixed {
@@ -971,6 +973,16 @@ impl MusicApp {
         // 借用歌词而非整表克隆：每帧复制几百行（每行含 String 与逐字时间轴）
         // 是持续的堆分配开销。绘制期间不再改动 self，借用即可覆盖整段。
         let lines = &self.tracks[index].lyrics;
+        let track_duration = Some(self.tracks[index].duration).filter(|d| !d.is_zero());
+        // 显示行：开启间奏呼吸点时，长间奏作为独立一行插入真实歌词行之间，
+        // 参与行距、滚动居中、点击命中与横竖排布局（不再只是贴在旁边的 overlay）。
+        let display = lyrics::build_display_rows(
+            lines,
+            fx.gap_dots_enabled,
+            fx.gap_dots_min_ms as u64,
+            track_duration,
+        );
+        let row_count = display.len().max(1);
         // 固定行模式：把滚动位置锁到整数行，让歌词严格落在等分槽位里，不再平滑漂移。
         let pos = if fixed {
             self.lyric_pos.round()
@@ -981,8 +993,9 @@ impl MusicApp {
         // 字号与横排一致不再按句长压缩（仅关闭自动换行时才单列缩放适配）。
         let v_auto_wrap = vertical && visual.auto_wrap;
         let v_cell_h = (size_ref * (1.0 + visual.letter_spacing).max(0.7)).max(1.0);
+        let v_avail_h = (v_region_h - 4.0).max(40.0);
         let v_chars_per_col = if v_auto_wrap {
-            (((rect.height() - 12.0) / v_cell_h).floor() as usize).max(1)
+            ((v_avail_h / v_cell_h).floor() as usize).max(1)
         } else {
             usize::MAX
         };
@@ -991,11 +1004,14 @@ impl MusicApp {
         let mut v_anchor_x = rect.center().x;
         let mut v_ref_col = 0.0_f32;
         if vertical {
-            v_cols.reserve(lines.len());
-            v_centers.reserve(lines.len());
+            v_cols.reserve(row_count);
+            v_centers.reserve(row_count);
             let mut acc = 0usize;
-            for line in lines.iter() {
-                let n = line.text.chars().count().max(1);
+            for row in display.iter() {
+                let n = row
+                    .real
+                    .map(|ri| lines[ri].text.chars().count().max(1))
+                    .unwrap_or(1);
                 let cols = if v_auto_wrap {
                     (n + v_chars_per_col - 1) / v_chars_per_col
                 } else {
@@ -1009,7 +1025,7 @@ impl MusicApp {
                 // 竖排固定列：播放行整块落在第 N 列槽位中心，槽宽=列宽。
                 let slot = (visual.fixed_row_playing_position.max(1) as f32).min(fixed_count);
                 v_anchor_x = rect.left() + (slot - 0.5) / fixed_count * rect.width();
-                let idx = (pos.round() as usize).min(lines.len().saturating_sub(1));
+                let idx = (pos.round() as usize).min(row_count.saturating_sub(1));
                 v_ref_col = v_centers[idx];
             } else {
                 // 竖排连续：播放行纵向位置（1~99%）控制当前列在歌词区水平方向的位置，50% 居中。
@@ -1027,19 +1043,23 @@ impl MusicApp {
         let mut h_centers: Vec<f32> = Vec::new();
         let mut h_row_pos = 0.0_f32;
         if h_auto_wrap {
-            h_rows.reserve(lines.len());
-            h_centers.reserve(lines.len());
+            h_rows.reserve(row_count);
+            h_centers.reserve(row_count);
             let mut acc = 0usize;
-            let max_w = (rect.width() - 14.0).max(40.0);
-            for line in lines.iter() {
-                let rows = theme::wrap_lyric_rows(
-                    ui,
-                    &line.text,
-                    size_ref,
-                    visual.weight_index,
-                    visual.letter_spacing,
-                    max_w,
-                );
+            let max_w = (text_width - 4.0).max(40.0);
+            for row in display.iter() {
+                let rows = match row.real {
+                    Some(ri) => theme::wrap_lyric_rows(
+                        ui,
+                        &lines[ri].text,
+                        size_ref,
+                        visual.weight_index,
+                        visual.letter_spacing,
+                        max_w,
+                    ),
+                    // 间奏呼吸点行始终占独立的一行槽位。
+                    None => vec![String::new()],
+                };
                 let r = rows.len().max(1);
                 h_centers.push(acc as f32 + r as f32 / 2.0);
                 acc += r;
@@ -1052,14 +1072,14 @@ impl MusicApp {
         // 或溢出到底部（用户实测 bug）。visible 已 translate(slide_dy)，滑入途中
         // 歌词仍在 visible 内，裁剪不会误伤滑入动画。
         let painter = ui.painter().with_clip_rect(visible);
-        // 可见行范围：竖排或横排换行后行数不固定，统一遍历所有行再按位置剔除。
+        // 可见行范围：竖排或横排换行后行数不固定，统一遍历所有显示行再按位置剔除。
         let (first, last) = if vertical || h_auto_wrap {
-            (0usize, lines.len())
+            (0usize, row_count)
         } else {
             let half_rows = (rect.height() / 2.0 / line_h).ceil() + 1.0;
             let first = ((pos - half_rows).floor().max(0.0)) as usize;
-            let last = ((pos + half_rows).ceil() as usize + 1).min(lines.len());
-            (first, last)
+            let last = (pos + half_rows).ceil() as usize + 1;
+            (first.min(row_count), last.min(row_count))
         };
         let mut seek: Option<Duration> = None;
         // 拖拽步距：横排按行高（纵向），竖排按列宽（横向）。
@@ -1089,11 +1109,11 @@ impl MusicApp {
             self.lyric_rebounding = false;
         }
         if self.lyric_drag_active {
-            if let Some(pos) = pointer_pos {
+            if let Some(pos_p) = pointer_pos {
                 let delta = if vertical {
-                    pos.x - self.lyric_drag_last_x
+                    pos_p.x - self.lyric_drag_last_x
                 } else {
-                    pos.y - self.lyric_drag_last_y
+                    pos_p.y - self.lyric_drag_last_y
                 };
                 if delta.abs() > 0.5 {
                     // 内容跟手：横排向下拖回看更早歌词；竖排从右往左读，向左拖回看更早歌词。
@@ -1104,7 +1124,7 @@ impl MusicApp {
                         let c = (line_pos_to_col(self.lyric_pos, &v_centers) + delta / col_w)
                             .clamp(c_min, c_max);
                         self.lyric_pos =
-                            col_to_line_pos(c, &v_centers).clamp(0.0, (lines.len() - 1) as f32);
+                            col_to_line_pos(c, &v_centers).clamp(0.0, (row_count - 1) as f32);
                     } else if h_auto_wrap && !h_centers.is_empty() {
                         // 横排自动换行后按「行槽」拖动：续行也占独立行高，跟手不跳。
                         let r_min = h_centers[0];
@@ -1113,18 +1133,18 @@ impl MusicApp {
                             - delta / line_h.max(1.0))
                         .clamp(r_min, r_max);
                         self.lyric_pos =
-                            col_to_line_pos(r, &h_centers).clamp(0.0, (lines.len() - 1) as f32);
+                            col_to_line_pos(r, &h_centers).clamp(0.0, (row_count - 1) as f32);
                     } else {
                         let signed = -delta;
                         self.lyric_pos = (self.lyric_pos + signed / drag_step)
-                            .clamp(0.0, (lines.len() - 1) as f32);
+                            .clamp(0.0, (row_count - 1) as f32);
                     }
                     self.lyric_drag_moved = true;
                 }
                 if vertical {
-                    self.lyric_drag_last_x = pos.x;
+                    self.lyric_drag_last_x = pos_p.x;
                 } else {
-                    self.lyric_drag_last_y = pos.y;
+                    self.lyric_drag_last_y = pos_p.y;
                 }
             }
             if !primary_down || primary_released {
@@ -1139,24 +1159,204 @@ impl MusicApp {
             self.seek_secs.max(0.0) + offset
         };
         let now = Duration::from_secs_f32(lyric_pos_secs.max(0.0));
-        // 当前行必须按真实时间取，不能用平滑的 lyric_pos：拖动进度时平滑值还在
-        // 半路，会让「高亮行」与「扫色进度」错开一行，看起来像整行忽然变色。
+        // 当前真实歌词行必须按真实时间取，不能用平滑的 lyric_pos；
+        // 视觉焦点行则是小数滚动位置对应显示行（含间奏呼吸点独立行）。
         let active_line = lyrics::active_index(lines, now).unwrap_or(0);
-        // 视觉焦点行 = 小数滚动位置取整：正中间那句永远最大最清晰。
-        // 拖拽预览时 pos 跟着手指走，原来的播放句被拖离中心后自然缩小、虚化。
-        let focus_line = pos.round() as usize;
+        let active_disp = lyrics::active_display_index(&display, now);
+        let focus_line = (pos.round() as usize).min(row_count.saturating_sub(1));
         // 拖拽预览 / 停手冷却期：按 BetterLyrics 的鼠标滚动规则，关闭模糊与距离淡出，
         // 只保留中心行放大，所有行保持清晰，松手回弹后再恢复景深。
         let drag_preview = self.lyric_previewing;
 
+        // 当前播放行的音节信息：供长音节缩放、逐字辉光与自动幅度计算。
+        let active_line_end = lines
+            .get(active_line + 1)
+            .map(|next| next.time)
+            .unwrap_or(lines[active_line].time + Duration::from_secs(6));
+        let active_syll = lyrics::active_syllable(&lines[active_line], now, active_line_end);
+        let active_line_span = active_line_end
+            .saturating_sub(lines[active_line].time)
+            .as_secs_f32()
+            .max(0.1);
+        let active_line_progress = (now.saturating_sub(lines[active_line].time).as_secs_f32()
+            / active_line_span)
+            .clamp(0.0, 1.0);
+        let active_glow_amount = crate::core::lyric_effect::glow_effective_amount(
+            fx.glow_enabled,
+            fx.glow_auto,
+            fx.glow_amount as f32,
+            fx.glow_scope,
+            active_syll.as_ref().map(|s| s.duration_ms),
+            fx.glow_long_ms as f32,
+            active_line_progress,
+        );
+
+        // 长音节缩放：只作用于当前正在拖音的那个字 / 音节，用非线性包络
+        // 随音节进度快速放大再平滑回落——峰值不停留，动画节奏由当前字的真实时长决定。
+        let active_chars_len = lines[active_line].text.chars().count();
+        if self.lyric_scale_line != active_line || self.lyric_glyph_scale.len() != active_chars_len
+        {
+            self.lyric_glyph_scale = vec![1.0; active_chars_len];
+            self.lyric_scale_line = active_line;
+        }
+        let has_word_timeline =
+            active_chars_len > 0 && lines[active_line].char_times.len() == active_chars_len;
+        if fx.scale_enabled && !drag_preview && active_chars_len > 0 {
+            let target_scale = crate::core::lyric_effect::scale_target(
+                true,
+                fx.scale_auto,
+                fx.scale_amount as f32,
+                fx.scale_long_ms as f32,
+                active_syll.as_ref().map(|s| s.duration_ms),
+            );
+            // 普通 LRC 没有逐字时间轴，无法判断具体哪个字在拖音，不做整行缩放。
+            let long_enough = has_word_timeline && target_scale > 1.0 + 1e-4;
+            let pulse = active_syll
+                .as_ref()
+                .map(|s| crate::core::lyric_effect::scale_pulse(s.progress))
+                .unwrap_or(0.0);
+            let scale = (1.0 + (target_scale - 1.0) * pulse).clamp(1.0, 2.2);
+            for c in 0..active_chars_len {
+                let in_syll = long_enough
+                    && active_syll
+                        .as_ref()
+                        .is_some_and(|s| c >= s.start_char && c < s.end_char);
+                self.lyric_glyph_scale[c] = if in_syll { scale } else { 1.0 };
+            }
+        } else {
+            for c in 0..active_chars_len {
+                self.lyric_glyph_scale[c] = 1.0;
+            }
+        }
+        let active_scales_vec: Option<Vec<f32>> = if fx.scale_enabled && !drag_preview {
+            Some(self.lyric_glyph_scale.clone())
+        } else {
+            None
+        };
+
+        // 3D 跟随鼠标：指针在歌词/舞台区域内的位置映射为平滑倾斜输入（离开后缓缓回正）。
+        let pointer_hover = ui.input(|i| i.pointer.hover_pos());
+        let (mouse_tx, mouse_ty) = if fx.d3_enabled {
+            if let Some(p) = pointer_hover.filter(|p| visible.contains(*p) || rect.contains(*p)) {
+                let nx = ((p.x - visible.center().x) / (visible.width() * 0.5).max(1.0))
+                    .clamp(-1.0, 1.0);
+                let ny = ((p.y - visible.center().y) / (visible.height() * 0.5).max(1.0))
+                    .clamp(-1.0, 1.0);
+                (nx, ny)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let mouse_rate = 1.0 - (-frame_dt * 7.5).exp();
+        self.lyric_d3_mouse.x += (mouse_tx - self.lyric_d3_mouse.x) * mouse_rate;
+        self.lyric_d3_mouse.y += (mouse_ty - self.lyric_d3_mouse.y) * mouse_rate;
+        let d3_mouse = self.lyric_d3_mouse;
+
+        // 逐行几何效果：浮动 / 3D 透视。
+        // 3D 位移夹在预留留白内，命中区域和绘制共用同一变换，保证点击命中仍然跟手。
+        let scroll_velocity = self.lyric_velocity;
+        let screen_pivot_y = center_y + slide_dy;
+        let line_fx_pos = |i: usize,
+                           base_x: f32,
+                           base_y: f32,
+                           pivot_x: f32,
+                           pivot_y: f32,
+                           _delta_rows: f32,
+                           _step_px: f32,
+                           vertical_mode: bool|
+         -> (f32, f32) {
+            let mut x = base_x;
+            let mut y = base_y;
+            if fx.float_enabled {
+                let dist = (i as f32 - pos).abs();
+                let amp = crate::core::lyric_effect::float_amplitude_px(
+                    fx.float_auto,
+                    fx.float_amount as f32,
+                    dist,
+                );
+                y += crate::core::lyric_effect::float_offset_px(
+                    anim_time,
+                    i,
+                    amp,
+                    fx.float_duration_ms as f32,
+                );
+            }
+            if fx.d3_enabled {
+                let (x_deg, y_deg, z_deg) = if fx.d3_auto {
+                    (
+                        (anim_time * 0.35).sin() * 7.0 + scroll_velocity * 0.35 - d3_mouse.y * 10.0,
+                        (anim_time * 0.27).cos() * 9.0 + d3_mouse.x * 14.0,
+                        (anim_time * 0.21).sin() * 2.5 + d3_mouse.x * 2.0,
+                    )
+                } else {
+                    (
+                        fx.d3_x_deg as f32 - d3_mouse.y * 8.0,
+                        fx.d3_y_deg as f32 + d3_mouse.x * 10.0,
+                        fx.d3_z_deg as f32,
+                    )
+                };
+                let (dx, dy) = crate::core::lyric_effect::project_3d(
+                    x - pivot_x,
+                    y - pivot_y,
+                    x_deg,
+                    y_deg,
+                    z_deg,
+                    fx.d3_depth as f32,
+                );
+                let tx = pivot_x + dx;
+                let ty = pivot_y + dy;
+                let lim_x = if vertical_mode {
+                    (col_w * 0.35).clamp(4.0, 14.0)
+                } else {
+                    d3_pad_x
+                };
+                let lim_y = if vertical_mode {
+                    d3_pad_y
+                } else {
+                    (line_h * 0.35).min(d3_pad_y.max(6.0))
+                };
+                x = base_x + (tx - base_x).clamp(-lim_x, lim_x);
+                y = base_y + (ty - base_y).clamp(-lim_y, lim_y);
+            }
+            (x, y)
+        };
+        let line_distance = |di: usize| -> f32 {
+            if h_auto_wrap && !vertical {
+                let p = h_row_pos;
+                (h_centers.get(di).copied().unwrap_or(di as f32) - p).abs()
+            } else {
+                (di as f32 - pos).abs()
+            }
+        };
         // 逐行命中检测：只用于 hover 手型与「点击该行跳转播放」，不绘制任何背景框。
-        for (i, line) in lines.iter().enumerate().take(last).skip(first) {
-            let distance = (i as f32 - pos).abs();
-            let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
+        for di in first..last {
+            let Some(real_i) = display[di].real else {
+                continue;
+            };
+            let line = &lines[real_i];
+            let distance = line_distance(di);
+            let fade = if fx.out_of_sight_enabled && !drag_preview {
+                (1.0 - distance / 3.4).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let hit = if vertical {
                 // 竖排：整行（含自动换行的续列）作为一个可点击块，按列坐标定位。
-                let cols = v_cols.get(i).copied().unwrap_or(1).max(1) as f32;
-                let cx = v_col_x(v_centers[i]);
+                let cols = v_cols.get(di).copied().unwrap_or(1).max(1) as f32;
+                let cx_base = v_col_x(v_centers[di]);
+                let cy_base = rect.center().y + slide_dy;
+                let (cx, cy) = line_fx_pos(
+                    di,
+                    cx_base,
+                    cy_base,
+                    v_anchor_x,
+                    cy_base,
+                    v_centers[di] - v_ref_col,
+                    col_w,
+                    true,
+                );
                 let half = cols * col_w / 2.0;
                 let edge = ((cx + half - visible.left()) / 76.0)
                     .min((visible.right() - (cx - half)) / 76.0)
@@ -1164,28 +1364,34 @@ impl MusicApp {
                 if edge <= 0.05 || fade <= 0.05 {
                     continue;
                 }
-                Rect::from_min_max(
-                    pos2(cx - half + 1.0, rect.top() + slide_dy),
-                    pos2(cx + half - 1.0, rect.bottom() + slide_dy),
+                Rect::from_center_size(
+                    pos2(cx, cy),
+                    vec2((cols * col_w - 4.0).max(8.0), (v_region_h - 4.0).max(8.0)),
                 )
                 .intersect(visible)
             } else {
                 // 横排自动换行时整块（含续行）按行槽定位，命中区域覆盖全部续行。
-                let rows = if h_auto_wrap {
-                    h_rows.get(i).map(|r| r.len()).unwrap_or(1).max(1) as f32
+                let (rows, delta_rows) = if h_auto_wrap {
+                    (
+                        h_rows.get(di).map(|r| r.len()).unwrap_or(1).max(1) as f32,
+                        h_centers[di] - h_row_pos,
+                    )
                 } else {
-                    1.0
+                    (1.0, di as f32 - pos)
                 };
-                let delta_rows = if h_auto_wrap {
-                    h_centers[i] - h_row_pos
-                } else {
-                    i as f32 - pos
-                };
-                let cy = center_y
+                let cy_inner = center_y
                     + delta_rows * line_h
-                    + lyrics::view::stagger_lag(delta_rows.abs(), self.lyric_velocity, line_h)
-                    + slide_dy;
-                let cx = rect.center().x;
+                    + lyrics::view::stagger_lag(delta_rows.abs(), self.lyric_velocity, line_h);
+                let (cx, cy) = line_fx_pos(
+                    di,
+                    rect.center().x,
+                    cy_inner + slide_dy,
+                    rect.center().x,
+                    screen_pivot_y,
+                    delta_rows,
+                    line_h,
+                    false,
+                );
                 let half_h = rows * line_h / 2.0;
                 let edge = ((cy + half_h - visible.top()) / 76.0)
                     .min((visible.bottom() - (cy - half_h)) / 76.0)
@@ -1195,14 +1401,14 @@ impl MusicApp {
                 }
                 Rect::from_center_size(
                     pos2(cx, cy),
-                    vec2(rect.width() - 6.0, (rows * line_h - 6.0).max(line_h - 6.0)),
+                    vec2(text_width + 4.0, (rows * line_h - 6.0).max(line_h - 6.0)),
                 )
                 .intersect(visible)
             };
             if !hit.is_positive() {
                 continue;
             }
-            let response = ui.interact(hit, ui.scope_id().with(("lyric", i)), Sense::click());
+            let response = ui.interact(hit, ui.scope_id().with(("lyric", real_i)), Sense::click());
             if response.hovered() {
                 response.clone().on_hover_cursor(CursorIcon::PointingHand);
             }
@@ -1212,47 +1418,137 @@ impl MusicApp {
             }
         }
 
-        for i in first..last {
-            let delta = i as f32 - pos;
-            let is_focus = i == focus_line;
+        let mut active_progress_value: Option<f32> = None;
+        for di in first..last {
+            let delta = di as f32 - pos;
+            let is_focus = di == focus_line;
             // 竖排：整行中心列坐标按「累计列 + 平滑列位置」计算（换行后一行可占多列）；
-            // 横排：普通模式按行号，自动换行模式按「累计行槽」（续行也占独立行高）。
-            let (cx, cy, out_of_view, edge) = if vertical {
-                let cols = v_cols.get(i).copied().unwrap_or(1).max(1) as f32;
-                let cx = v_col_x(v_centers[i]);
-                let cy = rect.center().y + slide_dy;
+            // 横排：普通模式按显示行号，自动换行模式按「累计行槽」（续行也占独立行高）。
+            let (cx, cy, out_of_view, edge_raw) = if vertical {
+                let cols = v_cols.get(di).copied().unwrap_or(1).max(1) as f32;
+                let cx_base = v_col_x(v_centers[di]);
+                let cy_base = rect.center().y + slide_dy;
+                let (cx, cy) = line_fx_pos(
+                    di,
+                    cx_base,
+                    cy_base,
+                    v_anchor_x,
+                    cy_base,
+                    v_centers[di] - v_ref_col,
+                    col_w,
+                    true,
+                );
                 let half = cols * col_w / 2.0;
                 let out = cx + half < visible.left() - col_w * 0.5
                     || cx - half > visible.right() + col_w * 0.5;
-                let edge = ((cx + half - visible.left()) / 76.0)
+                let edge_raw = ((cx + half - visible.left()) / 76.0)
                     .min((visible.right() - (cx - half)) / 76.0)
                     .clamp(0.0, 1.0);
-                (cx, cy, out, edge)
+                (cx, cy, out, edge_raw)
             } else {
                 let (rows, delta_rows) = if h_auto_wrap {
-                    let r = h_rows.get(i).map(|v| v.len()).unwrap_or(1).max(1) as f32;
-                    (r, h_centers[i] - h_row_pos)
+                    let r = h_rows.get(di).map(|v| v.len()).unwrap_or(1).max(1) as f32;
+                    (r, h_centers[di] - h_row_pos)
                 } else {
                     (1.0, delta)
                 };
-                let cy = center_y
+                let cy_inner = center_y
                     + delta_rows * line_h
                     + lyrics::view::stagger_lag(delta_rows.abs(), self.lyric_velocity, line_h);
-                let vy = cy + slide_dy;
+                let (cx, cy) = line_fx_pos(
+                    di,
+                    rect.center().x,
+                    cy_inner + slide_dy,
+                    rect.center().x,
+                    screen_pivot_y,
+                    delta_rows,
+                    line_h,
+                    false,
+                );
                 let half = rows * line_h / 2.0;
-                let out = vy + half < visible.top() - line_h
-                    || vy - half > visible.bottom() + line_h;
-                let edge = ((vy + half - visible.top()) / 76.0)
-                    .min((visible.bottom() - (vy - half)) / 76.0)
+                let out =
+                    cy + half < visible.top() - line_h || cy - half > visible.bottom() + line_h;
+                let edge_raw = ((cy + half - visible.top()) / 76.0)
+                    .min((visible.bottom() - (cy - half)) / 76.0)
                     .clamp(0.0, 1.0);
-                (rect.center().x, cy, out, edge)
+                (cx, cy, out, edge_raw)
             };
             if out_of_view {
                 continue;
             }
-            let distance = delta.abs();
-            // QQ 音乐式渐隐：越远离中心越淡，未播放（下方）与已播放（上方）都渐隐。
-            let fade = (1.0 - distance / 3.4).clamp(0.0, 1.0);
+            let distance = line_distance(di);
+            // QQ 音乐式渐隐：越远离中心越淡（关闭「视野外」后不再按距离淡出）。
+            let fade = if fx.out_of_sight_enabled && !drag_preview {
+                (1.0 - distance / 3.4).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // 淡出 = 视口边缘 76px 线性渐隐；边缘羽化 = 约 64px 的平滑虚化 + 渐隐，
+            // 两者叠加时羽化带来明显的柔焦过渡，单独开启羽化也能看到边缘虚化。
+            let edge_t = (edge_raw * 76.0 / 64.0).clamp(0.0, 1.0);
+            let feather_smooth = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+            let mut edge = if fx.fade_out_enabled { edge_raw } else { 1.0 };
+            if fx.edge_feathering_enabled {
+                edge *= feather_smooth;
+            }
+            let edge = edge.clamp(0.0, 1.0);
+
+            let Some(real_i) = display[di].real else {
+                // 间奏呼吸点：作为独立一行 / 一列绘制，随列表一起滚动居中，横竖排自适应。
+                let gap_active = active_disp == di;
+                let alpha_float = if drag_preview {
+                    edge
+                } else if fx.out_of_sight_enabled {
+                    edge * (0.30 + 0.70 * fade)
+                } else {
+                    edge
+                };
+                if alpha_float <= 0.02 {
+                    continue;
+                }
+                let radius = (size_ref * 0.12).clamp(2.6, 5.2);
+                let base_op = if gap_active {
+                    visual.played_opacity
+                } else {
+                    visual.unplayed_opacity * 0.75
+                };
+                for d in 0..3 {
+                    let phase = if gap_active {
+                        ((anim_time * 3.6 - d as f32 * 0.55).sin() * 0.5 + 0.5).clamp(0.0, 1.0)
+                    } else {
+                        0.35
+                    };
+                    let strength = if gap_active {
+                        95.0 + 160.0 * phase * phase
+                    } else {
+                        150.0
+                    };
+                    let a = (strength * alpha_float * base_op).clamp(0.0, 255.0) as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    let color = if gap_active {
+                        theme::mix(visual.unplayed, visual.played, phase)
+                    } else {
+                        theme::mix(visual.unplayed, visual.played, 0.18)
+                    };
+                    let offset = (d as f32 - 1.0) * radius * 3.3;
+                    let center = if vertical {
+                        pos2(cx, cy + offset)
+                    } else {
+                        pos2(cx + offset, cy)
+                    };
+                    let r = radius
+                        * if gap_active {
+                            0.80 + 0.32 * phase
+                        } else {
+                            0.85
+                        };
+                    painter.circle_filled(center, r, theme::with_alpha(color, a));
+                }
+                continue;
+            };
+            let line = &lines[real_i];
             // 视图模型：正中间那句明显更大更清晰，上下行按到中心的距离平滑缩小、
             // 变糊、变淡；拖拽时播放句离开中心也会跟着变小变虚。
             // 字号：动态字号沿用窗口派生，静态字号用设置的绝对像素（BetterLyrics 原文字号）。
@@ -1266,17 +1562,17 @@ impl MusicApp {
             };
             // 自动换行开启时与横排一致：不压缩字号，长句靠换行（竖排拆成左侧续列）；
             // 仅关闭自动换行时才做单列缩放适配，保证长句不溢出。
-            let size = if vertical {
+            let mut size = if vertical {
                 if visual.auto_wrap {
                     base_size
                 } else {
                     theme::vertical_lyric_fit_size(
                         ui,
-                        &lines[i].text,
+                        &line.text,
                         visual.weight_index,
                         visual.letter_spacing,
                         base_size,
-                        rect.height() - 12.0,
+                        v_region_h - 4.0,
                     )
                 }
             } else if visual.auto_wrap {
@@ -1284,41 +1580,76 @@ impl MusicApp {
             } else {
                 theme::fitted_size(
                     ui,
-                    &lines[i].text,
+                    &line.text,
                     base_size,
-                    rect.width() - 14.0,
-                    if is_focus { 0.62 } else { 0.52 },
+                    text_width - 4.0,
+                    if is_focus { 0.62 } else { 52.0 / 100.0 },
                 )
             };
-            let frosted = blur_others && blur_strength > 0.0 && !is_focus && !drag_preview;
-            let (view_alpha, view_blur) = if drag_preview {
-                (edge, 0.0)
-            } else {
-                lyrics::view::visibility(distance, edge, blur_strength, is_focus)
-            };
-            let row_blur = if frosted && !drag_preview {
-                view_blur
+            // 当前行动态：呼吸脉动作用于整行；长音节缩放只作用于拖音字（见 glyph_scales）。
+            if real_i == active_line && !drag_preview && fx.breathing_enabled {
+                size *= crate::core::lyric_effect::breath_scale(
+                    anim_time,
+                    fx.breathing_intensity as f32,
+                );
+            }
+            let base_blur_active = fx.blur_enabled
+                && fx.blur_strength > 0.0
+                && !is_focus
+                && real_i != active_line
+                && !drag_preview;
+            let feather_blur_val = if fx.edge_feathering_enabled
+                && !is_focus
+                && real_i != active_line
+                && !drag_preview
+            {
+                ((1.0 - edge_t) * 0.95).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let alpha_float = if drag_preview {
-                edge
-            } else if frosted {
-                view_alpha
-            } else if is_focus {
-                edge
+            let feather_blur_active = feather_blur_val > 0.03;
+            let (view_alpha, _view_blur) = lyrics::view::visibility(
+                distance,
+                edge,
+                if base_blur_active {
+                    fx.blur_strength
+                } else {
+                    0.0
+                },
+                is_focus,
+            );
+            let row_blur = if base_blur_active {
+                crate::core::lyric_effect::blur_at_distance(fx.blur_strength, distance).max(
+                    if feather_blur_active {
+                        feather_blur_val
+                    } else {
+                        0.0
+                    },
+                )
+            } else if feather_blur_active {
+                feather_blur_val
             } else {
-                edge * (0.30 + 0.70 * fade) * if blur_others { 0.62 } else { 1.0 }
+                0.0
+            };
+            // 模糊行沿用 visibility 的景深透明度；普通行保持既有透明度公式。
+            let alpha_float = if drag_preview || is_focus {
+                edge
+            } else if base_blur_active {
+                view_alpha
+            } else if fx.out_of_sight_enabled {
+                edge * (0.30 + 0.70 * fade)
+            } else {
+                edge
             };
             let view_a = (alpha_float.clamp(0.0, 1.0) * 255.0) as u8;
-            let base_color = if !drag_preview && !is_focus && blur_others && !frosted {
-                theme::mix(visual.base, on_media, 0.35)
+            let base_color = if fx.blur_enabled && row_blur > 0.0 {
+                theme::mix(visual.base, on_media, 0.25)
             } else {
                 visual.base
             };
             // 左右交替（BetterLyrics LeftRight）：奇数行左、偶数行右，逐行交替，其余横排对齐原样传递。
             let line_align = if visual.alignment == crate::core::lyric_style::TextAlign::Justify {
-                if i % 2 == 0 {
+                if di % 2 == 0 {
                     crate::core::lyric_style::TextAlign::Left
                 } else {
                     crate::core::lyric_style::TextAlign::Right
@@ -1329,7 +1660,7 @@ impl MusicApp {
             // 竖排对齐方式：居中等直接传给绘制层；「上下交替」按行号解析成顶部 / 底部。
             let valign = match visual.vertical_alignment {
                 crate::core::lyric_style::VerticalAlign::Alternate => {
-                    if i % 2 == 0 {
+                    if di % 2 == 0 {
                         crate::core::lyric_style::VerticalAlign::Top
                     } else {
                         crate::core::lyric_style::VerticalAlign::Bottom
@@ -1345,30 +1676,29 @@ impl MusicApp {
 
             // 正在播放的行无论是否处于视觉焦点、是否在拖拽预览，都保留逐字扫色；
             // 其余行统一用底色 + 未播透明度，焦点行给满 alpha。
-            let (paint, progress_opt, draw_blur) = if i == active_line {
+            let (paint, progress_opt, draw_blur) = if real_i == active_line {
                 let focus_a = if is_focus { 235 } else { view_a };
                 let line_end = lines
-                    .get(i + 1)
+                    .get(real_i + 1)
                     .map(|next| next.time)
-                    .unwrap_or(lines[i].time + Duration::from_secs(6));
-                let word = lyrics::word_progress(&lines[i], now, line_end);
-                let progress = if let Some(progress) = word {
-                    progress
-                } else {
-                    let span = line_end
-                        .saturating_sub(lines[i].time)
-                        .as_secs_f32()
-                        .max(0.4);
-                    (now.saturating_sub(lines[i].time).as_secs_f32() / span).clamp(0.0, 1.0)
+                    .unwrap_or(line.time + Duration::from_secs(6));
+                let word = lyrics::word_progress(&line, now, line_end);
+                let linear = {
+                    let span = line_end.saturating_sub(line.time).as_secs_f32().max(0.4);
+                    (now.saturating_sub(line.time).as_secs_f32() / span).clamp(0.0, 1.0)
                 };
+                // 逐字高亮模式：从不 = 整行直接高亮（进度 100%）；自动 / 总是 = 有逐字轴按
+                // 逐字轴，否则按整行匀速扫色。
+                let progress = match fx.word_by_word_mode {
+                    crate::core::lyric_effect::WordByWordMode::Never => 1.0,
+                    crate::core::lyric_effect::WordByWordMode::Auto
+                    | crate::core::lyric_effect::WordByWordMode::Always => word.unwrap_or(linear),
+                };
+                active_progress_value = Some(progress);
                 let paint = theme::LyricPaint {
                     base: visual.unplayed,
                     active: visual.played,
-                    stroke: if i <= active_line {
-                        visual.played_stroke
-                    } else {
-                        visual.unplayed_stroke
-                    },
+                    stroke: visual.played_stroke,
                     base_alpha: unplayed_a(focus_a),
                     active_alpha: played_a(focus_a),
                     stroke_alpha: focus_a,
@@ -1388,12 +1718,80 @@ impl MusicApp {
                 (paint, None, if is_focus { 0.0 } else { row_blur })
             };
 
+            // 阴影对全部行生效；辉光只作用于当前播放行。
+            let mut base_fx = theme::LyricLineFx {
+                shadow: if fx.shadow_enabled && fx.shadow_amount > 0 {
+                    Some(theme::LyricShadowSpec {
+                        amount: fx.shadow_amount as f32,
+                        color: visual.shadow_color,
+                    })
+                } else {
+                    None
+                },
+                glow: None,
+                rotation: 0.0,
+                pivot: pos2(0.0, 0.0),
+            };
+            if real_i == active_line && fx.glow_enabled && active_glow_amount > 0.0 {
+                let total_chars = line.text.chars().count().max(1) as f32;
+                let range = match fx.glow_scope {
+                    crate::core::lyric_effect::EffectScope::LineStartToCurrentChar => {
+                        theme::LyricGlowRange::UpToProgress
+                    }
+                    crate::core::lyric_effect::EffectScope::LongDurationSyllable => {
+                        if fx.word_by_word_mode == crate::core::lyric_effect::WordByWordMode::Never
+                        {
+                            theme::LyricGlowRange::Whole
+                        } else if let Some(syll) = active_syll.as_ref() {
+                            // 当前长音节：起点到当前扫色位置，随字内进度连续推进，
+                            // 辉光不再整字/半字跳变。
+                            let s0 = syll.start_char as f32 / total_chars;
+                            let s1 = syll.end_char as f32 / total_chars;
+                            let sweep = active_progress_value.unwrap_or(active_line_progress);
+                            let end_f = sweep.clamp(s0, s1);
+                            theme::LyricGlowRange::Fraction(s0, end_f.max(s0))
+                        } else {
+                            theme::LyricGlowRange::UpToProgress
+                        }
+                    }
+                };
+                base_fx.glow = Some(theme::LyricGlowSpec {
+                    amount: active_glow_amount,
+                    color: visual.glow_color,
+                    hdr: fx.hdr_glow_enabled,
+                    range,
+                });
+            }
+            // 折行 / 竖排多列时，把整行的长音节区间映射到当前块内的局部进度区间。
+            let chunk_fx = |c0: usize, c1: usize| -> theme::LyricLineFx {
+                let mut f = base_fx;
+                if let Some(g) = f.glow {
+                    if let theme::LyricGlowRange::Fraction(a, b) = g.range {
+                        let total = line.text.chars().count().max(1) as f32;
+                        let len = c1.saturating_sub(c0).max(1) as f32;
+                        let gs = a * total;
+                        let ge = b * total;
+                        let s = ((gs.max(c0 as f32) - c0 as f32) / len).clamp(0.0, 1.0);
+                        let e = ((ge.min(c1 as f32) - c0 as f32) / len).clamp(0.0, 1.0);
+                        if e > s {
+                            f.glow = Some(theme::LyricGlowSpec {
+                                range: theme::LyricGlowRange::Fraction(s, e),
+                                ..g
+                            });
+                        } else {
+                            f.glow = None;
+                        }
+                    }
+                }
+                f
+            };
+
             if vertical {
                 // 竖排绘制：从右向左逐列排布（第 0 列在整行最右，自动换行的续列向左展开），
-                // 每列顶端对齐；整行扫色进度按字符区间分摊到各列，跨列连续推进。
-                let chars: Vec<char> = lines[i].text.chars().collect();
+                // 每列按竖排对齐；整行扫色进度按字符区间分摊到各列，跨列连续推进。
+                let chars: Vec<char> = line.text.chars().collect();
                 let n_chars = chars.len();
-                let cols = v_cols.get(i).copied().unwrap_or(1).max(1);
+                let cols = v_cols.get(di).copied().unwrap_or(1).max(1);
                 // 多列时各列尽量均分字数（平衡换行），既不超列高，也避免末列只剩一两个字。
                 let per_col = if v_auto_wrap {
                     (n_chars + cols - 1) / cols
@@ -1410,12 +1808,18 @@ impl MusicApp {
                     let cx_k = cx + ((cols as f32 - 1.0) / 2.0 - k as f32) * col_w;
                     let region_k = Rect::from_center_size(
                         pos2(cx_k, cy),
-                        vec2(col_w - 4.0, rect.height() - 8.0),
+                        vec2((col_w - 4.0).max(8.0), v_region_h),
                     );
                     let progress_k = progress_opt.map(|p| {
                         let len = (c1 - c0) as f32;
                         ((p * n_chars as f32 - c0 as f32) / len).clamp(0.0, 1.0)
                     });
+                    let fx_k = chunk_fx(c0, c1);
+                    let sc = if real_i == active_line {
+                        active_scales_vec.as_deref().and_then(|s| s.get(c0..c1))
+                    } else {
+                        None
+                    };
                     theme::draw_lyric_line(
                         &painter,
                         ui,
@@ -1432,30 +1836,37 @@ impl MusicApp {
                         draw_blur,
                         visual.letter_spacing,
                         visual.auto_wrap,
+                        &fx_k,
+                        sc,
                     );
                 }
             } else if h_auto_wrap {
                 // 横排自动换行：把拆出的每一行当作独立行，以 line_h（随整体行间距变化）为行距，
                 // 整块围绕该句中心上下对称排布；扫色进度按字符区间分摊到各续行。
-                let rows = &h_rows[i];
-                let row_count = rows.len().max(1);
-                let total_chars: usize = rows.iter().map(|r| r.chars().count()).sum::<usize>().max(1);
+                let rows = &h_rows[di];
+                let row_count_in_line = rows.len().max(1);
+                let total_chars: usize =
+                    rows.iter().map(|r| r.chars().count()).sum::<usize>().max(1);
                 let mut char_cursor = 0usize;
                 for (r, row_text) in rows.iter().enumerate() {
                     let row_len = row_text.chars().count();
                     if row_len == 0 {
                         continue;
                     }
-                    let row_y = cy + slide_dy
-                        + (r as f32 - (row_count as f32 - 1.0) / 2.0) * line_h;
-                    let region = Rect::from_center_size(
-                        pos2(rect.center().x, row_y),
-                        vec2(rect.width() - 10.0, line_h),
-                    );
+                    let row_y = cy + (r as f32 - (row_count_in_line as f32 - 1.0) / 2.0) * line_h;
+                    let region = Rect::from_center_size(pos2(cx, row_y), vec2(text_width, line_h));
                     let progress_r = progress_opt.map(|p| {
                         let len = row_len.max(1) as f32;
                         ((p * total_chars as f32 - char_cursor as f32) / len).clamp(0.0, 1.0)
                     });
+                    let fx_r = chunk_fx(char_cursor, char_cursor + row_len.max(1));
+                    let sc = if real_i == active_line {
+                        active_scales_vec
+                            .as_deref()
+                            .and_then(|s| s.get(char_cursor..char_cursor + row_len.max(1)))
+                    } else {
+                        None
+                    };
                     theme::draw_lyric_line(
                         &painter,
                         ui,
@@ -1472,20 +1883,27 @@ impl MusicApp {
                         draw_blur,
                         visual.letter_spacing,
                         false,
+                        &fx_r,
+                        sc,
                     );
                     char_cursor += row_len;
                 }
             } else {
                 // 横排（单行或固定行内由绘制层处理）：整行作为一条区域绘制。
-                let region = Rect::from_center_size(
-                    pos2(cx, cy + slide_dy),
-                    vec2(rect.width() - 10.0, line_h),
-                );
+                let region = Rect::from_center_size(pos2(cx, cy), vec2(text_width, line_h));
+                let fx_row = base_fx;
+                let sc = if real_i == active_line {
+                    active_scales_vec
+                        .as_deref()
+                        .and_then(|s| s.get(..line.text.chars().count()))
+                } else {
+                    None
+                };
                 theme::draw_lyric_line(
                     &painter,
                     ui,
                     region,
-                    &lines[i].text,
+                    &line.text,
                     size,
                     visual.weight_index,
                     paint,
@@ -1497,8 +1915,24 @@ impl MusicApp {
                     draw_blur,
                     visual.letter_spacing,
                     visual.auto_wrap,
+                    &fx_row,
+                    sc,
                 );
             }
+        }
+
+        // 呼吸 / 浮动 / 3D（含鼠标互动）/ 辉光 / 缩放 / 间奏点动画需要持续帧驱动；
+        // 使用 request_repaint 跟随显示器刷新，比固定 16ms 定时更顺滑、不卡顿。
+        let has_gap_rows = display.iter().any(|r| r.real.is_none());
+        if !drag_preview
+            && (fx.breathing_enabled
+                || fx.float_enabled
+                || fx.d3_enabled
+                || fx.scale_enabled
+                || fx.glow_enabled
+                || (fx.gap_dots_enabled && has_gap_rows))
+        {
+            ui.ctx().request_repaint();
         }
 
         if let Some(position) = seek {
@@ -1507,7 +1941,6 @@ impl MusicApp {
         }
     }
 }
-
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     let mix = |x: f32, y: f32| x + (y - x) * t;
     Rect::from_min_max(

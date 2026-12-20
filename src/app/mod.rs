@@ -185,6 +185,17 @@ struct BgLibraryJob {
     rx: Receiver<BgLibraryResult>,
 }
 
+/// 歌词滚动补间：非弹簧缓动曲线的一次滚动动画状态。
+#[derive(Clone, Copy)]
+struct LyricScrollTween {
+    from: f32,
+    to: f32,
+    started: Instant,
+    delay_ms: f32,
+    duration_ms: f32,
+    easing: crate::core::lyric_effect::ScrollEasing,
+}
+
 pub struct MusicApp {
     tracks: Vec<Track>,
     /// 冷启动首扫进行中：曲库区域显示骨架 / 「扫描中」，完成后自动落库。
@@ -306,8 +317,18 @@ pub struct MusicApp {
     lyric_drag_last_x: f32,
     lyric_drag_idle_at: Option<Instant>,
     lyric_previewing: bool,
-    /// 拖拽回弹期：停手待机结束后用柔和的指数缓动回到正在播放的行，落位后清除。
+    /// 歌词拖拽回弹期：停手待机结束后用柔和的指数缓动回到正在播放的行，落位后清除。
     lyric_rebounding: bool,
+    /// 当前行每个字的缩放倍率与速度（长音节缩放只作用于正在拖音的字，临界阻尼平滑过渡）
+    lyric_glyph_scale: Vec<f32>,
+    /// 缩放向量对应的真实歌词行下标；切换行时重置
+    lyric_scale_line: usize,
+    /// 3D 歌词跟随鼠标的平滑倾斜输入（-1..1）
+    lyric_d3_mouse: egui::Vec2,
+    /// 非弹簧滚动缓动的补间状态
+    lyric_scroll_tween: Option<LyricScrollTween>,
+    /// 上次滚动目标行（用于检测目标变化并启动新的补间 / 延迟）
+    lyric_scroll_target: f32,
     /// 光圈音频驱动脉冲的 UI 层慢速平滑值（避免 RMS/FFT 的逐帧闪动）。
     glow_smooth: f32,
     /// 上一帧时间与步长
@@ -660,6 +681,11 @@ impl MusicApp {
             lyric_drag_idle_at: None,
             lyric_previewing: false,
             lyric_rebounding: false,
+            lyric_glyph_scale: Vec::new(),
+            lyric_scale_line: usize::MAX,
+            lyric_d3_mouse: egui::Vec2::ZERO,
+            lyric_scroll_tween: None,
+            lyric_scroll_target: 0.0,
             glow_smooth: 0.0,
             last_frame: Instant::now(),
             dt: 0.0,
@@ -2214,6 +2240,11 @@ impl MusicApp {
                     self.lyric_drag_idle_at = None;
                     self.lyric_previewing = false;
                     self.lyric_rebounding = false;
+                    self.lyric_glyph_scale.clear();
+                    self.lyric_scale_line = usize::MAX;
+                    self.lyric_d3_mouse = egui::Vec2::ZERO;
+                    self.lyric_scroll_tween = None;
+                    self.lyric_scroll_target = 0.0;
                     self.bar_scroll = 0.0;
                     let key = path.to_string_lossy().into_owned();
                     // 最近播放即时置顶；有效次数 / 时长等会话结束再按听满规则结算。
@@ -2446,6 +2477,11 @@ impl MusicApp {
         self.lyric_drag_idle_at = None;
         self.lyric_previewing = false;
         self.lyric_rebounding = false;
+        self.lyric_glyph_scale.clear();
+        self.lyric_scale_line = usize::MAX;
+        self.lyric_d3_mouse = egui::Vec2::ZERO;
+        self.lyric_scroll_tween = None;
+        self.lyric_scroll_target = 0.0;
         self.bar_scroll = 0.0;
         self.pause_pending = false;
         self.fade_gain = 1.0;
@@ -3145,6 +3181,10 @@ impl MusicApp {
             self.lyric_velocity = 0.0;
             self.lyric_previewing = false;
             self.lyric_rebounding = false;
+            self.lyric_glyph_scale.clear();
+            self.lyric_scale_line = usize::MAX;
+            self.lyric_scroll_tween = None;
+            self.lyric_scroll_target = 0.0;
             return;
         }
         // 拖拽预览期间冻结自动跟随；停手 750ms 后进入柔和回弹，缓缓回到播放行。
@@ -3158,6 +3198,7 @@ impl MusicApp {
             self.lyric_previewing = false;
             self.lyric_drag_idle_at = None;
             self.lyric_velocity = 0.0;
+            self.lyric_scroll_tween = None;
             self.lyric_rebounding = true;
         }
         let offset = self.active_lyric_offset();
@@ -3167,10 +3208,22 @@ impl MusicApp {
         } else {
             position.saturating_sub(Duration::from_secs_f32(-offset))
         };
-        let target = lyrics::active_index(lines, adjusted).unwrap_or(0) as f32;
-        let target = target.clamp(0.0, (lines.len() - 1) as f32);
+        use crate::core::lyric_effect::ScrollEasing;
+        let fx = self.config.lyric_effect.clone();
+        let track_duration = Some(self.tracks[index].duration).filter(|d| !d.is_zero());
+        // 显示行包含独立的间奏呼吸点行：滚动目标与夹取都按显示行计算。
+        let rows = lyrics::build_display_rows(
+            lines,
+            fx.gap_dots_enabled,
+            fx.gap_dots_min_ms as u64,
+            track_duration,
+        );
+        let last_row = rows.len().saturating_sub(1) as f32;
+        let target = lyrics::active_display_index(&rows, adjusted) as f32;
+        let target = target.clamp(0.0, last_row);
         if self.lyric_rebounding {
             // 柔和回弹：指数缓动（约 0.8s 落位），越接近目标越慢，没有弹簧的过冲。
+            self.lyric_scroll_tween = None;
             let rate = 1.0 - (-dt * 4.2).exp();
             self.lyric_pos += (target - self.lyric_pos) * rate;
             self.lyric_velocity = 0.0;
@@ -3178,17 +3231,87 @@ impl MusicApp {
                 self.lyric_pos = target;
                 self.lyric_rebounding = false;
                 self.lyric_ready = true;
+                self.lyric_scroll_target = target;
             }
         } else if !self.lyric_ready || (target - self.lyric_pos).abs() > 5.0 {
             self.lyric_pos = target;
             self.lyric_velocity = 0.0;
+            self.lyric_scroll_tween = None;
+            self.lyric_scroll_target = target;
             self.lyric_ready = true;
         } else {
-            // 正常跟随的弹簧滚动：行号先加速再缓缓落位。
-            let (position, velocity) =
-                lyrics::view::spring_step(self.lyric_pos, self.lyric_velocity, target, dt);
-            self.lyric_pos = position;
-            self.lyric_velocity = velocity;
+            if fx.scroll_easing == ScrollEasing::Spring {
+                // 切回弹簧时丢弃未完成的缓动补间，避免两套运动叠加。
+                if self.lyric_scroll_tween.take().is_some() {
+                    self.lyric_velocity = 0.0;
+                }
+                let (position, velocity) =
+                    lyrics::view::spring_step(self.lyric_pos, self.lyric_velocity, target, dt);
+                self.lyric_pos = position;
+                self.lyric_velocity = velocity;
+                self.lyric_scroll_target = target;
+            } else {
+                let changed = (self.lyric_scroll_target - target).abs() > 0.001
+                    || (self.lyric_scroll_tween.is_none()
+                        && (target - self.lyric_pos).abs() > 0.001);
+                if changed {
+                    let last_target = last_row;
+                    let to_top = target <= 0.5 && self.lyric_pos > 0.5;
+                    let to_bottom =
+                        target >= (last_target - 0.5).max(0.5) && self.lyric_pos < target - 0.5;
+                    let (duration_ms, delay_ms) = if to_top {
+                        (
+                            fx.scroll_top_duration_ms as f32,
+                            fx.scroll_top_delay_ms as f32,
+                        )
+                    } else if to_bottom {
+                        (
+                            fx.scroll_bottom_duration_ms as f32,
+                            fx.scroll_bottom_delay_ms as f32,
+                        )
+                    } else {
+                        (fx.scroll_duration_ms as f32, 0.0)
+                    };
+                    if duration_ms <= 0.0 {
+                        self.lyric_pos = target;
+                        self.lyric_velocity = 0.0;
+                        self.lyric_scroll_tween = None;
+                    } else {
+                        self.lyric_scroll_tween = Some(LyricScrollTween {
+                            from: self.lyric_pos,
+                            to: target,
+                            started: Instant::now(),
+                            delay_ms: delay_ms.max(0.0),
+                            duration_ms,
+                            easing: fx.scroll_easing,
+                        });
+                    }
+                    self.lyric_scroll_target = target;
+                }
+                if let Some(tw) = self.lyric_scroll_tween {
+                    let elapsed = tw.started.elapsed().as_secs_f32() * 1000.0;
+                    if elapsed < tw.delay_ms {
+                        self.lyric_velocity = 0.0;
+                        self.lyric_pos = tw.from;
+                    } else {
+                        let t = ((elapsed - tw.delay_ms) / tw.duration_ms.max(1.0)).clamp(0.0, 1.0);
+                        let eased = crate::core::lyric_effect::scroll_ease(tw.easing, t);
+                        let prev = self.lyric_pos;
+                        // Overshoot 曲线末段会略微过冲，限制在显示行范围内避免越界。
+                        self.lyric_pos = (tw.from + (tw.to - tw.from) * eased).clamp(0.0, last_row);
+                        self.lyric_velocity = (self.lyric_pos - prev) / dt.max(0.001);
+                        if t >= 1.0 {
+                            self.lyric_pos = tw.to;
+                            self.lyric_velocity = 0.0;
+                            self.lyric_scroll_tween = None;
+                        }
+                    }
+                } else {
+                    self.lyric_pos = target;
+                    self.lyric_velocity = 0.0;
+                    self.lyric_scroll_target = target;
+                }
+            }
         }
     }
 

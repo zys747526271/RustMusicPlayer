@@ -206,6 +206,158 @@ pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Opt
     Some((filled / spans.len() as f32).clamp(0.0, 1.0))
 }
 
+/// 当前正在演唱的音节信息（供辉光 / 缩放等歌词效果使用）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSyllable {
+    /// 音节首字符下标（含）
+    pub start_char: usize,
+    /// 音节末字符下标（不含）
+    pub end_char: usize,
+    /// 音节时长（毫秒）
+    pub duration_ms: f32,
+    /// 音节内进度 0~1
+    pub progress: f32,
+}
+
+/// 取当前时刻所在音节；普通 LRC 没有逐字轴时，把整行视为一个长音节。
+pub fn active_syllable(
+    line: &LyricLine,
+    pos: Duration,
+    line_end: Duration,
+) -> Option<ActiveSyllable> {
+    let count = line.text.chars().count();
+    if count == 0 {
+        return None;
+    }
+    if line.char_times.len() == count {
+        let mut first = 0usize;
+        while first < count {
+            let start = line.char_times[first];
+            let mut next = first + 1;
+            while next < count && line.char_times[next] == start {
+                next += 1;
+            }
+            let end = if next < count {
+                line.char_times[next]
+            } else {
+                line_end.max(start)
+            };
+            if pos < end || next == count {
+                let dur = end.saturating_sub(start).as_secs_f32() * 1000.0;
+                let progress = if dur > 0.0 {
+                    (pos.saturating_sub(start).as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                return Some(ActiveSyllable {
+                    start_char: first,
+                    end_char: next,
+                    duration_ms: dur.max(1.0),
+                    progress,
+                });
+            }
+            first = next;
+        }
+        return None;
+    }
+    let dur = line_end.saturating_sub(line.time).as_secs_f32() * 1000.0;
+    let progress = if dur > 0.0 {
+        (pos.saturating_sub(line.time).as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some(ActiveSyllable {
+        start_char: 0,
+        end_char: count,
+        duration_ms: dur.max(1.0),
+        progress,
+    })
+}
+
+/// 歌词布局中的一行：真实歌词行，或独立占一行的间奏呼吸点行。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayRow {
+    /// 真实歌词行下标；`None` 表示间奏呼吸点独立行。
+    pub real: Option<usize>,
+    /// 该行开始成为「当前行」的时间。
+    pub start: Duration,
+}
+
+/// 估算某行歌词的人声结束时刻（用于判断其后是否存在长间奏）。
+fn vocal_end_estimate(line: &LyricLine, next_start: Option<Duration>) -> Duration {
+    let chars = line.text.chars().count().max(1);
+    let sung_est = if let Some(last) = line.char_times.last() {
+        last.saturating_sub(line.time) + Duration::from_millis(900)
+    } else {
+        Duration::from_millis((chars as f32 * 380.0).clamp(1500.0, 4500.0) as u64)
+    };
+    let mut end = line.time + sung_est;
+    if let Some(next) = next_start {
+        end = end.min(next);
+    }
+    end
+}
+
+/// 构造带「间奏呼吸点独立行」的显示行序列。
+///
+/// - 关闭时与真实歌词一一对应，保持旧行为；
+/// - 开启时在开头长间奏、两行之间的长间奏以及末尾长尾奏中各插入一个 `real=None`
+///   的独立行，参与滚动居中、上下行间距与横竖排布局。
+pub fn build_display_rows(
+    lines: &[LyricLine],
+    enabled: bool,
+    min_ms: u64,
+    track_duration: Option<Duration>,
+) -> Vec<DisplayRow> {
+    if !enabled || min_ms == 0 {
+        return lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| DisplayRow {
+                real: Some(i),
+                start: l.time,
+            })
+            .collect();
+    }
+    let min = Duration::from_millis(min_ms);
+    let mut rows = Vec::with_capacity(lines.len() + 3);
+    let Some(first) = lines.first() else {
+        return rows;
+    };
+    // 开头长间奏：从 0 开始就是呼吸点行，首行歌词到来后切换。
+    if first.time >= min && first.time > Duration::ZERO {
+        rows.push(DisplayRow {
+            real: None,
+            start: Duration::ZERO,
+        });
+    }
+    for (i, line) in lines.iter().enumerate() {
+        rows.push(DisplayRow {
+            real: Some(i),
+            start: line.time,
+        });
+        let next_start = lines.get(i + 1).map(|l| l.time).or(track_duration);
+        let Some(next) = next_start else { continue };
+        let vocal_end = vocal_end_estimate(line, Some(next));
+        if next > vocal_end && next.saturating_sub(vocal_end) >= min {
+            rows.push(DisplayRow {
+                real: None,
+                start: vocal_end,
+            });
+        }
+    }
+    rows
+}
+
+/// 当前时刻对应的显示行下标（含间奏呼吸点行）。
+pub fn active_display_index(rows: &[DisplayRow], pos: Duration) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let idx = rows.partition_point(|r| r.start <= pos);
+    idx.saturating_sub(1).min(rows.len() - 1)
+}
+
 /// 当前正在唱的字符及其演唱区间：`(字符下标, 起点, 终点)`。
 /// 供进度条 / 回归测试定位当前字；生产扫色统一走 [`word_progress`]。
 #[allow(dead_code)]
@@ -758,6 +910,66 @@ mod tests {
         assert!(has_word_timeline(word));
         assert!(!has_word_timeline("[00:01.00]普通歌词"));
         assert_eq!(strip_inline_tags(word), "[00:01.00]我爱");
+    }
+
+    #[test]
+    fn active_syllable_tracks_word_groups_and_plain_fallback() {
+        let parsed = parse_lrc("[00:10.00]<00:10.00>One<00:10.50>Two<00:11.50>你");
+        let line = &parsed[0];
+        let end = Duration::from_secs(13);
+        // "One" 是共享同一时间戳的音节（10.00~10.50）
+        let s = active_syllable(line, Duration::from_millis(10_250), end).unwrap();
+        assert_eq!((s.start_char, s.end_char), (0, 3));
+        assert!((s.duration_ms - 500.0).abs() < 1.0);
+        assert!((s.progress - 0.5).abs() < 0.01);
+        // "Two"（10.50~11.50）
+        let s = active_syllable(line, Duration::from_millis(11_000), end).unwrap();
+        assert_eq!((s.start_char, s.end_char), (3, 6));
+        assert!((s.duration_ms - 1000.0).abs() < 1.0);
+        // 普通 LRC：整行作为一个音节
+        let plain = parse_lrc("[00:10.00]普通歌词").remove(0);
+        let s = active_syllable(&plain, Duration::from_secs(12), Duration::from_secs(14)).unwrap();
+        assert_eq!((s.start_char, s.end_char), (0, 4));
+        assert!((s.duration_ms - 4000.0).abs() < 1.0);
+        assert!((s.progress - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn gap_rows_are_independent_display_rows_and_support_trailing_gap() {
+        let lines = parse_lrc("[00:00.00]第一句歌词\n[00:12.00]第二句\n");
+        let rows = build_display_rows(&lines, true, 6000, None);
+        // 行、间奏点、下一行：间奏点是独立的一行。
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].real, Some(0));
+        assert_eq!(rows[1].real, None);
+        assert_eq!(rows[2].real, Some(1));
+        assert_eq!(rows[1].start, Duration::from_millis(1900));
+        assert_eq!(active_display_index(&rows, Duration::from_secs(1)), 0);
+        assert_eq!(active_display_index(&rows, Duration::from_secs(5)), 1);
+        assert_eq!(active_display_index(&rows, Duration::from_secs(12)), 2);
+        // 阈值大于间隔时不插入呼吸点行。
+        let rows_no_gap = build_display_rows(&lines, true, 12000, None);
+        assert_eq!(rows_no_gap.len(), 2);
+        assert_eq!(
+            active_display_index(&rows_no_gap, Duration::from_secs(5)),
+            0
+        );
+        // 开头长前奏。
+        let intro = parse_lrc("[00:08.00]第一句\n");
+        let rows = build_display_rows(&intro, true, 6000, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].real, None);
+        assert_eq!(active_display_index(&rows, Duration::from_secs(1)), 0);
+        assert_eq!(active_display_index(&rows, Duration::from_secs(9)), 1);
+        // 末尾长尾奏（已知歌曲时长时）也给出独立呼吸点行。
+        let outro = parse_lrc("[00:00.00]归期\n");
+        let rows = build_display_rows(&outro, true, 6000, Some(Duration::from_secs(30)));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].real, None);
+        assert_eq!(active_display_index(&rows, Duration::from_secs(20)), 1);
+        // 关闭时保持一一对应。
+        let plain = build_display_rows(&lines, false, 6000, None);
+        assert_eq!(plain.len(), 2);
     }
 
     #[test]

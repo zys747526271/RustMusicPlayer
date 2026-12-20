@@ -569,7 +569,10 @@ pub fn with_opacity(color: Color32, factor: f32) -> Color32 {
 
 /// 用绝对 alpha 值替换颜色透明度。
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    // Color32 内部按预乘 alpha 存储，直接取 r()/g()/b() 会拿到预乘后的分量；
+    // 先还原成非预乘 RGB 再改透明度，半透明颜色也不会被二次预乘变暗偏色。
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 /// 歌词样式共享 API（UI-124，历史结构）：早期播放条/播放页共用的精简样式。
@@ -659,9 +662,12 @@ pub struct LyricVisual {
     pub fixed_row_count: u8,
     /// 播放行槽位（1-based）
     pub fixed_row_playing_position: u8,
-    /// 非当前行模糊（沿用旧的视图效果配置）
-    pub blur_others: bool,
-    pub blur_strength: f32,
+    /// 歌词效果完整配置（逐字 / 景深 / 光影 / 动效 / 3D / 滚动）
+    pub effect: crate::core::lyric_effect::LyricEffectConfig,
+    /// 歌词阴影颜色（深色主题纯黑、浅色主题冷灰蓝，避免脏边）
+    pub shadow_color: Color32,
+    /// 歌词辉光颜色（跟随当前扫色）
+    pub glow_color: Color32,
 }
 
 impl LyricVisual {
@@ -696,8 +702,8 @@ impl LyricVisual {
         let auto_gray = auto_base_color(dark);
         let resolve = |kind, custom| Self::resolve_color(kind, custom, seed, dark, auto_gray);
         // 描边色单独解析：BetterLyrics 的描边是主题自适应的柔和轮廓——
-// 深色主题用白色把字从暗背景托起，浅色主题用冷墨灰描边避免白边糊在浅底上。
-// 自定义 / 彩色仍按原语义。
+        // 深色主题用白色把字从暗背景托起，浅色主题用冷墨灰描边避免白边糊在浅底上。
+        // 自定义 / 彩色仍按原语义。
         let resolve_stroke = |kind, custom| match kind {
             crate::core::lyric_style::FontColorType::AdaptiveGrayed => {
                 if dark {
@@ -733,6 +739,7 @@ impl LyricVisual {
             resolve(s.bg_color_type, &s.custom_bg_color)
         };
 
+        let effect = cfg.lyric_effect.clone();
         Self {
             base,
             played,
@@ -762,8 +769,13 @@ impl LyricVisual {
             top_offset: s.playing_line_top_offset.clamp(1, 99),
             fixed_row_count: s.fixed_row_count.clamp(1, 10),
             fixed_row_playing_position: s.fixed_row_playing_position.clamp(1, 10),
-            blur_others: cfg.lyric_blur_others,
-            blur_strength: cfg.lyric_blur_strength.clamp(0.0, 1.0),
+            shadow_color: if dark {
+                Color32::from_rgb(0, 0, 0)
+            } else {
+                Color32::from_rgb(70, 78, 96)
+            },
+            glow_color: played,
+            effect,
         }
     }
 }
@@ -1062,15 +1074,16 @@ pub fn paint_album_art(
         let y2 = ny * cx - z1 * sx;
         let z2 = ny * sx + z1 * cx;
         let scale = 1.0 / (1.0 + z2 * 0.32);
-        pos2(rect.center().x + x1 * hw * scale, rect.center().y + y2 * hh * scale)
+        pos2(
+            rect.center().x + x1 * hw * scale,
+            rect.center().y + y2 * hh * scale,
+        )
     };
 
     let uv_at = |lx: f32, ly: f32| -> (f32, f32) { (lx / w, ly / h) };
     let alpha_at = |lx: f32, ly: f32, base: f32| -> f32 {
         let (u, v) = uv_at(lx, ly);
-        let mask = fade_on
-            .map(|f| album_fade_factor(u, v, f))
-            .unwrap_or(1.0);
+        let mask = fade_on.map(|f| album_fade_factor(u, v, f)).unwrap_or(1.0);
         (base * mask).clamp(0.0, 1.0)
     };
 
@@ -1832,15 +1845,52 @@ fn samples_from(kernel: &[f32], side: i32, step: f32) -> Vec<(f32, f32, f32)> {
     out
 }
 
-#[cfg(test)]
+/// 2D 高斯卷积的确定性螺旋采样云：把偏移采样视为高斯核卷积的离散近似。
+/// `sigma` 为高斯标准差（像素），采样半径按 2D 高斯分布铺满至约 2.5σ，
+/// 所有采样权重相同（各占 1/N）。固定采样数与权重，让模糊强度连续变化时
+/// 只改变分布半径，不产生采样核切换造成的跳变/重影。
+fn gaussian_spiral(sigma: f32, n: usize) -> Vec<(f32, f32, f32)> {
+    let n = n.max(1);
+    let w = 1.0 / n as f32;
+    let mut out = Vec::with_capacity(n);
+    if sigma <= 0.01 {
+        out.push((0.0, 0.0, 1.0));
+        return out;
+    }
+    // 截断到 2.5σ：q = 1 - exp(-r²/(2σ²))，q_max = 1 - exp(-3.125) ≈ 0.956。
+    const Q_MIN: f32 = 0.004;
+    const Q_MAX: f32 = 0.956;
+    let golden = 2.399_963_2_f32;
+    for k in 0..n {
+        let t = (k as f32 + 0.5) / n as f32;
+        let q = Q_MIN + (Q_MAX - Q_MIN) * t;
+        let r = sigma * (-2.0 * (1.0 - q).ln()).sqrt();
+        let ang = k as f32 * golden + 0.55;
+        out.push((ang.cos() * r, ang.sin() * r, w));
+    }
+    out
+}
+
+/// 连续景深模糊采样：随时间连续增大高斯 σ 的采样云，不再在 3×3 / 5×5 核之间跳变。
+/// 0 强度退化为单个中心点；任意强度下权重和为 1。
 pub fn blur_samples(strength: f32) -> Vec<(f32, f32, f32)> {
     let s = strength.clamp(0.0, 1.0);
-    // 0 强度也必须给出中心点，保证至少绘制一次、文字不消失。
     if s <= 0.0 {
         return vec![(0.0, 0.0, 1.0)];
     }
-    let radius = 1.0 + s * 6.0;
-    samples_from(&KERNEL_5, 5, radius * 0.5)
+    const MAX_SIGMA: f32 = 8.5;
+    gaussian_spiral(s * MAX_SIGMA, 40)
+}
+
+/// 多层叠加时保持整体不透明度不失真的单层 alpha：N 层各 alpha_i 叠加后
+/// 总覆盖率 = 1 - Π(1 - alpha_i)，令 alpha_i = 1 - (1 - base)^weight_i 可还原 base。
+fn layer_alpha(a: u8, weight: f32) -> u8 {
+    if a == 0 || weight <= 0.0 {
+        return 0;
+    }
+    let base = (a as f32 / 255.0).clamp(0.0, 1.0);
+    let layer = 1.0 - (1.0 - base).powf(weight);
+    (layer * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// 距离驱动的虚化样式：返回该行应使用的 (模糊强度, 透明度系数)。
@@ -1925,6 +1975,45 @@ pub struct LyricPaint {
     pub base_alpha: u8,
     pub active_alpha: u8,
     pub stroke_alpha: u8,
+}
+
+/// 歌词阴影参数：`amount` 对应设置 0~32。
+#[derive(Clone, Copy, Debug)]
+pub struct LyricShadowSpec {
+    pub amount: f32,
+    pub color: Color32,
+}
+
+/// 辉光覆盖范围（以当前绘制文本的字符进度归一化到 0~1）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LyricGlowRange {
+    /// 整段文字
+    Whole,
+    /// 行首到当前扫色进度
+    UpToProgress,
+    /// 指定片段（长音节）：`(起, 止)`
+    Fraction(f32, f32),
+}
+
+/// 歌词辉光参数：`amount` 对应设置 0~16。
+#[derive(Clone, Copy, Debug)]
+pub struct LyricGlowSpec {
+    pub amount: f32,
+    pub color: Color32,
+    /// HDR 增强：更亮的核心与更大一圈光晕（SDR 环境模拟）
+    pub hdr: bool,
+    pub range: LyricGlowRange,
+}
+
+/// 单行歌词的额外视觉效果（阴影 / 辉光）以及整行绕屏幕枢轴旋转（扇形歌词）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LyricLineFx {
+    pub shadow: Option<LyricShadowSpec>,
+    pub glow: Option<LyricGlowSpec>,
+    /// 屏幕平面内的旋转角（弧度，顺时针为正）；0 表示不旋转。
+    pub rotation: f32,
+    /// 旋转枢轴（屏幕坐标）。旋转时按对齐锚点作为各行共同的扇形轴心。
+    pub pivot: egui::Pos2,
 }
 
 /// 11 档字重里，7 档（Bold）之后内嵌字体已到最粗，靠"假粗"多次半像素叠加
@@ -2038,7 +2127,11 @@ pub fn wrap_lyric_rows(
     let font = crate::fonts::font_for_weight(size, weight_index);
     let letter_points = letter_spacing * size * 0.12;
     let galley = lyric_galley(ui, text, font, letter_points, None);
-    let glyphs = galley.rows.first().map(|r| r.glyphs.as_slice()).unwrap_or(&[]);
+    let glyphs = galley
+        .rows
+        .first()
+        .map(|r| r.glyphs.as_slice())
+        .unwrap_or(&[]);
     let widths: Vec<f32> = if glyphs.len() == chars.len() {
         glyphs.iter().map(|g| g.advance_width.max(0.0)).collect()
     } else {
@@ -2070,7 +2163,207 @@ pub fn wrap_lyric_rows(
     rows
 }
 
-/// 绘制一个 galley 的描边 + 底色 + 逐字扫色（支持多行折行）。
+/// 阴影采样：3×3 高斯核按量展开，叠加在字形下方。
+fn shadow_samples(amount: f32) -> Vec<(f32, f32, f32)> {
+    let a = amount.clamp(0.0, 32.0);
+    let step = (0.55 + a * 0.10).max(0.55);
+    samples_from(&KERNEL_3, 3, step)
+        .into_iter()
+        .map(|(dx, dy, w)| (dx, dy + a * 0.14, w))
+        .collect()
+}
+
+/// 辉光采样：用高斯螺旋采样云模拟「字形边缘向外扩散」的柔和光晕。
+/// 不再叠加中心实心拷贝，只叠加带高斯衰减的外扩拷贝；每个拷贝权重很低，
+/// 边缘附近覆盖率高、越往外覆盖越少，形成从字边到周围的连续过渡而非硬边光块。
+fn glow_samples(amount: f32, hdr: bool) -> Vec<(f32, f32, f32)> {
+    let a = amount.clamp(0.0, 16.0);
+    let base_sigma = 0.85 + a * 0.38;
+    let sigma = base_sigma * if hdr { 1.35 } else { 1.0 };
+    gaussian_spiral(sigma, if hdr { 64 } else { 48 })
+}
+
+fn glow_base_alpha(active_alpha: f32, amount: f32, hdr: bool) -> f32 {
+    let boost = if hdr { 1.35 } else { 1.0 };
+    (active_alpha * (0.12 + 0.024 * amount.clamp(0.0, 16.0)) * boost).clamp(0.0, 235.0)
+}
+
+fn glow_color_for(glow: &LyricGlowSpec) -> Color32 {
+    if glow.hdr {
+        mix(glow.color, Color32::WHITE, 0.35)
+    } else {
+        glow.color
+    }
+}
+
+/// 把 galley 放到未旋转的 `origin`，再绕 `rot`（角度, 屏幕枢轴）旋转后绘制。
+/// 这样描边 / 阴影 / 辉光的采样偏移也会随整行一起旋转。
+fn galley_with_rot(
+    clip: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    color: Color32,
+    rot: Option<(f32, egui::Pos2)>,
+) {
+    match rot.filter(|(a, _)| a.abs() > 1e-4) {
+        Some((angle, pivot)) => {
+            let r = egui::emath::Rot2::from_angle(angle);
+            let pos = pivot + r * (origin - pivot);
+            let shape = egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle);
+            clip.add(egui::Shape::Text(shape));
+        }
+        None => {
+            clip.galley(origin, galley.clone(), color);
+        }
+    }
+}
+
+/// 单字 / 一段文字以 `center` 为中心绘制，并绕自身中心旋转 `angle`。
+fn galley_centered(
+    clip: &egui::Painter,
+    center: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    color: Color32,
+    angle: f32,
+) {
+    if angle.abs() < 1e-4 {
+        let pos = egui::pos2(
+            center.x - galley.size().x / 2.0,
+            center.y - galley.size().y / 2.0,
+        );
+        clip.galley(pos, galley.clone(), color);
+    } else {
+        let half = galley.size() * 0.5;
+        let pos = center - egui::emath::Rot2::from_angle(angle) * half;
+        let shape = egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle);
+        clip.add(egui::Shape::Text(shape));
+    }
+}
+
+/// 在指定裁剪矩形内绘制辉光（字形回退色由调用方提供的 active_alpha 决定强度）。
+fn paint_glow_galley(
+    clip: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    glow: &LyricGlowSpec,
+    active_alpha: f32,
+    restrict: Option<Rect>,
+    rot: Option<(f32, egui::Pos2)>,
+) {
+    if glow.amount <= 0.0 || active_alpha <= 1.0 {
+        return;
+    }
+    let amount = glow.amount.clamp(0.0, 16.0);
+    let color = glow_color_for(glow);
+    let base_a = glow_base_alpha(active_alpha, amount, glow.hdr);
+    if base_a <= 0.5 {
+        return;
+    }
+    let painter = match restrict {
+        Some(r) => clip.with_clip_rect(r.intersect(clip.clip_rect())),
+        None => clip.clone(),
+    };
+    for (dx, dy, w) in glow_samples(amount, glow.hdr) {
+        let a = (base_a * w).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            continue;
+        }
+        galley_with_rot(
+            &painter,
+            origin + vec2(dx, dy),
+            galley,
+            with_alpha(color, a),
+            rot,
+        );
+    }
+}
+
+/// 单独绘制阴影层（竖排逐字与模糊分支需要先整体铺阴影，避免后一字压住前一字）。
+fn paint_shadow_only(
+    clip: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    paint: LyricPaint,
+    sh: Option<LyricShadowSpec>,
+    rot: Option<(f32, egui::Pos2)>,
+) {
+    let Some(sh) = sh.filter(|s| s.amount > 0.0) else {
+        return;
+    };
+    let base_a = (paint
+        .base_alpha
+        .max(paint.active_alpha)
+        .max(paint.stroke_alpha) as f32
+        * (0.45 + 0.012 * sh.amount).min(0.92))
+    .clamp(0.0, 255.0);
+    if base_a <= 0.5 {
+        return;
+    }
+    for (dx, dy, w) in shadow_samples(sh.amount) {
+        let a = (base_a * w).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            continue;
+        }
+        galley_with_rot(
+            clip,
+            origin + vec2(dx, dy),
+            galley,
+            with_alpha(sh.color, a),
+            rot,
+        );
+    }
+}
+
+/// 景深虚化行：用连续高斯采样云同时虚化阴影与文字，避免高模糊时残留一圈
+/// 清晰的硬阴影；阴影与文字同核叠加，过渡自然。`blur` 0~1，0 时退化为清晰绘制。
+fn paint_blurred_galley(
+    clip: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    text_color: Color32,
+    text_alpha: u8,
+    shadow: Option<LyricShadowSpec>,
+    blur: f32,
+    rot: Option<(f32, egui::Pos2)>,
+) {
+    let samples = blur_samples(blur);
+    if let Some(sh) = shadow.filter(|s| s.amount > 0.0) {
+        let base_a = ((text_alpha as f32) * (0.45 + 0.012 * sh.amount).min(0.92))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        if base_a > 0 {
+            let sdy = sh.amount * 0.14;
+            for (dx, dy, w) in &samples {
+                let a = layer_alpha(base_a, *w);
+                if a == 0 {
+                    continue;
+                }
+                galley_with_rot(
+                    clip,
+                    origin + vec2(*dx, *dy + sdy),
+                    galley,
+                    with_alpha(sh.color, a),
+                    rot,
+                );
+            }
+        }
+    }
+    for (dx, dy, w) in &samples {
+        let a = layer_alpha(text_alpha, *w);
+        if a == 0 {
+            continue;
+        }
+        galley_with_rot(
+            clip,
+            origin + vec2(*dx, *dy),
+            galley,
+            with_alpha(text_color, a),
+            rot,
+        );
+    }
+}
+
+/// 绘制一个 galley 的阴影 + 描边 + 辉光 + 底色 + 逐字扫色（支持多行折行）。
 #[allow(clippy::too_many_arguments)]
 fn paint_lyric_galley(
     clip: &egui::Painter,
@@ -2080,25 +2373,97 @@ fn paint_lyric_galley(
     progress: Option<f32>,
     weight_index: usize,
     stroke_width: u8,
+    fx: &LyricLineFx,
 ) {
     let passes = fake_bold_passes(weight_index);
     let strokes = stroke_offsets(stroke_width);
+    let rot = Some((fx.rotation, fx.pivot)).filter(|(a, _)| a.abs() > 1e-4);
 
-    // 描边：整行所有字一起描（16 点圆周采样），再画底字覆盖内部 → 只留外轮廓。
+    // 阴影：先画在最底层，颜色随深浅主题在调用方解析。
+    paint_shadow_only(clip, origin, galley, paint, fx.shadow, rot);
+
+    // 辉光：绘在文字下面，仅覆盖已唱片段（长音节时为当前音节区间）。
+    if let Some(glow) = fx.glow.filter(|g| g.amount > 0.0) {
+        let total: usize = galley.rows.iter().map(|r| r.glyphs.len()).sum();
+        if total > 0 {
+            let (f0, f1) = match glow.range {
+                LyricGlowRange::Whole => (0.0_f32, 1.0_f32),
+                LyricGlowRange::UpToProgress => (0.0, progress.unwrap_or(1.0).clamp(0.0, 1.0)),
+                LyricGlowRange::Fraction(a, b) => (a.clamp(0.0, 1.0), b.clamp(0.0, 1.0)),
+            };
+            if f1 > f0 {
+                let start_t = f0 * total as f32;
+                let end_t = f1 * total as f32;
+                let mut consumed = 0usize;
+                let mut row_y = 0.0f32;
+                for row in &galley.rows {
+                    let n = row.glyphs.len();
+                    let row_h = row.size.y;
+                    if n > 0 {
+                        let local_start = (start_t - consumed as f32).clamp(0.0, n as f32);
+                        let local_end = (end_t - consumed as f32).clamp(0.0, n as f32);
+                        if local_end > local_start {
+                            let idx_f = local_end.floor() as usize;
+                            let frac = local_end - idx_f as f32;
+                            let start_x = if local_start <= 0.0 {
+                                0.0
+                            } else {
+                                let idx = (local_start.floor() as usize).min(n - 1);
+                                let g = &row.glyphs[idx];
+                                g.pos.x + g.advance_width * (local_start - idx as f32)
+                            };
+                            // 右边界按当前字内真实进度插值（与扫色一致），
+                            // 不再 round 到整字，辉光随唱到的位置逐字平滑扫过。
+                            let end_x = if local_end >= n as f32 {
+                                row.size.x
+                            } else {
+                                let g = &row.glyphs[idx_f.min(n - 1)];
+                                g.pos.x + g.advance_width * frac.clamp(0.0, 1.0)
+                            };
+                            let pad = 2.0
+                                + glow.amount.clamp(0.0, 16.0) * (if glow.hdr { 1.3 } else { 0.9 });
+                            // 水平方向不加 pad，避免光晕渗到左/右相邻的未唱字上。
+                            let restrict = Rect::from_min_max(
+                                pos2(origin.x + start_x, origin.y + row_y - pad),
+                                pos2(origin.x + end_x, origin.y + row_y + row_h + pad),
+                            );
+                            paint_glow_galley(
+                                clip,
+                                origin,
+                                galley,
+                                &glow,
+                                paint.active_alpha as f32,
+                                Some(restrict),
+                                rot,
+                            );
+                        }
+                    }
+                    consumed += n;
+                    row_y += row_h;
+                }
+            }
+        }
+    }
+
+    // 描边：整行所有字一起描（24 点圆周采样），再画底字覆盖内部 → 只留外轮廓。
     if !strokes.is_empty() {
         for (dx, dy) in &strokes {
-            clip.galley(
+            galley_with_rot(
+                clip,
                 origin + vec2(*dx, *dy),
-                galley.clone(),
+                galley,
                 with_alpha(paint.stroke, paint.stroke_alpha),
+                rot,
             );
         }
     }
     for (dx, dy) in passes {
-        clip.galley(
+        galley_with_rot(
+            clip,
             origin + vec2(*dx, *dy),
-            galley.clone(),
+            galley,
             with_alpha(paint.base, paint.base_alpha),
+            rot,
         );
     }
 
@@ -2144,10 +2509,12 @@ fn paint_lyric_galley(
                         pos2(right, bottom),
                     ));
                     for (dx, dy) in passes {
-                        row_clip.galley(
+                        galley_with_rot(
+                            &row_clip,
                             origin + vec2(*dx, *dy),
-                            galley.clone(),
+                            galley,
                             with_alpha(paint.active, paint.active_alpha),
+                            rot,
                         );
                     }
                 }
@@ -2158,9 +2525,287 @@ fn paint_lyric_galley(
     }
 }
 
-/// 播放页歌词单行绘制（支持 11 档字重、描边、对齐、横排/竖排、自动换行、逐字扫色）。
+/// 一段文本中第 `i` 个字被辉光覆盖的比例 `(起, 止)`（0~1 为字内左右/上下进度）。
+fn glow_char_range(
+    range: LyricGlowRange,
+    progress: Option<f32>,
+    i: usize,
+    n: usize,
+) -> Option<(f32, f32)> {
+    match range {
+        LyricGlowRange::Whole => Some((0.0, 1.0)),
+        LyricGlowRange::UpToProgress => {
+            let f = progress.unwrap_or(1.0).clamp(0.0, 1.0) * n as f32;
+            let hi = (f - i as f32).clamp(0.0, 1.0);
+            (hi > 0.0).then_some((0.0, hi))
+        }
+        LyricGlowRange::Fraction(a, b) => {
+            let start = a.clamp(0.0, 1.0) * n as f32;
+            let end = b.clamp(0.0, 1.0) * n as f32;
+            let lo = (start - i as f32).clamp(0.0, 1.0);
+            let hi = (end - i as f32).clamp(0.0, 1.0);
+            (hi > lo + 1e-4).then_some((lo, hi))
+        }
+    }
+}
+
+/// 逐字渲染当前行（横排）：支持每个字独立缩放（只在拖音字上放大，其它字位置保持稳定）、
+/// 辉光随扫色逐字平滑扫过、以及扇形整行旋转。非当前行仍走整行 galley 的快速路径。
+#[allow(clippy::too_many_arguments)]
+fn draw_lyric_horizontal_per_char(
+    clip: &egui::Painter,
+    ui: &egui::Ui,
+    region: Rect,
+    chars: &[char],
+    size: f32,
+    weight_index: usize,
+    paint: LyricPaint,
+    progress: Option<f32>,
+    align: crate::core::lyric_style::TextAlign,
+    stroke_width: u8,
+    letter_points: f32,
+    auto_wrap: bool,
+    fx: &LyricLineFx,
+    glyph_scales: Option<&[f32]>,
+) {
+    use crate::core::lyric_style::TextAlign as A;
+    let n = chars.len();
+    if n == 0 {
+        return;
+    }
+    let base_font = crate::fonts::font_for_weight(size, weight_index);
+    let base_galleys: Vec<std::sync::Arc<egui::Galley>> = chars
+        .iter()
+        .map(|ch| single_line(ui, &ch.to_string(), base_font.clone(), Color32::PLACEHOLDER))
+        .collect();
+    let base_widths: Vec<f32> = base_galleys.iter().map(|g| g.size().x).collect();
+    let max_w = (region.width() - 4.0).max(size * 2.0);
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    if auto_wrap {
+        let mut start = 0usize;
+        let mut w = 0.0_f32;
+        for i in 0..n {
+            let cw = base_widths[i] + if i > start { letter_points } else { 0.0 };
+            if i > start && w + cw > max_w {
+                rows.push((start, i));
+                start = i;
+                w = base_widths[i];
+            } else {
+                w += cw;
+            }
+        }
+        rows.push((start, n));
+    } else {
+        rows.push((0, n));
+    }
+    let row_h = size * 1.28;
+    let block_h = row_h * rows.len() as f32;
+    let block_top = region.center().y - block_h / 2.0 + size * 0.045;
+    let rot = (fx.rotation.abs() > 1e-4).then_some((fx.rotation, fx.pivot));
+    let map_center = |c: egui::Pos2| -> egui::Pos2 {
+        match rot {
+            Some((angle, pivot)) => pivot + egui::emath::Rot2::from_angle(angle) * (c - pivot),
+            None => c,
+        }
+    };
+    let draw_galley = |painter: &egui::Painter,
+                       center: egui::Pos2,
+                       galley: &std::sync::Arc<egui::Galley>,
+                       color: Color32| {
+        galley_centered(painter, map_center(center), galley, color, fx.rotation);
+    };
+    let passes = fake_bold_passes(weight_index);
+    let strokes = stroke_offsets(stroke_width);
+    let active_paint = LyricPaint {
+        base: paint.active,
+        active: paint.active,
+        stroke: paint.stroke,
+        base_alpha: paint.active_alpha,
+        active_alpha: paint.active_alpha,
+        stroke_alpha: paint.stroke_alpha,
+    };
+    // 辉光采样只在行首算一次，逐字复用，避免每个字重复分配采样云。
+    let glow_cache: Option<(LyricGlowSpec, Vec<(f32, f32, f32)>, f32, Color32)> =
+        fx.glow.filter(|g| g.amount > 0.0).map(|g| {
+            (
+                g,
+                glow_samples(g.amount, g.hdr),
+                glow_base_alpha(paint.active_alpha as f32, g.amount, g.hdr),
+                glow_color_for(&g),
+            )
+        });
+
+    for (row_idx, (r0, r1)) in rows.iter().enumerate() {
+        let row_y = block_top + row_idx as f32 * row_h + row_h * 0.5;
+        let row_w = base_widths[*r0..*r1].iter().sum::<f32>()
+            + letter_points * r1.saturating_sub(*r0 + 1) as f32;
+        let mut x = match align {
+            A::Left => region.left(),
+            A::Center => region.center().x - row_w / 2.0,
+            A::Right | A::Justify => region.right() - row_w,
+        };
+        let mut slots: Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)> =
+            Vec::with_capacity(r1 - r0);
+        for i in *r0..*r1 {
+            let s = glyph_scales.and_then(|v| v.get(i)).copied().unwrap_or(1.0);
+            let galley = if (s - 1.0).abs() < 0.002 {
+                base_galleys[i].clone()
+            } else {
+                let f = crate::fonts::font_for_weight(size * s, weight_index);
+                single_line(ui, &chars[i].to_string(), f, Color32::PLACEHOLDER)
+            };
+            let center = egui::pos2(x + base_widths[i] / 2.0, row_y);
+            slots.push((center, galley));
+            x += base_widths[i] + letter_points;
+        }
+
+        // 阴影：整段先铺在底层，避免后一个字的阴影盖住前一个字的边缘。
+        if let Some(sh) = fx.shadow.filter(|s| s.amount > 0.0) {
+            let base_a = (paint
+                .base_alpha
+                .max(paint.active_alpha)
+                .max(paint.stroke_alpha) as f32
+                * (0.45 + 0.012 * sh.amount).min(0.92))
+            .clamp(0.0, 255.0);
+            if base_a > 0.5 {
+                for (dx, dy, w) in shadow_samples(sh.amount) {
+                    let a = (base_a * w).round().clamp(0.0, 255.0) as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    for (center, g) in &slots {
+                        draw_galley(clip, *center + vec2(dx, dy), g, with_alpha(sh.color, a));
+                    }
+                }
+            }
+        }
+        // 描边 + 未唱底色。
+        for (dx, dy) in &strokes {
+            for (center, g) in &slots {
+                draw_galley(
+                    clip,
+                    *center + vec2(*dx, *dy),
+                    g,
+                    with_alpha(paint.stroke, paint.stroke_alpha),
+                );
+            }
+        }
+        for (dx, dy) in passes {
+            for (center, g) in &slots {
+                draw_galley(
+                    clip,
+                    *center + vec2(*dx, *dy),
+                    g,
+                    with_alpha(paint.base, paint.base_alpha),
+                );
+            }
+        }
+
+        let Some(progress) = progress else { continue };
+        let filled_f = progress.clamp(0.0, 1.0) * n as f32;
+        for (local_idx, (center, g)) in slots.iter().enumerate() {
+            let i = *r0 + local_idx;
+            let fill_frac = (filled_f - i as f32).clamp(0.0, 1.0);
+            if fill_frac <= 0.0 {
+                continue;
+            }
+            let gsize = g.size();
+            let screen_center = map_center(*center);
+            let pad = stroke_width as f32 * 0.7 + 0.6;
+
+            // 辉光：只作用于目标字，按字内进度裁剪，逐字平滑扫过；
+            // 每个字单独绘制，不会像整行裁剪那样渗到左侧半个字上。
+            // 高斯螺旋采样云让光晕从字边向外连续衰减。
+            if let Some((glow, samples, base_a, color)) = &glow_cache {
+                if *base_a > 0.5
+                    && let Some((lo, hi)) = glow_char_range(glow.range, Some(progress), i, n)
+                {
+                    let amount = glow.amount.clamp(0.0, 16.0);
+                    let pad_y = 2.0 + amount * (if glow.hdr { 1.3 } else { 0.9 });
+                    let rect = if rot.is_none() {
+                        let x0 = screen_center.x - gsize.x / 2.0;
+                        let y0 = screen_center.y - gsize.y / 2.0;
+                        Rect::from_min_max(
+                            pos2(x0 + gsize.x * lo, y0 - pad_y),
+                            pos2(x0 + gsize.x * hi, y0 + gsize.y + pad_y),
+                        )
+                    } else {
+                        let (s, c) = fx.rotation.abs().sin_cos();
+                        let hw = (gsize.x * c + gsize.y * s) * 0.5;
+                        let hh = (gsize.x * s + gsize.y * c) * 0.5;
+                        Rect::from_min_max(
+                            pos2(
+                                screen_center.x - hw + 2.0 * hw * lo,
+                                screen_center.y - hh - pad_y,
+                            ),
+                            pos2(
+                                screen_center.x - hw + 2.0 * hw * hi,
+                                screen_center.y + hh + pad_y,
+                            ),
+                        )
+                    };
+                    let gp = clip.with_clip_rect(rect.intersect(clip.clip_rect()));
+                    for &(dx, dy, w) in samples {
+                        let a = (*base_a * w).round().clamp(0.0, 255.0) as u8;
+                        if a == 0 {
+                            continue;
+                        }
+                        draw_galley(&gp, *center + vec2(dx, dy), g, with_alpha(*color, a));
+                    }
+                }
+            }
+
+            let color_stroke = with_alpha(active_paint.stroke, active_paint.stroke_alpha);
+            let color_fill = with_alpha(active_paint.base, active_paint.base_alpha);
+            if fill_frac >= 0.999 {
+                for (dx, dy) in &strokes {
+                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_stroke);
+                }
+                for (dx, dy) in passes {
+                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_fill);
+                }
+            } else {
+                let row_clip = if rot.is_none() {
+                    let x0 = screen_center.x - gsize.x / 2.0;
+                    let y0 = screen_center.y - gsize.y / 2.0;
+                    clip.with_clip_rect(
+                        Rect::from_min_max(
+                            pos2(x0 - pad, y0 - pad),
+                            pos2(x0 + gsize.x * fill_frac, y0 + gsize.y + pad),
+                        )
+                        .intersect(clip.clip_rect()),
+                    )
+                } else {
+                    let (s, c) = fx.rotation.abs().sin_cos();
+                    let hw = (gsize.x * c + gsize.y * s) * 0.5;
+                    let hh = (gsize.x * s + gsize.y * c) * 0.5;
+                    clip.with_clip_rect(
+                        Rect::from_min_max(
+                            pos2(screen_center.x - hw - pad, screen_center.y - hh - pad),
+                            pos2(
+                                screen_center.x - hw + 2.0 * hw * fill_frac,
+                                screen_center.y + hh + pad,
+                            ),
+                        )
+                        .intersect(clip.clip_rect()),
+                    )
+                };
+                for (dx, dy) in &strokes {
+                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_stroke);
+                }
+                for (dx, dy) in passes {
+                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_fill);
+                }
+            }
+        }
+    }
+}
+
+/// 播放页歌词单行绘制（支持 11 档字重、描边、对齐、横排/竖排、自动换行、逐字扫色、
+/// 阴影、辉光、整行扇形旋转与景深模糊）。
 ///
 /// `progress`：Some 表示逐字扫色（0~1），None 表示普通单行。
+/// `glyph_scales`：Some 时每个字按对应倍率独立缩放（长音节拖音缩放）。
 /// 横排用真实字形宽度求扫光边界（中英混排不错位）；竖排逐字自上而下排列。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_lyric_line(
@@ -2179,6 +2824,8 @@ pub fn draw_lyric_line(
     blur: f32,
     letter_spacing: f32,
     auto_wrap: bool,
+    fx: &LyricLineFx,
+    glyph_scales: Option<&[f32]>,
 ) {
     use crate::core::lyric_style::TextAlign as A;
     let chars: Vec<char> = text.chars().collect();
@@ -2186,15 +2833,25 @@ pub fn draw_lyric_line(
         return;
     }
     let font = crate::fonts::font_for_weight(size, weight_index);
-    let clip = painter.with_clip_rect(region);
+    let letter_points = letter_spacing * size * 0.12;
+    let rot = (fx.rotation.abs() > 1e-4).then_some((fx.rotation, fx.pivot));
+    // 扇形旋转后文字会超出未旋转的 region（尤其上下倾斜时），若仍按 region 裁剪
+    // 会把句首/句尾切掉；旋转场景交给调用方已经设好的可视区裁剪，保证整句完整。
+    let clip = if rot.is_some() {
+        painter.clone()
+    } else {
+        painter.with_clip_rect(region)
+    };
 
     // 非当前行的景深虚化：仅对普通行（无扫色）生效，按高斯核多次半透明叠加。
+    // 保留既有 5×5 / 3×3 高斯采样实现，并补齐竖排与扇形旋转支持。
+    // 连续高斯卷积虚化：固定 40 个高斯分布采样点随强度连续扩大 σ，
+    // 每层用 layer_alpha 归一，叠回后总不透明度与原字一致，边缘平滑扩散无断层。
     if blur > 0.0 && progress.is_none() && !vertical {
-        let fill = with_alpha(paint.base, paint.base_alpha);
-        if fill.a() < 4 {
+        if paint.base_alpha < 4 {
             return;
         }
-        let galley = lyric_galley(ui, text, font, letter_spacing, None);
+        let galley = lyric_galley(ui, text, font.clone(), letter_points, None);
         let gw = galley.size().x;
         let x = match align {
             A::Left => region.left(),
@@ -2202,39 +2859,37 @@ pub fn draw_lyric_line(
             A::Right | A::Justify => region.right() - gw,
         };
         let text_y = region.center().y - galley.size().y / 2.0 + size * 0.045;
-        let s = blur.clamp(0.0, 1.0);
-        let radius = 1.0 + s * 6.0;
-        let samples = if fill.a() < 90 {
-            samples_from(&KERNEL_3, 3, radius)
-        } else {
-            samples_from(&KERNEL_5, 5, radius * 0.5)
-        };
-        for (dx, dy, w) in samples {
-            let a = (fill.a() as f32 * w).clamp(0.0, 255.0) as u8;
-            if a == 0 {
-                continue;
-            }
-            clip.galley(
-                pos2(x + dx, text_y + dy),
-                galley.clone(),
-                with_alpha(fill, a),
-            );
-        }
+        paint_blurred_galley(
+            &clip,
+            pos2(x, text_y),
+            &galley,
+            paint.base,
+            paint.base_alpha,
+            fx.shadow,
+            blur,
+            rot,
+        );
         return;
     }
 
     if vertical {
-        // 竖排：顶端对齐，逐字自上而下排成一列；列在 region 内水平居中
-        // （竖排不使用对齐方式，设置页里该控件会置灰）。
+        // 竖排：按竖排对齐逐字自上而下排成一列；列在 region 内水平居中。
         // 字距随「行内间距」倍率微调，默认 0.1 时接近字高的 1.1 倍（对齐 BetterLyrics）。
         let n = chars.len();
         let glyphs: Vec<std::sync::Arc<egui::Galley>> = chars
             .iter()
-            .map(|ch| single_line(ui, &ch.to_string(), font.clone(), Color32::PLACEHOLDER))
+            .enumerate()
+            .map(|(i, ch)| {
+                let scale = glyph_scales.and_then(|v| v.get(i)).copied().unwrap_or(1.0);
+                let f = if (scale - 1.0).abs() < 0.002 {
+                    font.clone()
+                } else {
+                    crate::fonts::font_for_weight(size * scale, weight_index)
+                };
+                single_line(ui, &ch.to_string(), f, Color32::PLACEHOLDER)
+            })
             .collect();
         let nominal_h = size * (1.0 + letter_spacing).max(0.7);
-        // 字格沿用「行内间距」设定的字距（每个字上下的间距），只调整字形在格内居中。
-        // 注意必须先画完整列底色再叠加扫色，否则相邻字会互相覆盖导致扫色缺失。
         let cell_h = nominal_h;
         let total_h = cell_h * n as f32;
         // 竖排对齐：调用方已把「上下交替」按行号解析成顶部 / 底部，这里只处理三种位置。
@@ -2251,6 +2906,68 @@ pub fn draw_lyric_line(
                 start_y + i as f32 * cell_h + (cell_h - g.size().y) / 2.0,
             )
         };
+        if blur > 0.0 && progress.is_none() {
+            // 阴影与文字共用同一高斯采样云一起虚化，不残留清晰的硬阴影轮廓。
+            // 模糊行不再叠加描边（避免多次采样乘出毛刺）。
+            for (i, g) in glyphs.iter().enumerate() {
+                paint_blurred_galley(
+                    &clip,
+                    origin_of(g, i),
+                    g,
+                    paint.base,
+                    paint.base_alpha,
+                    fx.shadow,
+                    blur,
+                    rot,
+                );
+            }
+            return;
+        }
+        // 阴影整列一次铺在最底层，避免后一字的阴影盖住前一字。
+        for (i, g) in glyphs.iter().enumerate() {
+            paint_shadow_only(&clip, origin_of(g, i), g, paint, fx.shadow, rot);
+        }
+        // 辉光：竖排逐字按当前进度 / 长音节区间在文字下方先铺光晕；
+        // 当前字按字内进度裁剪，逐字平滑推进（不再 round 到整字跳变）。
+        if let Some(glow) = fx.glow.filter(|g| g.amount > 0.0) {
+            let samples = glow_samples(glow.amount, glow.hdr);
+            let base_a = glow_base_alpha(paint.active_alpha as f32, glow.amount, glow.hdr);
+            let color = glow_color_for(&glow);
+            for (i, g) in glyphs.iter().enumerate() {
+                let Some((lo, hi)) = glow_char_range(glow.range, progress, i, n) else {
+                    continue;
+                };
+                let origin = origin_of(g, i);
+                let gsize = g.size();
+                let restrict = if lo <= 0.001 && hi >= 0.999 {
+                    None
+                } else if rot.is_some() {
+                    None
+                } else {
+                    let pad_x = 2.0 + glow.amount.clamp(0.0, 16.0) * 0.6;
+                    let pad_y =
+                        2.0 + glow.amount.clamp(0.0, 16.0) * (if glow.hdr { 1.3 } else { 0.9 });
+                    Some(Rect::from_min_max(
+                        pos2(origin.x - pad_x, origin.y + gsize.y * lo - pad_y),
+                        pos2(origin.x + gsize.x + pad_x, origin.y + gsize.y * hi + pad_y),
+                    ))
+                };
+                let gp = match restrict {
+                    Some(r) => clip.with_clip_rect(r.intersect(clip.clip_rect())),
+                    None => clip.clone(),
+                };
+                for &(dx, dy, w) in &samples {
+                    let a = (base_a * w).round().clamp(0.0, 255.0) as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    galley_with_rot(&gp, origin + vec2(dx, dy), g, with_alpha(color, a), rot);
+                }
+            }
+        }
+        let mut core_fx = LyricLineFx::default();
+        core_fx.rotation = fx.rotation;
+        core_fx.pivot = fx.pivot;
         // 第一遍：整列未播底色（含描边）一次画完。
         for (i, g) in glyphs.iter().enumerate() {
             paint_lyric_galley(
@@ -2261,6 +2978,7 @@ pub fn draw_lyric_line(
                 None,
                 weight_index,
                 stroke_width,
+                &core_fx,
             );
         }
         if let Some(progress) = progress {
@@ -2287,6 +3005,7 @@ pub fn draw_lyric_line(
                     None,
                     weight_index,
                     stroke_width,
+                    &core_fx,
                 );
             }
             if full < n && frac > 0.0 {
@@ -2305,15 +3024,37 @@ pub fn draw_lyric_line(
                     None,
                     weight_index,
                     stroke_width,
+                    &core_fx,
                 );
             }
         }
         return;
     }
 
+    // 当前行带辉光 / 单字缩放（或需要旋转着扫色）时逐字渲染：
+    // 这样辉光能按字内进度平滑扫过、缩放只影响拖音字，且不会串到邻居字上。
+    if glyph_scales.is_some() || fx.glow.is_some() || (rot.is_some() && progress.is_some()) {
+        draw_lyric_horizontal_per_char(
+            &clip,
+            ui,
+            region,
+            &chars,
+            size,
+            weight_index,
+            paint,
+            progress,
+            align,
+            stroke_width,
+            letter_points,
+            auto_wrap,
+            fx,
+            glyph_scales,
+        );
+        return;
+    }
+
     // 横排：整行 galley（可折行），用 PLACEHOLDER 生成以便 base / active 分别作回退色。
     // 行内间距按字号缩放：设置里的倍率(0.1~2.0)映射到 points，大小字都可见。
-    let letter_points = letter_spacing * size * 0.12;
     let galley = lyric_galley(
         ui,
         text,
@@ -2342,9 +3083,9 @@ pub fn draw_lyric_line(
         progress,
         weight_index,
         stroke_width,
+        fx,
     );
 }
-
 /// 卡拉 OK 整行染色：播放页已改用 [`draw_lyric_line`]；此函数保留供预览/外部复用。
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]

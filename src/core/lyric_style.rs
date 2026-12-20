@@ -304,7 +304,7 @@ impl Default for LyricStyleConfig {
             translated_font_size: 12,
             phonetic_opacity: 60,
             played_opacity: 100,
-            unplayed_opacity: 30,
+            unplayed_opacity: 100,
             translated_opacity: 60,
             alignment: TextAlign::Left,
             vertical_alignment: VerticalAlign::Top,
@@ -315,7 +315,7 @@ impl Default for LyricStyleConfig {
                 LyricLayer::Primary,
                 LyricLayer::Secondary,
             ],
-            auto_wrap: true,
+            auto_wrap: false,
             layout_mode: LayoutMode::Continuous,
             playing_line_top_offset: 50,
             fixed_row_count: 5,
@@ -506,7 +506,8 @@ mod tests {
         assert!(c.dynamic_font_size);
         assert_eq!(c.original_font_size, 24);
         assert_eq!(c.played_opacity, 100);
-        assert_eq!(c.unplayed_opacity, 30);
+        assert_eq!(c.unplayed_opacity, 100);
+        assert!(!c.auto_wrap);
         assert_eq!(c.alignment, TextAlign::Left);
         assert_eq!(c.layout_mode, LayoutMode::Continuous);
         assert_eq!(c.playing_line_top_offset, 50);
@@ -537,7 +538,7 @@ mod tests {
         let c: LyricStyleConfig = toml::from_str(s).unwrap();
         assert_eq!(c.original_font_size, 40);
         assert_eq!(c.alignment, TextAlign::Center);
-        assert_eq!(c.unplayed_opacity, 30);
+        assert_eq!(c.unplayed_opacity, 100);
         assert_eq!(c.font_weight, FontWeight::Bold);
     }
 }

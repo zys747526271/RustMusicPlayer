@@ -105,8 +105,8 @@ pub struct Config {
     /// 歌词底色（未唱到的字），#rrggbb；空表示跟随主题
     #[serde(default)]
     pub lyric_base_color: String,
-    /// 歌词扫色（唱到的字），#rrggbb；空表示默认鲜红
-    #[serde(default)]
+    /// 歌词扫色（唱到的字），#rrggbb；auto 或空表示自动
+    #[serde(default = "default_lyric_sing_color")]
     pub lyric_sing_color: String,
     /// 歌词字号倍率（0.7~1.6），1.0 为默认
     #[serde(default = "default_one")]
@@ -118,11 +118,14 @@ pub struct Config {
     #[serde(default)]
     pub lyric_blur_others: bool,
     /// 非当前行毛玻璃模糊强度（0~1），越大越虚；0 时即便开启也不模糊
-    #[serde(default = "default_half")]
+    #[serde(default = "default_lyric_blur_strength")]
     pub lyric_blur_strength: f32,
     /// 歌词样式完整配置（对齐 BetterLyrics LyricsStyleSettings），缺省时全部取默认值
     #[serde(default)]
     pub lyric_style: crate::core::lyric_style::LyricStyleConfig,
+    /// 歌词效果完整配置（对齐 BetterLyrics LyricsEffectSettings），缺省时取默认值
+    #[serde(default)]
+    pub lyric_effect: crate::core::lyric_effect::LyricEffectConfig,
     /// 专辑封面设置（圆角 / 投影 / 切歌过渡 / 淡出遮罩 / 视差 / 歌曲信息效果）
     #[serde(default)]
     pub album_art: crate::core::album_art::AlbumArtConfig,
@@ -167,8 +170,12 @@ pub fn default_cache_limit_mb() -> u64 {
     512
 }
 
-fn default_half() -> f32 {
-    0.5
+fn default_lyric_blur_strength() -> f32 {
+    0.05
+}
+
+fn default_lyric_sing_color() -> String {
+    "auto".to_string()
 }
 
 fn default_one() -> f32 {
@@ -285,12 +292,13 @@ impl Default for Config {
             auto_gain: default_auto_gain(),
             maximized: false,
             lyric_base_color: String::new(),
-            lyric_sing_color: String::new(),
+            lyric_sing_color: "auto".to_string(),
             lyric_font_scale: 1.0,
             lyric_bold: true,
             lyric_blur_others: false,
-            lyric_blur_strength: 0.5,
+            lyric_blur_strength: 0.05,
             lyric_style: crate::core::lyric_style::LyricStyleConfig::default(),
+            lyric_effect: crate::core::lyric_effect::LyricEffectConfig::default(),
             album_art: crate::core::album_art::AlbumArtConfig::default(),
             glow_driver: default_glow_driver(),
             aurora_mode: default_aurora_mode(),
@@ -331,6 +339,9 @@ impl Config {
         let Some(text) = crate::persist::read_text(&path) else {
             return Self::default();
         };
+        let has_effect_section = toml::from_str::<toml::Value>(&text)
+            .ok()
+            .is_some_and(|v| v.get("lyric_effect").is_some());
         let mut config: Config = match toml::from_str(&text) {
             Ok(config) => config,
             Err(reason) => {
@@ -339,8 +350,17 @@ impl Config {
                 Self::default()
             }
         };
+        config.migrate_legacy_lyric_effect(has_effect_section);
         config.relocate_to_current_root();
         config
+    }
+
+    /// 旧配置没有 `[lyric_effect]` 表时，把历史「非当前行模糊」设置迁移进新效果表。
+    fn migrate_legacy_lyric_effect(&mut self, has_effect_section: bool) {
+        if !has_effect_section && self.lyric_blur_others {
+            self.lyric_effect.blur_enabled = true;
+            self.lyric_effect.blur_strength = self.lyric_blur_strength.clamp(0.0, 1.0);
+        }
     }
 
     /// 整个应用文件夹搬走后，把曲库与续播路径一起迁到当前根目录。
@@ -439,7 +459,14 @@ mode = "one"
         assert_eq!(cfg.lyric_font_scale, 1.0);
         assert!(cfg.lyric_bold);
         assert!(!cfg.lyric_blur_others);
-        assert_eq!(cfg.lyric_blur_strength, 0.5);
+        assert_eq!(cfg.lyric_blur_strength, 0.05);
+        assert!(!cfg.lyric_effect.blur_enabled);
+        assert_eq!(cfg.lyric_effect.blur_strength, 0.05);
+        assert!(cfg.lyric_effect.fade_out_enabled);
+        assert_eq!(
+            cfg.lyric_effect.word_by_word_mode,
+            crate::core::lyric_effect::WordByWordMode::Auto
+        );
         assert!(cfg.lyric_base_color.is_empty());
         assert_eq!(cfg.glow_driver, "off", "旧配置的 off 现在表示正常呼吸");
         assert_eq!(cfg.aurora_mode, "normal", "旧配置默认正常极光");
@@ -592,5 +619,24 @@ mode = "one"
             cfg.last_queue,
             vec![root.join("music").join("b.flac").to_string_lossy()]
         );
+    }
+
+    #[test]
+    fn legacy_blur_flag_migrates_only_when_effect_section_absent() {
+        let mut cfg = Config::default();
+        cfg.lyric_blur_others = true;
+        cfg.lyric_blur_strength = 0.8;
+        cfg.migrate_legacy_lyric_effect(false);
+        assert!(cfg.lyric_effect.blur_enabled);
+        assert!((cfg.lyric_effect.blur_strength - 0.8).abs() < 1e-6);
+
+        // 已显式写过 [lyric_effect]：尊重新配置，不被旧布尔值覆盖。
+        let mut explicit = Config::default();
+        explicit.lyric_blur_others = true;
+        explicit.lyric_blur_strength = 0.8;
+        explicit.lyric_effect.blur_enabled = false;
+        explicit.migrate_legacy_lyric_effect(true);
+        assert!(!explicit.lyric_effect.blur_enabled);
+        assert_eq!(explicit.lyric_effect.blur_strength, 0.05);
     }
 }
