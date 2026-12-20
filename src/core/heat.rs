@@ -61,9 +61,11 @@ pub struct TrackFact {
 
 /// 用户口味画像：从近 30 天热门曲目聚合出的歌手 / 专辑权重。
 /// 「类型」维度当前以专辑近似（`Track` 暂无独立 genre 字段），预留扩展位。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TasteProfile {
+    #[serde(default)]
     pub artists: HashMap<String, f32>,
+    #[serde(default)]
     pub albums: HashMap<String, f32>,
 }
 
@@ -409,7 +411,11 @@ mod tests {
     fn top_ranked_takes_head() {
         let ranked: Ranked = vec![("a".into(), 0.9), ("b".into(), 0.8), ("c".into(), 0.7)];
         assert_eq!(top_ranked(&ranked, 2, 0.0), vec!["a", "b"]);
-        assert_eq!(top_ranked(&ranked, 3, 0.8), vec!["a", "b"], "低于分数线的不凑数");
+        assert_eq!(
+            top_ranked(&ranked, 3, 0.8),
+            vec!["a", "b"],
+            "低于分数线的不凑数"
+        );
     }
 
     #[test]

@@ -47,9 +47,19 @@ pub struct TrackInfo {
     pub cover_url: String,
     pub source: Source,
     pub score: u8,
+    /// 该候选的歌词正文（搜索曲目信息时顺带拉取；无歌词时为空）。
+    pub text: String,
+    /// 歌词是否带逐字时间轴。
+    pub word_lyric: bool,
 }
 
 /// 匹配窗口里的一条歌词候选。
+///
+/// # 说明
+/// 匹配窗口已把信息与歌词统一为一次 `search_info`（候选自带歌词），这条独立歌词
+/// 搜索路径不再用于界面；作为独立能力保留，`#[allow(dead_code)]` 避免 bin crate 的
+/// 死代码告警（诊断测试与将来按歌词单独检索仍会用到）。
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct LyricChoice {
     pub title: String,
@@ -232,18 +242,12 @@ fn to_track_info(source: Source, item: &RankedCandidate) -> TrackInfo {
         cover_url: item.candidate.cover_url.clone(),
         source,
         score: item.score.percent(),
+        text: String::new(),
+        word_lyric: false,
     }
 }
 
-/// 酷狗 / QQ 的旧缓存可能还是普通 LRC。为了让逐字升级立刻生效，
-/// 这两个来源只在缓存里已有行内时间轴时才复用，否则重新拉一次 KRC / QRC。
-fn cached_lyric_is_usable(source: Source, text: &str) -> bool {
-    if matches!(source, Source::Kugou | Source::QQMusic) {
-        return crate::lyrics::has_word_timeline(text);
-    }
-    true
-}
-
+#[allow(dead_code)]
 fn to_lyric_choice(source: Source, item: &RankedCandidate, text: String) -> LyricChoice {
     LyricChoice {
         title: item.candidate.title.clone(),
@@ -280,18 +284,24 @@ pub(crate) fn run_match(
 
     let mut session = Session::default();
 
-    // 歌词缓存优先：命中后不再为歌词发任何请求。
+    // 歌词缓存优先：只认带逐字时间轴的缓存，避免旧版普通 LRC 抢先命中导致逐字扫色失效。
+    // 普通 LRC 缓存记为兜底，等所有源都没有逐字结果时再用。
+    let mut plain_fallback: Option<String> = None;
     if wants.lyric {
         for source in lyric_source_order(preferred, plan.lyric_sources, None) {
             if let Some(record) = store.lyric(original, source)
                 && !record.text.trim().is_empty()
-                && cached_lyric_is_usable(source, &record.text)
             {
-                outcome.lyric = Some(record.text);
-                outcome
-                    .notes
-                    .push(format!("{} 歌词缓存命中", source.label()));
-                break;
+                if crate::lyrics::has_word_timeline(&record.text) {
+                    outcome.lyric = Some(record.text);
+                    outcome
+                        .notes
+                        .push(format!("{} 逐字歌词缓存命中", source.label()));
+                    break;
+                }
+                if plain_fallback.is_none() {
+                    plain_fallback = Some(record.text);
+                }
             }
         }
     }
@@ -382,13 +392,21 @@ pub(crate) fn run_match(
                             item.score.percent(),
                             &text,
                         );
-                        outcome.lyric = Some(text);
+                        let word = crate::lyrics::has_word_timeline(&text);
                         outcome.notes.push(format!(
-                            "{} 歌词命中（匹配度 {}%）",
+                            "{} {}歌词命中（匹配度 {}%）",
                             source.label(),
+                            if word { "逐字" } else { "普通" },
                             item.score.percent()
                         ));
-                        break 'sources;
+                        if word {
+                            outcome.lyric = Some(text);
+                            break 'sources;
+                        }
+                        // 普通 LRC 只作兜底：继续找下一个源的逐字版本，别让普通 LRC 抢先占位。
+                        if plain_fallback.is_none() {
+                            plain_fallback = Some(text);
+                        }
                     }
                     Ok(_) => {
                         // 高置信度候选没有歌词就换源；低置信度才尝试下一条候选。
@@ -418,12 +436,22 @@ pub(crate) fn run_match(
                 }
             }
         }
+        // 所有源都没有逐字结果时，退回普通 LRC 兜底，保证仍有歌词可用。
+        if outcome.lyric.is_none() {
+            outcome.lyric = plain_fallback;
+        }
     }
 
     outcome
 }
 
 /// 匹配窗口：某来源的曲目信息候选（按匹配度降序，最多 8 条）。
+///
+/// 信息与歌词不再分两次搜索：这里搜到候选后，直接复用同一候选顺带拉取歌词，
+/// 一并塞进 `TrackInfo.text`，界面在封面下方即可预览，应用时一次写入。
+/// 歌词策略：搜到逐字就用逐字，没有逐字就用普通 LRC；两者都要能在预览里显示。
+/// 因此不要求候选达到高置信度（网易云榜首常是翻唱 / 标注版，评分低但歌词仍可用），
+/// 逐条尝试拉取，取到 2 条有效歌词即停以控制风控；源不提供歌词时跳过。
 pub(crate) fn search_info(
     providers: &dyn Providers,
     query: &Query,
@@ -434,14 +462,37 @@ pub(crate) fn search_info(
     }
     let ranked =
         search_ranked(providers, query, source).map_err(|error| user_error(source, &error))?;
-    Ok(ranked
-        .into_iter()
+    let can_lyric = source.provides_lyrics();
+    let mut infos: Vec<TrackInfo> = ranked
+        .iter()
         .take(8)
-        .map(|item| to_track_info(source, &item))
-        .collect())
+        .map(|item| to_track_info(source, item))
+        .collect();
+
+    if can_lyric {
+        let mut lyric_hits = 0usize;
+        for (info, item) in infos.iter_mut().zip(ranked.iter().take(8)) {
+            if lyric_hits >= 2 {
+                break;
+            }
+            // 匹配窗口是用户主动查看预览，低分候选的歌词也有参考价值（翻唱版歌词通常
+            // 与原版一致），所以这里不做 accepted 门槛，只按匹配度顺序逐条尝试。
+            if let Ok(Some(text)) = providers.lyrics(source, query, &item.candidate)
+                && !text.trim().is_empty()
+            {
+                let text = text.trim().to_string();
+                info.word_lyric = crate::lyrics::has_word_timeline(&text);
+                info.text = text;
+                lyric_hits += 1;
+            }
+        }
+    }
+    Ok(infos)
 }
 
 /// 匹配窗口：某来源的歌词候选（最多取 2 条可用歌词，最多尝试 3 条候选）。
+/// 界面已统一走 `search_info`，此路径保留作独立歌词检索能力（诊断测试在用）。
+#[allow(dead_code)]
 pub(crate) fn search_lyrics(
     providers: &dyn Providers,
     query: &Query,
@@ -611,7 +662,8 @@ mod tests {
                     Ok(Vec::new())
                 }
             },
-            |_, _, candidate| Ok(Some(format!("[00:01.00]{}", candidate.id))),
+            // 返回带逐字时间轴的 LRC：逐字优先命中后不再跨源搜索，保持本用例「复用信息搜索」语义。
+            |_, _, candidate| Ok(Some(format!("[00:01.00]<00:01.00>{}", candidate.id))),
         );
         let store = Store::memory();
         let query = Query {
@@ -624,7 +676,7 @@ mod tests {
         assert_eq!(outcome.info.as_ref().unwrap().source, Source::Netease);
         assert_eq!(outcome.info.as_ref().unwrap().score, 100);
         assert!(outcome.cover.is_some());
-        assert_eq!(outcome.lyric.as_deref(), Some("[00:01.00]n1"));
+        assert_eq!(outcome.lyric.as_deref(), Some("[00:01.00]<00:01.00>n1"));
         // 信息阶段搜索一次网易云，歌词阶段复用同一来源候选，不再搜索其它来源。
         assert_eq!(
             providers.searches(),
@@ -643,7 +695,7 @@ mod tests {
             Wants::new(false, true, false),
             &plan_both(),
         );
-        assert_eq!(lyric_only.lyric.as_deref(), Some("[00:01.00]n1"));
+        assert_eq!(lyric_only.lyric.as_deref(), Some("[00:01.00]<00:01.00>n1"));
         assert!(
             lyric_only
                 .notes
@@ -964,6 +1016,8 @@ mod tests {
         let info = search_info(&providers, &query, Source::Netease).unwrap();
         assert_eq!(info.len(), 1);
         assert_eq!(info[0].score, 100);
+        // 信息与歌词统一为一次搜索：候选自带歌词正文，不再单独搜一遍。
+        assert_eq!(info[0].text, "[00:01.00]hi");
         let lyrics = search_lyrics(&providers, &query, Source::Netease).unwrap();
         assert_eq!(lyrics.len(), 1);
         assert_eq!(lyrics[0].score, 100);
@@ -973,5 +1027,90 @@ mod tests {
         assert!(empty.is_empty());
         assert!(search_lyrics(&providers, &query, Source::ITunes).is_err());
         assert!(search_lyrics(&providers, &query, Source::Kugou).is_err());
+    }
+
+    #[test]
+    fn search_info_previews_lyrics_even_for_low_score_candidates() {
+        // 网易云搜索榜首常是翻唱 / 标注版（如「晴天 (原唱 周杰伦) RyaVocal」），
+        // 评分不达 accepted。匹配窗口是用户主动查看预览，这类候选的普通歌词也要能显示。
+        let providers = FakeProviders::new(
+            |source, _query, _keyword| {
+                if source == Source::Netease {
+                    Ok(vec![cand(
+                        Source::Netease,
+                        "n1",
+                        "晴天 (原唱 周杰伦)",
+                        "RyaVocal",
+                        "",
+                        0,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |_, _, _| Ok(Some("[00:01.00]故事的小黄花".into())),
+        );
+        let query = Query::new("晴天", "周杰伦");
+        let info = search_info(&providers, &query, Source::Netease).unwrap();
+        assert_eq!(info.len(), 1);
+        // 低分候选（歌手不匹配、时长未知）依然带回普通 LRC 供预览。
+        assert_eq!(info[0].text, "[00:01.00]故事的小黄花");
+        assert!(!info[0].word_lyric, "普通 LRC 不应被标记为逐字");
+        assert!(
+            model::score(
+                &query,
+                &cand(
+                    Source::Netease,
+                    "n1",
+                    "晴天 (原唱 周杰伦)",
+                    "RyaVocal",
+                    "",
+                    0
+                )
+            )
+            .accepted()
+                == false
+        );
+    }
+
+    #[test]
+    fn search_info_brings_lyrics_without_second_search() {
+        let providers = FakeProviders::new(
+            |source, _query, _keyword| {
+                if source == Source::Kugou {
+                    Ok(vec![
+                        cand(Source::Kugou, "k1", "稻香", "周杰伦", "魔杰座", 223_000),
+                        cand(Source::Kugou, "k2", "稻香", "周杰伦", "魔杰座", 223_000),
+                        cand(Source::Kugou, "k3", "稻香", "周杰伦", "魔杰座", 223_000),
+                    ])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |_, _, candidate| {
+                if candidate.id == "k1" || candidate.id == "k2" {
+                    Ok(Some("[00:00.000]<00:00.000>稻<00:00.500>香".into()))
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        let query = Query::new("稻香", "周杰伦");
+        let info = search_info(&providers, &query, Source::Kugou).unwrap();
+
+        // 信息 + 歌词一次带回，前两条带逐字歌词，第三条因达到上限不再拉歌词。
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].text, "[00:00.000]<00:00.000>稻<00:00.500>香");
+        assert!(info[0].word_lyric, "行内时间轴应被识别为逐字歌词");
+        assert_eq!(info[1].text, "[00:00.000]<00:00.000>稻<00:00.500>香");
+        assert!(info[2].text.is_empty(), "取到 2 条歌词后停止，控制风控");
+
+        // 只发了一次搜索（复用同一候选拉歌词），没有为歌词再搜一遍。
+        assert_eq!(providers.searches().len(), 1, "一次搜索不应拆成两次");
+        // 歌词详情复用搜索候选 id，取到 2 条即停，第三条不再请求。
+        assert_eq!(
+            providers.lyric_calls(),
+            vec![(Source::Kugou, "k1".into()), (Source::Kugou, "k2".into())]
+        );
     }
 }

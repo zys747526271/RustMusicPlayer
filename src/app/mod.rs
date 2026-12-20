@@ -327,9 +327,6 @@ pub struct MusicApp {
     match_picker: Option<MatchPicker>,
     /// 应用匹配信息后的后台封面下载
     cover_apply: Option<std::sync::mpsc::Receiver<CoverApplyDone>>,
-    /// 匹配确认 / 整库匹配后的后台内嵌写入结果通道
-    embed_rx: std::sync::mpsc::Receiver<EmbedApplyDone>,
-    embed_tx: std::sync::mpsc::Sender<EmbedApplyDone>,
     /// Windows 系统媒体控制：媒体键事件通道 + 元数据更新句柄。
     smtc_button_rx: Receiver<smtc::SmtcButton>,
     smtc: Option<smtc::SmtcHandle>,
@@ -420,6 +417,8 @@ pub struct MusicApp {
     cache_limit_edit: String,
     /// 缓存治理：超限 LRU 清理二次确认
     cache_lru_confirm: bool,
+    /// 缓存明细快照：进入缓存页时计算一次并落盘，停留期间只读内存（避免每帧扫盘卡顿）；离开页面时销毁。
+    cache_detail: Option<crate::cache::CacheDetailSnapshot>,
     /// 已提交的全局搜索词（驱动结果与 Search 页；仅回车 / 点放大镜时更新）
     home_search: String,
     /// 搜索框输入草稿（实时文本，与已提交查询分离，避免边输入边跳页）
@@ -547,13 +546,20 @@ impl MusicApp {
         };
 
         // 续播恢复依赖扫描出的曲目下标，首扫已后台化，改在 finish_startup 里完成。
-        // 这里只保留与曲库无关的排序 / 范围配置。
+        // 这里只保留与曲库无关的排序 / 范围配置。所有集合的排序从 config.sorts 恢复。
         let mut sorts: HashMap<String, Sort> = HashMap::new();
-        if let Some(all_sort) = Sort::decode(&config.sort) {
+        for (key, encoded) in &config.sorts {
+            if let Some(parsed) = Sort::decode(encoded) {
+                sorts.insert(key.clone(), parsed);
+            }
+        }
+        // 兼容旧配置：config.sorts 为空时回退到旧的单一 config.sort（音乐库）。
+        if sorts.is_empty()
+            && let Some(all_sort) = Sort::decode(&config.sort)
+        {
             sorts.insert(Collection::All.key(), all_sort);
         }
         let sort = sorts.get(&Collection::All.key()).copied();
-        let (embed_tx, embed_rx) = channel();
         let (smtc_button_tx, smtc_button_rx) = channel();
         let smtc = smtc::SmtcHandle::start(smtc_button_tx);
         if smtc.is_none() {
@@ -656,8 +662,6 @@ impl MusicApp {
             online_status: None,
             match_picker: None,
             cover_apply: None,
-            embed_rx,
-            embed_tx,
             smtc_button_rx,
             smtc,
             smtc_state_key: None,
@@ -710,6 +714,7 @@ impl MusicApp {
             cache_dir_edit: initial_cache_dir,
             cache_limit_edit: initial_cache_limit,
             cache_lru_confirm: false,
+            cache_detail: None,
             home_search: String::new(),
             home_search_draft: String::new(),
             home_results: Vec::new(),
@@ -778,6 +783,10 @@ impl MusicApp {
         } else {
             target
         };
+        // 离开设置页时销毁缓存明细快照（内存 + 临时落盘文件）。
+        if self.view == View::Settings && target != View::Settings {
+            self.drop_cache_detail();
+        }
         self.view = target;
         self.zoom_target = 0.0;
         self.nav_suppress = Some(target);
@@ -973,19 +982,101 @@ impl MusicApp {
             })
             .collect();
         let facts = recommend::assemble_facts(&labels, &stats);
-        let ctx = recommend::build_context(&facts, now);
-        (facts, ctx)
+        // 口味画像与全局排序一语义一文件；当日 + 曲库指纹命中即复用。
+        let today = crate::store::today_key();
+        let keys: Vec<String> = labels.iter().map(|label| label.key.clone()).collect();
+        let fingerprint = crate::cache::library_fingerprint(&keys);
+        let root = crate::cache::root();
+        let taste_path = crate::cache_layout::ranking_path(&root, "taste");
+        let ranked_path = crate::cache_layout::ranking_path(&root, "ranked");
+        let cached = crate::cache::read_dated::<crate::heat::TasteProfile>(
+            &taste_path,
+            &today,
+            &fingerprint,
+        )
+        .zip(crate::cache::read_dated::<crate::heat::Ranked>(
+            &ranked_path,
+            &today,
+            &fingerprint,
+        ));
+        let (profile, ranked) = if let Some((profile, ranked)) = cached {
+            (profile, ranked)
+        } else {
+            let profile = crate::heat::build_taste(&facts);
+            let ranked = crate::heat::rank(&facts, &profile, now);
+            crate::cache::write_dated(&taste_path, &today, &fingerprint, &profile);
+            crate::cache::write_dated(&ranked_path, &today, &fingerprint, &ranked);
+            (profile, ranked)
+        };
+        // 每首歌的派生因子按曲目落盘，过期只重算单曲。
+        let max_count = facts.iter().map(|fact| fact.stats.count).max().unwrap_or(0);
+        let max_listened = facts
+            .iter()
+            .map(|fact| fact.stats.listened)
+            .fold(0.0_f32, f32::max);
+        for fact in &facts {
+            let affinity = crate::heat::affinity_of(&profile, fact);
+            let recency = crate::heat::recency_of(fact.stats.last_play, now);
+            let heat_score =
+                crate::heat::heat_score(&fact.stats, max_count, max_listened, affinity, recency);
+            let path = std::path::Path::new(&fact.key);
+            let id = crate::cache_layout::identity(
+                &fact.artist,
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&fact.key),
+                0,
+                &crate::artifacts::key(path),
+            );
+            let factor = crate::cache::FactorSnapshot {
+                computed_day: today.clone(),
+                library_fingerprint: fingerprint.clone(),
+                count: fact.stats.count,
+                listened: fact.stats.listened,
+                affinity,
+                recency,
+                heat_score,
+            };
+            crate::cache::write_dated(
+                &crate::cache_layout::factors_path(&root, &id),
+                &today,
+                &fingerprint,
+                &factor,
+            );
+        }
+        (facts, recommend::RankContext { ranked })
     }
 
-    /// 把当前推荐缓存同步到派生快照，供下次启动直接命中。
+    /// 把当前推荐缓存同步到派生快照：一卡一文件，互不牵连。
     fn save_recommend_snapshot(&self) {
-        crate::cache::write_snapshot(
-            &crate::cache::recommend_path(&crate::cache::root()),
-            &crate::cache::RecommendSnapshot {
-                day: self.store.recommend_cache.day.clone(),
-                cache: self.store.recommend_cache.clone(),
-                recipe_version: crate::cache::RECOMMEND_RECIPE_VERSION,
-            },
+        use crate::cache_layout as layout;
+        let root = crate::cache::root();
+        let cache = &self.store.recommend_cache;
+        let day = &cache.day;
+        crate::cache::write_card(
+            &layout::recom_path(&root, layout::RECOM_CARDS[0]),
+            day,
+            &cache.daily,
+        );
+        crate::cache::write_card(
+            &layout::recom_path(&root, layout::RECOM_CARDS[1]),
+            day,
+            &cache.guess_like,
+        );
+        crate::cache::write_card(
+            &layout::recom_path(&root, layout::RECOM_CARDS[3]),
+            day,
+            &cache.new_songs,
+        );
+        let also = crate::cache::AlsoListenCard {
+            tracks: cache.also_listen.clone(),
+            day: cache.most_played_day.clone(),
+            seed: cache.most_played_seed,
+        };
+        crate::cache::write_card(
+            &layout::recom_path(&root, layout::RECOM_CARDS[2]),
+            day,
+            &also,
         );
     }
 
@@ -995,24 +1086,43 @@ impl MusicApp {
         if self.store.recommend_cache.day == today || self.tracks.is_empty() {
             return;
         }
-        // 先查派生缓存里的结果快照：同一天直接复用，省掉标签装配与全库排序。
-        let snapshot_path = crate::cache::recommend_path(&crate::cache::root());
-        if let Some(snapshot) =
-            crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(&snapshot_path)
-            && snapshot.day == today
-            && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
-        {
-            let mut cache = snapshot.cache;
-            // 快照里的常听榜沿用当前内存值，避免覆盖用户刚点过的刷新结果。
-            cache.most_played = self.store.recommend_cache.most_played.clone();
-            cache.most_played_day = self.store.recommend_cache.most_played_day.clone();
-            cache.most_played_seed = self.store.recommend_cache.most_played_seed;
-            self.store.recommend_cache = cache;
+        // 先查功能快照：四张卡各自独立命中，同一天直接复用，避免全库排序。
+        let root = crate::cache::root();
+        let daily = crate::cache_store::get_recommend_card::<Vec<String>>("daily", &today);
+        let guess = crate::cache_store::get_recommend_card::<Vec<String>>("guess-like", &today);
+        let new = crate::cache_store::get_recommend_card::<Vec<String>>("new-songs", &today);
+        let also = crate::cache_store::get_recommend_card::<crate::cache::AlsoListenCard>(
+            "also-listen",
+            &today,
+        );
+        if let (Some(daily), Some(guess), Some(new), Some(also)) = (daily, guess, new, also) {
+            self.store.recommend_cache = crate::store::RecommendCache {
+                day: today.clone(),
+                daily,
+                guess_like: guess,
+                also_listen: also.tracks.clone(),
+                new_songs: new,
+                most_played: also.tracks,
+                most_played_day: also.day,
+                most_played_seed: also.seed,
+            };
             self.store.save();
             tracing::info!(
                 daily = self.store.recommend_cache.daily.len(),
-                "命中每日推荐缓存快照"
+                "命中推荐功能快照"
             );
+            return;
+        }
+        // 旧五合一快照只读兼容：老布局尚存时仍可恢复，不重新落盘。
+        if let Some(snapshot) = crate::cache::read_snapshot::<crate::cache::RecommendSnapshot>(
+            &crate::cache::recommend_path(&root),
+        ) && snapshot.day == today
+            && snapshot.recipe_version == crate::cache::RECOMMEND_RECIPE_VERSION
+        {
+            self.store.recommend_cache = snapshot.cache;
+            self.store.save();
+            self.save_recommend_snapshot();
+            tracing::info!("由旧推荐快照迁移到一卡一文件");
             return;
         }
         let now = Store::now_secs();
@@ -1256,21 +1366,26 @@ impl MusicApp {
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0),
         };
-        match crate::artifacts::write_meta(&path, &meta) {
-            Ok(_) => {
-                if let Some(track) = self.tracks.get_mut(edit.index) {
-                    track.title = meta.title;
-                    track.artist = meta.artist;
-                    track.album = meta.album;
-                }
-                self.rebuild_visible();
-                self.notify("歌曲信息已更新");
-            }
-            Err(reason) => {
-                self.notify(format!("保存歌曲信息失败：{reason}"));
-                self.edit_meta = Some(edit);
-            }
+        let duration_ms = self
+            .tracks
+            .get(edit.index)
+            .map(|track| track.duration.as_secs().saturating_mul(1000) as u32)
+            .unwrap_or(0);
+        crate::cache_store::put_info(
+            &path,
+            &meta.artist,
+            &meta.title,
+            &meta.album,
+            duration_ms,
+            &meta,
+        );
+        if let Some(track) = self.tracks.get_mut(edit.index) {
+            track.title = meta.title;
+            track.artist = meta.artist;
+            track.album = meta.album;
         }
+        self.rebuild_visible();
+        self.notify("歌曲信息已更新");
     }
 
     // ------------------------------------------------------------ 曲库集合
@@ -2483,19 +2598,17 @@ impl MusicApp {
         self.sort = sort;
         let key = self.collection.key();
         if let Some(sort) = sort {
-            self.sorts.insert(key, sort);
+            self.sorts.insert(key.clone(), sort);
+            self.config.sorts.insert(key, sort.encode());
         } else {
             self.sorts.remove(&key);
+            self.config.sorts.remove(&key);
         }
-        // config.sort 仍只记录音乐库的排序，供重启后恢复；其它集合的排序仅内存保留。
+        // 兼容旧字段：音乐库排序仍同步写 config.sort；全部集合排序落盘到 config.sorts。
         if self.collection == Collection::All {
-            if let Some(sort) = sort {
-                self.config.sort = sort.encode();
-            } else {
-                self.config.sort.clear();
-            }
-            self.config.save();
+            self.config.sort = sort.map(|s| s.encode()).unwrap_or_default();
         }
+        self.config.save();
         self.rebuild_visible();
     }
 
@@ -2809,9 +2922,7 @@ impl MusicApp {
         // 跨零点（23:59 → 00:00）自动刷新三张推荐卡；同一自然日只比较日期，不重算。
         // 冷启动后台扫描未完成时先不算：否则会用空曲库写入当天缓存，
         // 等曲库就绪后又因「已是今天」短路，首页一直空着。
-        if !self.startup_scanning
-            && self.store.recommend_cache.day != crate::store::today_key()
-        {
+        if !self.startup_scanning && self.store.recommend_cache.day != crate::store::today_key() {
             self.ensure_recommendations();
         }
         // 曲库后台任务完成后在 UI 线程统一应用，避免工作线程碰 egui / 播放状态。
@@ -2980,7 +3091,6 @@ impl MusicApp {
         self.poll_match_fetch();
         self.ensure_match_cover();
         self.poll_cover_apply();
-        self.poll_embed_apply();
 
         // 滑杆停手 500ms 后落盘；仍在连续拖动则不断顺延，拖一次只写一次。
         if self
@@ -3544,8 +3654,9 @@ impl MusicApp {
                         continue;
                     }
                 }
-                // 歌词 / 封面资产一起清掉，避免残留
+                // 歌词 / 封面资产一起清掉，避免残留（新布局 + 历史资产目录）
                 let _ = std::fs::remove_file(path.with_extension("lrc"));
+                crate::cache_store::remove_track(&path);
                 let _ = std::fs::remove_dir_all(crate::artifacts::dir(&path));
             }
         }
@@ -4165,13 +4276,7 @@ impl MusicApp {
                 let shade = theme::mix(base, Color32::from_rgb(12, 14, 18), 0.35);
                 // 渐变必须贴合圆角轮廓：先前用直角网格铺满会盖掉圆角底，
                 // 让无封面占位图变成方块，与有封面的圆角不一致（搜索/播放/所有列表统一修复）。
-                theme::vertical_gradient_rounded(
-                    ui.painter(),
-                    rect,
-                    radius as f32,
-                    base,
-                    shade,
-                );
+                theme::vertical_gradient_rounded(ui.painter(), rect, radius as f32, base, shade);
                 let initial = title.chars().next().unwrap_or('♪').to_string();
                 let size = (rect.width() * 0.34).clamp(13.0, 92.0);
                 theme::text_center(
@@ -5031,8 +5136,8 @@ mod tests {
 
     #[test]
     fn match_source_fetches_only_once_until_retried() {
-        use std::collections::{BTreeSet, HashSet};
-        let key = (0u8, 0usize);
+        use std::collections::BTreeSet;
+        let key = 0usize;
         let empty = BTreeSet::new();
         // 从未搜过：需要拉取。
         assert!(MusicApp::source_needs_fetch(&empty, &empty, key));
@@ -5042,12 +5147,8 @@ mod tests {
         // 已有结果：切源只读缓存，不重拉。
         let searched = BTreeSet::from([key]);
         assert!(!MusicApp::source_needs_fetch(&searched, &empty, key));
-        // 限流空结果不入 searched，允许重试；但一次开窗不会自动拉全部源。
-        let all: HashSet<_> = (0..2u8)
-            .flat_map(|tab| (0..crate::online::Source::for_tab(tab).len()).map(move |s| (tab, s)))
-            .collect();
-        assert_eq!(all.len(), 10, "开窗不应预取任何源，全部靠点击触发");
-        let _ = all;
+        // 信息与歌词统一后来源只有一个列表；开窗不预取任何源，全部靠点击触发。
+        assert_eq!(crate::online::Source::ALL.len(), 5);
     }
 
     #[test]

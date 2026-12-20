@@ -32,8 +32,9 @@ pub fn round_corners(title: &str) {
                 continue;
             }
             // DWMWA_WINDOW_CORNER_PREFERENCE = 33，DWMWCP_ROUNDLARGE = 3
-            // 用大圆角，与内容卡（14px）/ 播放条（18px）/ 搜索框（13px）的视觉语言统一；
-            // 旧值 DWMWCP_ROUND(2) 是小圆角，和卡片放一起明显偏小。
+            // 用大圆角档，与全局统一圆角（theme::RADIUS = 16px，卡片/播放栏/预选框
+            // / 控件底色共用）的视觉语言一致。DWM 只能取预设档、无法精确到像素，
+            // ROUNDLARGE 是最接近 16px 的一档；小圆角档 DWMWCP_ROUND(2) 明显偏小。
             let preference: u32 = 3;
             let result = unsafe {
                 DwmSetWindowAttribute(hwnd, 33, &preference as *const u32 as *const c_void, 4)

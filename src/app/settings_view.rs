@@ -10,6 +10,11 @@ use crate::widgets;
 
 impl MusicApp {
     pub(super) fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        // 兜底：只要当前分类不是缓存页，就销毁明细快照（幂等）。
+        // 配合 apply_nav_target 的离开处理，覆盖"停留在缓存 tab 直接切走"的情况。
+        if self.settings_tab != 6 {
+            self.drop_cache_detail();
+        }
         let p = self.p();
 
         ui.add_space(2.0);
@@ -53,6 +58,10 @@ impl MusicApp {
                     p,
                     self.accent(),
                 ) {
+                    // 离开缓存页（tab 6）时销毁明细快照，避免残留与陈旧数据。
+                    if self.settings_tab == 6 && index != 6 {
+                        self.drop_cache_detail();
+                    }
                     self.settings_tab = index;
                 }
             }
@@ -1334,9 +1343,7 @@ impl MusicApp {
             let (cached_lyrics, mappings) = crate::online::cache_summary();
             ui.add_space(8.0);
             ui.label(theme::rich(
-                format!(
-                    "持久缓存：{cached_lyrics} 条歌词 / {mappings} 条人工映射（匹配窗口里可标记纯音乐或清除记忆）"
-                ),
+                format!("持久缓存：{cached_lyrics} 条歌词 / {mappings} 条人工映射"),
                 10.2,
                 p.text_dim,
             ));
@@ -1355,61 +1362,54 @@ impl MusicApp {
 
     // ---------------------------------------------------------------- 存储与缓存（UI-117 / 批次 5）
 
-    /// 缓存页：真实占用、容量上限、分类明细、打开/改目录、LRU 与一键清理。
-    fn section_cache(&mut self, ui: &mut egui::Ui, width: f32) {
-        use crate::cache::{self, CacheKind};
-        let p = self.p();
-        let accent = self.accent();
-
-        // ---- 先收集数据，避免绘制闭包里与 self 的可变借用冲突 ----
+    /// 计算一次缓存明细：递归扫描磁盘 + 汇总内存资料计数，落盘并写入内存快照。
+    /// 只在「进入缓存页 / 点刷新 / 执行清理后」调用，绝不在每帧渲染里调用。
+    fn recompute_cache_detail(&mut self) {
+        use crate::cache;
         let derived = cache::root();
         let legacy_data = paths::data_dir();
         let artwork = legacy_data.join("artwork");
         let match_cache = legacy_data.join("match_cache.toml");
-
-        let mut rows = cache::merge_usage(&[
-            cache::scan_disk(&artwork, &match_cache),
-            cache::scan_derived(&derived),
-        ]);
-
         let now = Store::now_secs();
-        let stale_cutoff = crate::heat::window_start(now);
-        let stale_recent = self
-            .store
-            .recent
-            .iter()
-            .filter(|entry| {
-                let exists = std::path::Path::new(entry.as_str()).is_file();
-                let old = self
-                    .store
-                    .history
-                    .get(entry.as_str())
-                    .and_then(|events| events.last())
-                    .is_some_and(|event| event.at < stale_cutoff);
-                !exists || old
-            })
-            .count();
-        let dead_links = self
-            .store
-            .linked
-            .iter()
-            .filter(|entry| !std::path::Path::new(entry.as_str()).is_file())
-            .count();
-        let override_count = self.store.overrides.len();
-        for row in &mut rows {
-            match row.kind {
-                CacheKind::StaleRecent => row.files = stale_recent,
-                CacheKind::InvalidData => row.files = dead_links,
-                CacheKind::Metadata => row.files += override_count,
-                _ => {}
-            }
-        }
+        let snapshot = cache::compute_cache_detail(
+            &artwork,
+            &match_cache,
+            &derived,
+            cache::CacheDetailExtra { now },
+        );
+        let row_count = snapshot.rows.len();
+        cache::write_cache_detail(&snapshot);
+        self.cache_detail = Some(snapshot);
+        tracing::debug!(files = row_count, "缓存明细已重算并落盘");
+    }
 
-        let total_bytes: u64 = rows
-            .iter()
-            .filter(|row| row.kind.on_disk())
-            .map(|row| row.bytes)
-            .sum();
+    /// 离开缓存页时销毁快照（内存 + 落盘文件）。
+    pub(super) fn drop_cache_detail(&mut self) {
+        if self.cache_detail.take().is_some() {
+            crate::cache::remove_cache_detail();
+        }
+    }
+
+    /// 缓存页：真实占用、容量上限、分类明细、打开/改目录、LRU 与一键清理。
+    fn section_cache(&mut self, ui: &mut egui::Ui, width: f32) {
+        use crate::cache;
+        let p = self.p();
+        let accent = self.accent();
+
+        // 只在首帧（进入缓存页）取一次快照；停留期间读内存，避免每帧扫盘卡顿。
+        // 内存没有时先尝试从落盘快照恢复（异常退出残留），仍没有才真正扫描计算。
+        if self.cache_detail.is_none() {
+            self.cache_detail = cache::read_cache_detail();
+        }
+        if self.cache_detail.is_none() {
+            self.recompute_cache_detail();
+        }
+        let mut refresh_clicked = false;
+        let snapshot = self.cache_detail.clone().expect("缓存明细快照已计算");
+        let rows = snapshot.rows;
+        let total_bytes = snapshot.total_bytes;
+        let derived_bytes = snapshot.derived_bytes;
+
         let limit_bytes = self.config.cache_limit_mb.saturating_mul(1024 * 1024);
         let over_limit = total_bytes > limit_bytes;
         let ratio = if limit_bytes == 0 {
@@ -1417,7 +1417,8 @@ impl MusicApp {
         } else {
             total_bytes as f32 / limit_bytes as f32
         };
-        let derived_bytes = cache::derived_bytes(&derived);
+
+        let derived = cache::root();
 
         // ---- 卡片 1：缓存目录 + 容量概览 ----
         widgets::card(ui, p, width, |ui| {
@@ -1590,7 +1591,21 @@ impl MusicApp {
                 "缓存明细",
                 "逐类查看占用与影响；清理只删可重建的缓存，不影响曲库与原始音乐文件",
             );
-            ui.add_space(12.0);
+            ui.add_space(6.0);
+            // 展示快照更新时间 + 手动刷新（明细非每帧计算，改动后需点此重算）。
+            ui.horizontal(|ui| {
+                use chrono::TimeZone;
+                let updated = chrono::Local
+                    .timestamp_opt(snapshot.computed_at, 0)
+                    .single()
+                    .map(|dt| dt.format("%H:%M:%S").to_string())
+                    .unwrap_or_default();
+                ui.label(theme::rich(format!("更新于 {updated}"), 9.6, p.text_dim));
+                if widgets::button(ui, "刷新明细", widgets::ButtonKind::Ghost, p, accent) {
+                    refresh_clicked = true;
+                }
+            });
+            ui.add_space(6.0);
 
             for row in &rows {
                 let kind = row.kind;
@@ -1625,13 +1640,14 @@ impl MusicApp {
                 );
                 let size_text = if row.bytes > 0 {
                     format!(
-                        "{} · {} 项 · {}",
+                        "{} · {} · {} 项 · {}",
+                        kind.folder(),
                         kind.impact(),
                         row.files,
                         cache::human_bytes(row.bytes)
                     )
                 } else {
-                    format!("{} · {} 项", kind.impact(), row.files)
+                    format!("{} · {} · {} 项", kind.folder(), kind.impact(), row.files)
                 };
                 theme::text_in(
                     ui.painter(),
@@ -1703,12 +1719,16 @@ impl MusicApp {
                     if confirming {
                         self.execute_cache_clean(kind);
                         self.cache_confirm = None;
+                        self.recompute_cache_detail(); // 清理后立即刷新明细，避免显示旧值
                     } else if row.files > 0 {
                         self.cache_confirm = Some(kind);
                     }
                 }
             }
         });
+        if refresh_clicked {
+            self.recompute_cache_detail();
+        }
     }
 
     /// 应用缓存目录：只改配置并指向新位置，不迁移历史 data。
@@ -1776,27 +1796,8 @@ impl MusicApp {
         let artwork = legacy_data.join("artwork");
         let match_cache = legacy_data.join("match_cache.toml");
 
-        let (n1, b1) = cache::clear_derived(&derived);
-        let (n2, b2) = cache::clean_cover_art(&artwork, &derived);
-        let (n3, b3) = cache::clean_matched_lyrics(&artwork, &match_cache, &derived);
-        let (n4, b4) = cache::clean_metadata_files(&artwork);
-        let count = n1 + n2 + n3 + n4;
-        let bytes = b1 + b2 + b3 + b4;
-
-        let now = Store::now_secs();
-        let cutoff = crate::heat::window_start(now);
-        self.store.recent.retain(|entry| {
-            let exists = std::path::Path::new(entry.as_str()).is_file();
-            let old = self
-                .store
-                .history
-                .get(entry.as_str())
-                .and_then(|events| events.last())
-                .is_some_and(|event| event.at < cutoff);
-            exists && !old
-        });
-        let _ = self.store.prune_dead_links();
-        self.store.overrides.clear();
+        let (count, bytes) = cache::clear_all_caches(&derived, &artwork, &match_cache);
+        // 只清可重建缓存；喜欢 / 歌单 / 最近播放 / 收听历史等用户资料一律保留。
         self.store.recommend_cache.day.clear();
         self.store.save();
 
@@ -1818,56 +1819,17 @@ impl MusicApp {
         let artwork = legacy_data.join("artwork");
         let match_cache = legacy_data.join("match_cache.toml");
         let derived = cache::root();
-        let (count, bytes): (usize, u64) = match kind {
-            cache::CacheKind::StaleRecent => {
-                let now = Store::now_secs();
-                let cutoff = crate::heat::window_start(now);
-                let before = self.store.recent.len();
-                self.store.recent.retain(|entry| {
-                    let exists = std::path::Path::new(entry.as_str()).is_file();
-                    let old = self
-                        .store
-                        .history
-                        .get(entry.as_str())
-                        .and_then(|events| events.last())
-                        .is_some_and(|event| event.at < cutoff);
-                    exists && !old
-                });
-                (before - self.store.recent.len(), 0)
-            }
-            cache::CacheKind::Metadata => {
-                let (n, b) = cache::clean_metadata_files(&artwork);
-                let overrides = self.store.overrides.len();
-                self.store.overrides.clear();
-                (n + overrides, b)
-            }
-            cache::CacheKind::CoverArt => {
-                let (n, b) = cache::clean_cover_art(&artwork, &derived);
-                self.covers = crate::cover::CoverCache::new();
-                (n, b)
-            }
-            cache::CacheKind::MatchedLyrics => {
-                let (n, b) = cache::clean_matched_lyrics(&artwork, &match_cache, &derived);
-                online::clear_cache();
-                (n, b)
-            }
-            cache::CacheKind::InvalidData => {
-                let dead = self.store.prune_dead_links();
-                let orphans = cache::prune_empty_dirs(&artwork);
-                (dead + orphans, 0)
-            }
-            cache::CacheKind::Recommend => {
-                let (n, b) = cache::clean_snapshot(&cache::recommend_path(&derived));
-                self.store.recommend_cache.day.clear();
-                (n + 1, b)
-            }
+        let (count, bytes) = cache::clean_by_kind(kind, &derived, &artwork, &match_cache);
+        match kind {
+            cache::CacheKind::Info => online::clear_cache(),
+            cache::CacheKind::Artwork => self.covers = crate::cover::CoverCache::new(),
+            cache::CacheKind::Recom => self.store.recommend_cache.day.clear(),
             cache::CacheKind::ShuffleWeights => {
-                let (n, b) = cache::clean_snapshot(&cache::shuffle_path(&derived));
                 self.jump_weights.clear();
                 self.jump_since_recalc = 0;
-                (n, b)
             }
-        };
+            _ => {}
+        }
         self.store.save();
         let reclaimed = if bytes > 0 {
             format!("，回收 {}", cache::human_bytes(bytes))

@@ -103,7 +103,7 @@ impl MusicApp {
                     })
                     .on_hover_text(tooltip);
                 if enabled && response.hovered() {
-                    ui.painter().rect_filled(hit, 6.0, p.hover_wash());
+                    ui.painter().rect_filled(hit, theme::RADIUS, p.hover_wash());
                 }
                 icons::paint(
                     ui.painter(),
@@ -134,7 +134,7 @@ impl MusicApp {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("回到音乐库 (Esc)");
             if response.hovered() {
-                ui.painter().rect_filled(hit, 8.0, p.hover_wash());
+                ui.painter().rect_filled(hit, theme::RADIUS, p.hover_wash());
             }
             icons::paint(
                 ui.painter(),
@@ -153,7 +153,7 @@ impl MusicApp {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("回到音乐库");
             let top = theme::mix(accent, Color32::WHITE, 0.18);
-            ui.painter().rect_filled(mark, 8.0, accent);
+            ui.painter().rect_filled(mark, theme::RADIUS, accent);
             theme::vertical_gradient(ui.painter(), mark, top, accent);
             icons::paint(
                 ui.painter(),
@@ -218,7 +218,7 @@ impl MusicApp {
                         Color32::from_rgba_unmultiplied(15, 20, 35, 18)
                     }
                 };
-                ui.painter().rect_filled(hit, 7.0, bg);
+                ui.painter().rect_filled(hit, theme::RADIUS, bg);
             }
             let color = if response.hovered() && is_close {
                 Color32::WHITE
@@ -254,7 +254,7 @@ impl MusicApp {
                     "收起侧栏"
                 });
             if response.hovered() {
-                ui.painter().rect_filled(hit, 7.0, p.hover_wash());
+                ui.painter().rect_filled(hit, theme::RADIUS, p.hover_wash());
             }
             icons::paint(
                 ui.painter(),

@@ -1,11 +1,10 @@
 //! 媒体资产存储：同步得到的封面 / 歌词 / 专辑信息落到哪里。
 //!
-//! 规则（对应需求「不要把同步的信息堆到导入前的文件夹」）：
-//! - 曲目**已在本曲库内**（复制导入 / 已经在 music 目录里）：封面写同文件夹 `cover.jpg`，
-//!   歌词写同名 `.lrc`，跟着专辑文件夹一起走，换机器拷走文件夹也能用；
-//! - 曲目是**链接进来的外部文件**：一律写到应用内的 `data/artwork/<key>/`，
-//!   绝不在用户自己的音乐目录里生成任何文件；
-//! - 专辑信息（meta）永远写应用内存储，不碰音频所在目录，也不改写标签。
+//! 规则（对应需求「获取后不写进歌曲文件，只缓存到本地」）：
+//! - 封面 / 歌词 / 专辑信息一律写到应用内 `data/artwork/<key>/`，
+//!   绝不在用户音乐目录里生成同名 lrc / cover，也不改写音频标签；
+//! - 读取侧仍兼容历史遗留：内嵌标签、曲库同目录的 cover.jpg / 同名 .lrc 照常识别，
+//!   只是不再新增写入。
 //!
 //! `key` 是曲目绝对路径的稳定哈希（FNV-1a 64），不含中文与空格。
 
@@ -129,27 +128,18 @@ pub fn cover_format_supported(bytes: &[u8]) -> bool {
 
 /// 写入封面，返回实际写入路径。
 ///
-/// 曲库内一律写「单曲专属」的 `<stem>.cover.jpg`，避免扁平目录里多首歌共用一个封面。
+/// 历史 `data/artwork/<key>/cover.jpg` 写入口；新布局已统一走 `cache_store::put_artwork`，
+/// 此函数仅保留给旧路径兼容与测试使用，不再被业务链路调用。
+#[allow(dead_code)]
 pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     if !cover_format_supported(bytes) {
         return Err("封面格式不受支持（仅支持 JPEG / PNG）".to_string());
     }
-    let target = if in_library(path) {
-        let folder = path.parent().ok_or_else(|| "曲目没有父目录".to_string())?;
-        let stem = stem_of(path);
-        let target = folder.join(format!("{stem}.cover.jpg"));
-        // 清掉旧格式，避免读取顺序造成「换了封面没变」
-        for ext in ["png", "webp"] {
-            let _ = std::fs::remove_file(folder.join(format!("{stem}.cover.{ext}")));
-        }
-        target
-    } else {
-        let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
-        for name in ["cover.png", "cover.webp"] {
-            let _ = std::fs::remove_file(dir.join(name));
-        }
-        dir.join("cover.jpg")
-    };
+    let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
+    for name in ["cover.png", "cover.webp"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let target = dir.join("cover.jpg");
     std::fs::write(&target, bytes).map_err(|reason| reason.to_string())?;
     Ok(target)
 }
@@ -174,15 +164,66 @@ pub fn read_lyrics(path: &Path) -> Option<String> {
     None
 }
 
-/// 写入歌词（曲库内写同名 lrc，链接曲目写应用内存储）。
+/// 写入歌词：一律落到应用内缓存 `data/artwork/<key>/lyrics.lrc`。
+///
+/// 不再往用户音乐目录写同名 `.lrc`（对应需求「获取后不写进歌曲文件，只缓存到本地」）。
+/// 读取侧 `read_lyrics` 仍优先内嵌标签、再到应用内缓存，历史同名 lrc 作为兼容回落保留。
+/// 写歌词原件，附本项目自己的 LRC 文件头（不是 BetterLyrics）。
+/// 已有自有文件头时不重复添加，避免多次应用候选人造成头部堆叠。
+#[allow(dead_code)]
 pub fn write_lyrics(path: &Path, text: &str) -> Result<PathBuf, String> {
-    let target = if in_library(path) {
-        path.with_extension("lrc")
-    } else {
-        let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
-        dir.join("lyrics.lrc")
+    let title = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("未知曲目");
+    let artist = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("未知艺术家");
+    write_lyrics_with_meta(path, text, title, artist, "", 0)
+}
+
+/// 带元数据的写歌词：文件头写标题 / 歌手 / 专辑 / 项目信息 / 时长。
+pub fn write_lyrics_with_meta(
+    path: &Path,
+    text: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: u32,
+) -> Result<PathBuf, String> {
+    let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
+    let target = dir.join("lyrics.lrc");
+    let clean = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == ']' || c == '[' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
     };
-    std::fs::write(&target, text).map_err(|reason| reason.to_string())?;
+    let body = if text.contains("[re:韵律Music]") {
+        text.to_string()
+    } else {
+        format!(
+            "[ti:{}]\n[ar:{}]\n[al:{}]\n[re:韵律Music]\n[ve:RustMusicPlayer {}]\n[by:{}]\n[length:{}]\n{}",
+            clean(title),
+            clean(artist),
+            clean(album),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_REPOSITORY"),
+            duration_secs,
+            text
+        )
+    };
+    std::fs::write(&target, body).map_err(|reason| reason.to_string())?;
     Ok(target)
 }
 
@@ -209,13 +250,20 @@ pub fn clear_lyrics(path: &Path) -> Result<(), String> {
 /// 嵌入歌词 / 封面会改变文件字节，导致再次导入同一首歌时 MD5 不再相等。
 /// 把「原始 MD5」放在应用内资产目录（不污染曲库），去重时以它为准。
 pub fn write_source_hash(path: &Path, hash: &str) {
-    if let Some(dir) = ensure_dir(path) {
-        let _ = std::fs::write(dir.join("source.md5"), hash.as_bytes());
-    }
+    // 去重基准属用户资料，放 data/index（不进可清理缓存），按曲目 key 命名。
+    let target = paths::data_dir()
+        .join("index")
+        .join(format!("{}.md5", key(path)));
+    let _ = crate::persist::write_atomic(&target, hash);
 }
 
 pub fn read_source_hash(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir(path).join("source.md5")).ok()?;
+    let target = paths::data_dir()
+        .join("index")
+        .join(format!("{}.md5", key(path)));
+    let text = std::fs::read_to_string(&target)
+        .ok()
+        .or_else(|| std::fs::read_to_string(dir(path).join("source.md5")).ok())?;
     let hash = text.trim();
     if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(hash.to_ascii_lowercase())
@@ -240,6 +288,7 @@ pub struct Meta {
 ///
 /// 用 toml crate 序列化：标题含换行 / 引号 / 反斜杠时会被正确转义，
 /// 旧版手写 `title = "..."` 的解析坑（换行把字段截断）不再出现。
+#[allow(dead_code)]
 pub fn write_meta(path: &Path, meta: &Meta) -> Result<PathBuf, String> {
     let dir = ensure_dir(path).ok_or_else(|| "无法创建资产目录".to_string())?;
     let target = dir.join("meta.toml");
@@ -341,14 +390,24 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir(&linked));
 
-        // 2) 曲库内的文件：封面歌词跟着歌曲走（单曲专属名，避免扁平目录串封面）
+        // 2) 曲库内的文件：封面歌词也一律写应用内缓存（不往用户音乐目录写任何文件）
         let track = library.join("song.flac");
         std::fs::write(&track, b"fake").unwrap();
         let cover = write_cover(&track, jpeg).unwrap();
-        assert_eq!(cover, track.parent().unwrap().join("song.cover.jpg"));
+        assert!(cover.starts_with(paths::data_dir()), "封面应只写应用内缓存");
+        assert!(
+            !library.join("song.cover.jpg").exists(),
+            "曲库目录不应被写入封面"
+        );
         let lyric = write_lyrics(&track, "[00:01.00]hi").unwrap();
-        assert_eq!(lyric, track.with_extension("lrc"));
-        assert_eq!(read_lyrics(&track).as_deref(), Some("[00:01.00]hi"));
+        assert!(lyric.starts_with(paths::data_dir()), "歌词应只写应用内缓存");
+        assert!(
+            !track.with_extension("lrc").exists(),
+            "曲库目录不应被写入同名 lrc"
+        );
+        let stored = read_lyrics(&track).unwrap();
+        assert!(stored.contains("[re:韵律Music]"), "歌词原件应带项目文件头");
+        assert!(stored.contains("[00:01.00]hi"));
 
         // 3) 曲目信息永远写应用内存储
         let meta = Meta {

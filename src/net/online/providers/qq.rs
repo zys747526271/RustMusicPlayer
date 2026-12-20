@@ -25,18 +25,42 @@ fn code_error(code: i64) -> MatchError {
 }
 
 /// 移动端搜索请求体（测试也直接用它校验信封结构）。
-/// 新版 `comm`（ct=11 / cv=1003006）与 `req_1` 包装在 2001 风控频发时更稳定。
+///
+/// 对齐 BetterLyrics / Lyricify-Lyrics-Helper 的匿名调用格式：
+/// - `comm` 只带 ct=11 与协议版本 v，**绝不带 cv**——上游注释明确：ct=11 与 cv 同发会得到
+///   空结果 / 2001 风控，这正是「第一次搜索没反应、多点几次又出来」的根因；
+/// - 请求节点用完整别名 `模块.方法`，而不是 `req_1`；
+/// - 参数补齐官方客户端字段（searchid / nqc_flag / sin / ein / cat / grp 等），降低风控概率。
 pub(crate) fn mobile_body(keyword: &str, limit: usize) -> String {
     json!({
-        "comm": { "ct": 11, "cv": 1003006, "v": 1003006, "uin": "0" },
-        "req_1": {
+        "comm": {
+            "ct": "11",
+            "v": "20080508",
+            "tmeLoginType": "0",
+            "tmeLoginMethod": "0"
+        },
+        format!("{MOBILE_MODULE}.{MOBILE_METHOD}"): {
             "module": MOBILE_MODULE,
             "method": MOBILE_METHOD,
             "param": {
                 "query": keyword,
-                "num_per_page": limit,
+                "highlight": 1,
+                "searchid": "",
+                "sub_searchid": 0,
+                "search_type": 0,
+                "nqc_flag": 0,
+                "sin": 0,
+                "ein": 30,
                 "page_num": 1,
-                "search_type": 0
+                "num_per_page": limit,
+                "cat": 2,
+                "grp": 1,
+                "remoteplace": "",
+                "from": "",
+                "multi_zhida": 1,
+                "sem": 0,
+                "related_data": "",
+                "ambi_data": ""
             }
         }
     })
@@ -61,11 +85,13 @@ pub(super) fn search(keyword: &SearchKeyword) -> Result<Vec<Candidate>, MatchErr
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
+    // 对齐 BetterLyrics：移动端信封用 form-urlencoded 的 Content-Type（正文仍是 JSON），
+    // Referer 指向 c.y.qq.com，比 application/json + y.qq.com 更少触发 2001 风控。
     let headers = [
         ("User-Agent", UA_MOBILE),
         ("Accept", "*/*"),
-        ("Content-Type", "application/json"),
-        ("Referer", "https://y.qq.com/"),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Referer", "https://c.y.qq.com/"),
     ];
     let body = mobile_body(&text, 20);
     let mobile = transport::request_bytes(
@@ -380,17 +406,59 @@ pub(crate) fn parse_lyric(bytes: &[u8]) -> Result<Option<String>, MatchError> {
 mod tests {
     use super::*;
 
+    /// 真实网络诊断：遍历各歌词源搜《不凡2024》，打印歌词逐字情况。
+    /// `cargo test qq_live_probe -- --ignored --nocapture` 运行，不作为常规测试。
+    #[test]
+    #[ignore]
+    fn qq_live_probe() {
+        use crate::net::online::{Query, Source, search_lyrics};
+        let query = Query::new("不凡2024", "王铮亮");
+        for source in Source::LYRIC_ALL {
+            eprintln!("==== 源 {:?} ====", source);
+            match search_lyrics(source, &query) {
+                Ok(choices) => {
+                    if choices.is_empty() {
+                        eprintln!("  无候选");
+                        continue;
+                    }
+                    for choice in choices.iter().take(2) {
+                        let word_lines = choice.text.lines().filter(|l| l.contains('<')).count();
+                        eprintln!(
+                            "  {} - {} | 匹配 {}% | 歌词 {} 行 / 逐字 {} 行",
+                            choice.title,
+                            choice.artist,
+                            choice.score,
+                            choice.text.lines().count(),
+                            word_lines
+                        );
+                        for line in choice.text.lines().take(2) {
+                            eprintln!("    {line}");
+                        }
+                    }
+                }
+                Err(reason) => eprintln!("  失败：{reason}"),
+            }
+        }
+    }
+
     #[test]
     fn mobile_envelope_has_comm_and_full_params() {
         let text = mobile_body("稻香 周杰伦", 12);
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["comm"]["ct"], json!(11));
-        assert_eq!(value["comm"]["cv"], json!(1003006));
-        let request = &value["req_1"];
+        // 关键：匿名调用绝不能带 cv，否则 ct=11 与 cv 同发会触发空结果 / 2001 风控。
+        assert_eq!(value["comm"]["ct"], json!("11"));
+        assert!(value["comm"].get("cv").is_none(), "comm 不应带 cv");
+        assert_eq!(value["comm"]["v"], json!("20080508"));
+        let key = format!("{MOBILE_MODULE}.{MOBILE_METHOD}");
+        let request = &value[&key];
         assert_eq!(request["module"], json!(MOBILE_MODULE));
         assert_eq!(request["method"], json!(MOBILE_METHOD));
         assert_eq!(request["param"]["query"], json!("稻香 周杰伦"));
         assert_eq!(request["param"]["num_per_page"], json!(12));
+        assert!(
+            value.get("req_1").is_none(),
+            "请求节点应为完整别名而非 req_1"
+        );
     }
 
     #[test]

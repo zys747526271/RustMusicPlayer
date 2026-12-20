@@ -77,20 +77,24 @@ pub fn button(
             } else {
                 accent
             };
-            ui.painter().rect_filled(rect, 8.0, bg);
+            ui.painter().rect_filled(rect, theme::RADIUS, bg);
         }
         ButtonKind::Secondary => {
             ui.painter().rect_filled(
                 rect,
-                8.0,
+                theme::RADIUS,
                 if hovered { p.card_hover } else { p.card_active },
             );
-            ui.painter()
-                .rect_stroke(rect, 8.0, Stroke::new(1.0, p.divider), StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS,
+                Stroke::new(1.0, p.divider),
+                StrokeKind::Inside,
+            );
         }
         ButtonKind::Ghost => {
             if hovered {
-                ui.painter().rect_filled(rect, 8.0, p.card_hover);
+                ui.painter().rect_filled(rect, theme::RADIUS, p.card_hover);
             }
         }
     }
@@ -116,7 +120,7 @@ pub fn segmented(
     let height = 30.0;
     let total = item_width * items.len() as f32;
     let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
-    ui.painter().rect_filled(rect, 9.0, p.card);
+    ui.painter().rect_filled(rect, theme::RADIUS, p.card);
     let mut clicked = None;
     for (i, (icon, label)) in items.iter().enumerate() {
         let cell = Rect::from_min_size(
@@ -130,7 +134,7 @@ pub fn segmented(
         if active {
             ui.painter().rect_filled(
                 cell.shrink(3.0),
-                7.0,
+                theme::RADIUS,
                 if p.card_active == p.card {
                     theme::with_opacity(accent, 0.18)
                 } else {
@@ -139,7 +143,7 @@ pub fn segmented(
             );
         } else if response.hovered() {
             ui.painter()
-                .rect_filled(cell.shrink(3.0), 7.0, p.hover_wash());
+                .rect_filled(cell.shrink(3.0), theme::RADIUS, p.hover_wash());
         }
         let color = if active { accent } else { p.text_muted };
         let icon_size = 14.0;
@@ -297,7 +301,7 @@ pub fn card(ui: &mut egui::Ui, p: Palette, width: f32, add: impl FnOnce(&mut egu
     let inner = (width - 40.0).max(200.0);
     egui::Frame::new()
         .fill(p.card)
-        .corner_radius(12.0)
+        .corner_radius(theme::RADIUS)
         .stroke(Stroke::new(1.0, p.divider))
         .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {

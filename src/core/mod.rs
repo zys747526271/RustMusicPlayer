@@ -3,6 +3,8 @@
 //! 该层不依赖任何 UI / 网络代码，可独立测试与复用。
 
 pub(crate) mod cache;
+pub(crate) mod cache_layout;
+pub(crate) mod cache_store;
 pub(crate) mod config;
 pub(crate) mod greeting;
 pub(crate) mod heat;

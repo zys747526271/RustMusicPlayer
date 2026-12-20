@@ -229,8 +229,14 @@ impl AudioEngine {
         } else {
             0.0
         };
-        self.control
-            .publish(mode, preset, settings.enabled, &settings.gains, preamp);
+        self.control.publish(
+            mode,
+            preset,
+            settings.enabled,
+            settings.auto_gain,
+            &settings.gains,
+            preamp,
+        );
     }
 }
 

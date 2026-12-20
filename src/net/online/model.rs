@@ -32,15 +32,20 @@ impl Source {
         Source::Kuwo,
     ];
     /// 可提供歌词的来源，按自动匹配优先级排列。
+    ///
+    /// 逐字源优先：酷狗 KRC / QQ QRC 都能解出逐字时间轴，网易云只返回普通 LRC。
+    /// 逐字扫色依赖行内 `<mm:ss.mmm>`，因此把逐字源排在网易云前面，避免普通 LRC 抢先命中。
     pub const LYRIC_ALL: [Source; 5] = [
-        Source::Netease,
         Source::Kugou,
         Source::QQMusic,
+        Source::Netease,
         Source::Kuwo,
         Source::Lrclib,
     ];
 
-    /// 匹配窗口标签对应的来源列表：0 = 曲目信息 / 封面，1 = 歌词。
+    /// 标签对应的来源列表（遗留接口：0 = 曲目信息，1 = 歌词）。
+    /// 匹配窗口已合并为单一来源列表 `ALL`，保留供测试与兼容使用。
+    #[allow(dead_code)]
     pub fn for_tab(tab: u8) -> &'static [Source] {
         if tab == 1 {
             &Self::LYRIC_ALL
@@ -98,10 +103,13 @@ impl Source {
     }
 
     /// 是否提供歌词。
+    ///
+    /// iTunes 搜索接口本身不返回歌词，但取歌词时会用候选标题 / 歌手经 lrclib 兜底，
+    /// 因此同样视为「可提供歌词」，让在线匹配窗口的 iTunes 候选也能预览到普通歌词。
     pub fn provides_lyrics(self) -> bool {
         matches!(
             self,
-            Self::Netease | Self::Kugou | Self::QQMusic | Self::Kuwo | Self::Lrclib
+            Self::Netease | Self::Kugou | Self::QQMusic | Self::Kuwo | Self::Lrclib | Self::ITunes
         )
     }
 }
@@ -913,7 +921,7 @@ mod tests {
         assert_eq!(Source::for_tab(1), &Source::LYRIC_ALL);
         assert!(Source::ALL.iter().all(|s| s.supports_info()));
         assert!(Source::LYRIC_ALL.iter().all(|s| s.provides_lyrics()));
-        assert!(Source::ITunes.supports_info() && !Source::ITunes.provides_lyrics());
+        assert!(Source::ITunes.supports_info() && Source::ITunes.provides_lyrics());
         assert!(!Source::Lrclib.supports_info() && Source::Lrclib.provides_lyrics());
         assert_eq!(Source::parse_stored("QQ音乐"), Some(Source::QQMusic));
         assert_eq!(Source::parse_stored("netease"), Some(Source::Netease));

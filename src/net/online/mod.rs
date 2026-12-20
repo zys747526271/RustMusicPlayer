@@ -4,7 +4,7 @@
 //! - `model`    纯模型：来源、查询词、候选、归一化与多维评分；
 //! - `providers` 各平台 HTTP 适配器（QQ / 网易云 / 酷狗 / 酷我 / iTunes / lrclib）；
 //! - `transport` 按来源拆分的最小间隔节流与 HTTP 错误分类（不锁死来源，限流可立即重试）；
-//! - `cache`    持久歌词缓存与人工搜索映射（`data/match_cache.toml`）；
+//! - `cache`    按曲目分文件的歌词命中与人工搜索映射（`<缓存根>/info/<曲目>/`）；
 //! - `engine`   自动匹配与匹配窗口查询的编排（可注入假 Provider 做单测）。
 //!
 //! 界面层只需要依赖本文件导出的简单函数与数据类型。
@@ -16,6 +16,7 @@ mod model;
 mod providers;
 mod transport;
 
+pub use cache::{LyricRecord, MappingRecord};
 pub use engine::{LyricChoice, Outcome, TrackInfo, Wants};
 pub use model::{Query, Source};
 
@@ -52,7 +53,8 @@ pub fn search_candidates(source: Source, query: &Query) -> Result<Vec<TrackInfo>
     engine::search_info(&providers::RealProviders, query, source)
 }
 
-/// 匹配窗口：指定来源的歌词候选。
+/// 匹配窗口：指定来源的歌词候选（独立歌词检索；界面已统一走曲目信息一次搜索）。
+#[allow(dead_code)]
 pub fn search_lyrics(source: Source, query: &Query) -> Result<Vec<LyricChoice>, String> {
     engine::search_lyrics(&providers::RealProviders, query, source)
 }
@@ -80,14 +82,16 @@ pub fn remember_lyric(
     cache::global().put_lyric(query, source, title, artist, album, score, text);
 }
 
-/// 标记纯音乐：之后自动匹配直接跳过。
-pub fn mark_pure_music(query: &Query) {
-    cache::global().mark_pure_music(query);
+/// 读某曲在某来源的歌词命中（统一缓存服务层入口）。
+#[allow(dead_code)]
+pub fn cached_lyric(query: &Query, source: Source) -> Option<LyricRecord> {
+    cache::global().lyric(query, source)
 }
 
-/// 清除当前曲目的人工映射记忆。
-pub fn forget(query: &Query) {
-    cache::global().forget(query);
+/// 读某曲的人工映射（统一缓存服务层入口）。
+#[allow(dead_code)]
+pub fn cached_mapping(query: &Query) -> Option<MappingRecord> {
+    cache::global().mapping(query)
 }
 
 /// 缓存统计：(歌词条数, 人工映射条数)。

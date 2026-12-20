@@ -52,7 +52,8 @@ impl MusicApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // 曲库管理三件套（文件夹 / 导入 / 重扫）只在音乐库页出现；
                 // 最近播放 / 我的喜欢 / 自建歌单等集合页不显示这些整库级操作。
-                let show_library_tools = self.collection == Collection::All && self.detail.is_none();
+                let show_library_tools =
+                    self.collection == Collection::All && self.detail.is_none();
                 if show_library_tools {
                     if widgets::icon_button(
                         ui,

@@ -428,6 +428,36 @@ pub(crate) struct MatchItem {
 }
 
 impl MatchItem {
+    /// 转成落盘缓存记录（封面字节不入库，URL 保留，下次按需重下）。
+    pub(crate) fn to_cached(&self) -> crate::media::search_cache::CachedItem {
+        crate::media::search_cache::CachedItem {
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            source: self.source.id().to_string(),
+            cover_url: self.cover_url.clone(),
+            text: self.text.clone(),
+            word_lyric: self.word_lyric,
+            score: self.score,
+        }
+    }
+
+    /// 从落盘缓存记录恢复为候选（来源 id 无法识别时跳过该条）。
+    pub(crate) fn from_cached(item: crate::media::search_cache::CachedItem) -> Option<Self> {
+        let source = online::Source::parse_stored(&item.source)?;
+        Some(Self {
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            source,
+            cover_url: item.cover_url,
+            text: item.text,
+            word_lyric: item.word_lyric,
+            cover: None,
+            score: item.score,
+        })
+    }
+
     pub(crate) fn from_info(info: online::TrackInfo) -> Self {
         Self {
             title: info.title,
@@ -435,25 +465,10 @@ impl MatchItem {
             album: info.album,
             source: info.source,
             cover_url: info.cover_url,
-            text: String::new(),
-            word_lyric: false,
+            text: info.text,
+            word_lyric: info.word_lyric,
             cover: None,
             score: info.score,
-        }
-    }
-
-    pub(crate) fn from_lyric(choice: online::LyricChoice) -> Self {
-        let word_lyric = crate::lyrics::has_word_timeline(&choice.text);
-        Self {
-            title: choice.title,
-            artist: choice.artist,
-            album: choice.album,
-            source: choice.source,
-            cover_url: String::new(),
-            text: choice.text,
-            word_lyric,
-            cover: None,
-            score: choice.score,
         }
     }
 
@@ -484,7 +499,6 @@ impl MatchItem {
 
 /// 单个源按需搜索完成的结果
 pub(crate) struct MatchFetchDone {
-    pub(crate) tab: u8,
     pub(crate) source: usize,
     pub(crate) result: Result<Vec<MatchItem>, String>,
 }
@@ -504,31 +518,20 @@ pub(crate) struct CoverApplyDone {
     pub(crate) result: Result<Vec<u8>, String>,
 }
 
-/// 匹配确认 / 整库匹配后的内嵌写入移到后台：MP3 写 ID3v2 会整文件重写，
-/// 留在 UI 线程会让界面卡住。结果只需回报日志，外置 sidecar 已同步写好。
-pub(crate) struct EmbedApplyDone {
-    pub(crate) path: PathBuf,
-    pub(crate) result: Result<crate::embed::EmbedReport, String>,
-}
-
 /// 在线匹配独立窗口状态。
 /// 按需搜索：打开窗口不发起请求，用户点到某个源才搜索该源并缓存；
 /// 切回已搜索过的源只读缓存，不再请求。
 pub(crate) struct MatchPicker {
     /// 目标曲目在 tracks 中的下标
     pub(crate) index: usize,
-    /// 当前标签：0 = 曲目信息 / 封面，1 = 歌词
-    pub(crate) tab: u8,
-    /// 当前源下标（索引对应标签的源列表）
+    /// 当前源下标（索引对应 `Source::ALL`）
     pub(crate) source: usize,
-    /// 每个标签各自记住上次选择的源，切换标签时回到该源但不自动请求
-    pub(crate) tab_sources: [usize; 2],
-    /// 各源缓存：(tab, source) -> 候选列表。搜索成功后写入，切源直接读取。
-    pub(crate) cache: HashMap<(u8, usize), Vec<MatchItem>>,
+    /// 各源缓存：source -> 候选列表（含歌词）。搜索成功后写入，切源直接读取。
+    pub(crate) cache: HashMap<usize, Vec<MatchItem>>,
     /// 仍在搜索中的源集合（用于状态提示，切到未完成的源显示"搜索中"）
-    pub(crate) pending: BTreeSet<(u8, usize)>,
+    pub(crate) pending: BTreeSet<usize>,
     /// 该来源是否有过结果（含空结果）。false 表示从未搜索过，需要按需拉取。
-    pub(crate) searched: BTreeSet<(u8, usize)>,
+    pub(crate) searched: BTreeSet<usize>,
     /// 当前展示的候选与选中项（从缓存派生）
     pub(crate) items: Vec<MatchItem>,
     pub(crate) selected: usize,
@@ -549,37 +552,11 @@ pub(crate) struct MatchPicker {
 }
 
 impl MatchPicker {
-    /// 切换标签：只换视图并恢复该标签上次选择的来源，**不发起任何请求**。
-    pub(crate) fn select_tab(&mut self, tab: u8) {
-        if tab >= 2 || self.tab == tab {
-            return;
-        }
-        let source = self.tab_sources[tab as usize];
-        let key = (tab, source);
-        self.tab = tab;
-        self.source = source;
-        self.selected = 0;
-        self.items = self.cache.get(&key).cloned().unwrap_or_default();
-        self.status = if self.pending.contains(&key) {
-            "该来源搜索中…".to_string()
-        } else if let Some(items) = self.cache.get(&key) {
-            if items.is_empty() {
-                "该来源没有匹配结果".to_string()
-            } else {
-                format!("找到 {} 条候选", items.len())
-            }
-        } else {
-            "点击来源开始搜索".to_string()
-        };
-    }
-
     pub(crate) fn new(index: usize) -> Self {
         let (tx, rx) = channel();
         Self {
             index,
-            tab: 0,
             source: 0,
-            tab_sources: [0, 0],
             cache: HashMap::new(),
             pending: BTreeSet::new(),
             searched: BTreeSet::new(),
@@ -603,21 +580,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matching_tab_switch_never_triggers_search() {
-        let mut picker = MatchPicker::new(0);
-        picker.status = "选择来源后开始搜索".to_string();
-        picker.select_tab(1);
-        assert_eq!(picker.tab, 1);
-        assert!(picker.pending.is_empty(), "切标签不应发起请求");
-        assert!(picker.searched.is_empty(), "切标签不应把来源标记为已搜索");
-        assert!(picker.items.is_empty());
-        assert_eq!(picker.status, "点击来源开始搜索");
-        // 记住每个标签各自的来源，但同样不自动请求
-        picker.tab_sources[1] = 3;
-        picker.select_tab(0);
-        picker.select_tab(1);
-        assert_eq!(picker.source, 3);
+    fn match_picker_starts_without_any_search() {
+        let picker = MatchPicker::new(0);
+        // 开窗不预取任何源：全部靠用户点击触发。
         assert!(picker.pending.is_empty());
+        assert!(picker.searched.is_empty());
+        assert!(picker.cache.is_empty());
+        assert!(picker.items.is_empty());
+        assert_eq!(picker.source, 0);
     }
 
     #[test]

@@ -7,14 +7,17 @@
 use crate::fonts;
 use eframe::egui::{self, Color32, FontId, Rect, Stroke, pos2};
 
-/// 内容卡片圆角（现代但不夸张）
-pub const RADIUS_CARD: f32 = 14.0;
-/// 普通控件圆角
-pub const RADIUS_CTRL: f32 = 10.0;
-/// 小标签 / 图标底色圆角
-pub const RADIUS_SM: f32 = 8.0;
-/// 播放条圆角
-pub const RADIUS_BAR: f32 = 18.0;
+/// 全局统一圆角：卡片、播放栏、预选框、搜索框、菜单、控件底色共用同一弧度。
+/// 窗口圆角也以此为准（egui 绘制层精确匹配；系统 DWM 层只能取预设档，见 wnd.rs）。
+pub const RADIUS: f32 = 16.0;
+/// 内容卡片圆角（统一到 RADIUS）
+pub const RADIUS_CARD: f32 = RADIUS;
+/// 普通控件圆角（统一到 RADIUS）
+pub const RADIUS_CTRL: f32 = RADIUS;
+/// 小标签 / 图标底色圆角（统一到 RADIUS）
+pub const RADIUS_SM: f32 = RADIUS;
+/// 播放条圆角（统一到 RADIUS）
+pub const RADIUS_BAR: f32 = RADIUS;
 
 /// 强调色方案（UI-008）。索引与配置中的字符串一一对应。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,8 +322,8 @@ pub fn apply_global_style(ctx: &egui::Context, accent: AccentTheme, p: Palette) 
     visuals.selection.stroke = Stroke::new(1.0, a);
     visuals.warn_fg_color = Color32::from_rgb(255, 178, 92);
     visuals.error_fg_color = Color32::from_rgb(240, 90, 105);
-    visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD as u8);
-    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_CTRL as u8);
+    visuals.window_corner_radius = egui::CornerRadius::same(RADIUS as u8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS as u8);
 
     let widget = |bg: Color32, fg: Color32, radius: u8| egui::style::WidgetVisuals {
         bg_fill: bg,
@@ -330,11 +333,11 @@ pub fn apply_global_style(ctx: &egui::Context, accent: AccentTheme, p: Palette) 
         fg_stroke: Stroke::new(1.0, fg),
         expansion: 0.0,
     };
-    visuals.widgets.noninteractive = widget(p.card, p.text_muted, 8);
-    visuals.widgets.inactive = widget(p.card, p.text, 8);
-    visuals.widgets.hovered = widget(p.card_hover, p.text, 8);
-    visuals.widgets.active = widget(p.card_active, a, 8);
-    visuals.widgets.open = widget(p.card_active, p.text, 8);
+    visuals.widgets.noninteractive = widget(p.card, p.text_muted, RADIUS as u8);
+    visuals.widgets.inactive = widget(p.card, p.text, RADIUS as u8);
+    visuals.widgets.hovered = widget(p.card_hover, p.text, RADIUS as u8);
+    visuals.widgets.active = widget(p.card_active, a, RADIUS as u8);
+    visuals.widgets.open = widget(p.card_active, p.text, RADIUS as u8);
 
     let theme = if p.dark {
         egui::Theme::Dark

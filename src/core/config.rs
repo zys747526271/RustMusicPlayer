@@ -1,5 +1,6 @@
 use crate::paths;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,9 +50,13 @@ pub struct Config {
     /// 是否允许联网匹配（封面 / 歌词 / 专辑信息）
     #[serde(default = "default_true")]
     pub online: bool,
-    /// 排序规则：`title:asc`
+    /// 排序规则：`title:asc`（音乐库的排序，兼容旧配置）
     #[serde(default = "default_sort")]
     pub sort: String,
+    /// 各集合的排序偏好：key = 集合 key（all/recent/liked/playlist:N），value = `Sort::encode()`。
+    /// 独立落盘，避免"只有音乐库排序重启保持、其它集合排序重启即丢"。
+    #[serde(default)]
+    pub sorts: BTreeMap<String, String>,
     /// 随机模式下手动点播的行为：insert / reshuffle / next
     #[serde(default = "default_shuffle_insert")]
     pub shuffle_insert: String,
@@ -257,6 +262,7 @@ impl Default for Config {
             last_queue: Vec::new(),
             online: true,
             sort: default_sort(),
+            sorts: BTreeMap::new(),
             shuffle_insert: default_shuffle_insert(),
             shuffle_true_random: false,
             fade_playback: true,
@@ -456,6 +462,12 @@ mode = "one"
         cfg.last_scope = "playlist:2".to_string();
         cfg.last_queue = vec!["a.flac".to_string(), "b.flac".to_string()];
         cfg.sort = "artist:desc".to_string();
+        cfg.sorts
+            .insert("all".to_string(), "artist:desc".to_string());
+        cfg.sorts
+            .insert("liked".to_string(), "title:asc".to_string());
+        cfg.sorts
+            .insert("playlist:2".to_string(), "artist:asc".to_string());
         cfg.eq_enabled = true;
         cfg.eq_gains[3] = 4.5;
         cfg.lyric_base_color = "#8a8f9c".to_string();
@@ -483,6 +495,18 @@ mode = "one"
         assert_eq!(loaded.last_scope, "playlist:2");
         assert_eq!(loaded.last_queue, vec!["a.flac", "b.flac"]);
         assert_eq!(loaded.sort, "artist:desc");
+        assert_eq!(
+            loaded.sorts.get("all").map(String::as_str),
+            Some("artist:desc")
+        );
+        assert_eq!(
+            loaded.sorts.get("liked").map(String::as_str),
+            Some("title:asc")
+        );
+        assert_eq!(
+            loaded.sorts.get("playlist:2").map(String::as_str),
+            Some("artist:asc")
+        );
         assert!(loaded.eq_enabled);
         assert_eq!(loaded.eq_gains[3], 4.5);
         assert_eq!(loaded.music_dir, cfg.music_dir);

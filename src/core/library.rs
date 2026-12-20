@@ -210,15 +210,10 @@ fn read_track(path: &Path) -> Option<Track> {
     // 歌词优先级：解析缓存 > 应用内存储 > 内嵌标签 > 同名 .lrc / .krc / .qrc。
     // 解析结果按「音频 + 所有 sidecar」指纹缓存，重复启动不再逐首解码歌词；
     // KRC / QRC 先转成增强 LRC，逐字信息就能被现有解析器直接消费。
-    let cache_key = artifacts::key(path);
-    let cache_root = crate::cache::root();
-    let fingerprint = crate::cache::lyric_source_fingerprint(path);
-    // QQ 音乐式语义命名：`歌手 - 歌名 - 时长秒 - 歌名_qm.json`。
     let secs = duration.as_secs().min(u32::MAX as u64) as u32;
-    let cache_name = crate::cache::lyric_cache_name(&artist, &title, secs, &cache_key);
-    // 先读语义名，未命中再回落历史 hash 名（兼容旧缓存，避免升级后全量重解析）。
-    let lyric_lines = crate::cache::read_lyric_cache_named(&cache_root, &cache_name, &fingerprint)
-        .or_else(|| crate::cache::read_lyric_cache(&cache_root, &cache_key, &fingerprint))
+    let duration_ms = secs.saturating_mul(1000);
+    // 统一缓存服务层：新布局 → 历史语义名 / 哈希名 → 音频与 sidecar 解析。
+    let lyric_lines = crate::cache_store::get_lyrics(path, &artist, &title, duration_ms)
         .unwrap_or_else(|| {
             let lines = artifacts::read_lyrics(path)
                 .or_else(|| embed::read_embedded_lyrics(path))
@@ -239,14 +234,7 @@ fn read_track(path: &Path) -> Option<Track> {
                 })
                 .map(|text| lyrics::parse_lrc(&text))
                 .unwrap_or_default();
-            if !lines.is_empty() {
-                crate::cache::write_lyric_cache_named(
-                    &cache_root,
-                    &cache_name,
-                    &fingerprint,
-                    &lines,
-                );
-            }
+            crate::cache_store::put_lyrics(path, &artist, &title, &album, duration_ms, &lines);
             lines
         });
 
@@ -707,7 +695,7 @@ pub fn import(sources: &[PathBuf], dest: &Path, mode: ImportMode) -> ImportRepor
 pub fn apply_overrides(tracks: &mut [Track], overrides: &BTreeMap<String, MetaOverride>) {
     for track in tracks.iter_mut() {
         // 新的覆盖来源：应用内 meta.toml
-        if let Some(meta) = artifacts::read_meta(&track.path) {
+        if let Some(meta) = crate::cache_store::get_info(&track.path) {
             if !meta.title.is_empty() {
                 track.title = meta.title.clone();
             }

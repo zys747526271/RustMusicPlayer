@@ -121,70 +121,81 @@ pub fn root() -> PathBuf {
 
 // ---------------------------------------------------------------- 缓存分类
 
-/// 缓存分类
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 缓存分类：与新功能目录一一对应，清理时明确删哪个文件夹。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CacheKind {
-    /// 过期最近播放（30 天未听 / 指向已删除文件）
-    StaleRecent,
-    /// 元数据覆盖（artwork/meta.toml + library.toml 的 overrides）
-    Metadata,
-    /// 封面图缓存（历史 artwork + 派生三档）
-    CoverArt,
-    /// 歌词缓存（匹配 .lrc / match_cache + 解析后的逐字时间轴）
-    MatchedLyrics,
-    /// 无效数据（死链、孤儿 artwork 目录）
-    InvalidData,
-    /// 每日推荐结果快照
-    Recommend,
-    /// 随机播放权重快照（每 10 首重算）
+    /// 歌曲信息 + 匹配记忆：`info/`
+    Info,
+    /// 歌词原件与解析轴：`lyrics/`
+    Lyrics,
+    /// 专辑图与取色：`artwork/`
+    Artwork,
+    /// 搜索候选：`search/`
+    Search,
+    /// 推荐卡：`recom/`
+    Recom,
+    /// 热度 / 排行 / 每曲因子：`ranking/`
+    Ranking,
+    /// 统计报表：`stats/`
+    Stats,
+    /// 随机权重：`shuffle.json`
     ShuffleWeights,
 }
 
 impl CacheKind {
-    pub const ALL: [CacheKind; 7] = [
-        Self::StaleRecent,
-        Self::Metadata,
-        Self::CoverArt,
-        Self::MatchedLyrics,
-        Self::InvalidData,
-        Self::Recommend,
+    pub const ALL: [CacheKind; 8] = [
+        Self::Info,
+        Self::Lyrics,
+        Self::Artwork,
+        Self::Search,
+        Self::Recom,
+        Self::Ranking,
+        Self::Stats,
         Self::ShuffleWeights,
     ];
 
-    /// 是否属于磁盘占用（可 LRU 淘汰）。过期最近 / 无效数据只是资料条目。
     pub fn on_disk(self) -> bool {
-        matches!(
-            self,
-            Self::Metadata
-                | Self::CoverArt
-                | Self::MatchedLyrics
-                | Self::Recommend
-                | Self::ShuffleWeights
-        )
+        true
     }
 
     /// 面向用户的分类名
     pub fn label(self) -> &'static str {
         match self {
-            Self::StaleRecent => "过期最近播放",
-            Self::Metadata => "元数据覆盖",
-            Self::CoverArt => "封面图缓存",
-            Self::MatchedLyrics => "歌词缓存",
-            Self::InvalidData => "无效数据",
-            Self::Recommend => "每日推荐缓存",
+            Self::Info => "歌曲信息与匹配记忆",
+            Self::Lyrics => "歌词缓存",
+            Self::Artwork => "专辑图缓存",
+            Self::Search => "搜索候选缓存",
+            Self::Recom => "推荐缓存",
+            Self::Ranking => "热度排行缓存",
+            Self::Stats => "统计报表缓存",
             Self::ShuffleWeights => "随机权重缓存",
+        }
+    }
+
+    /// 对应物理目录（相对缓存根）
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Info => "info/",
+            Self::Lyrics => "lyrics/",
+            Self::Artwork => "artwork/",
+            Self::Search => "search/",
+            Self::Recom => "recom/",
+            Self::Ranking => "ranking/",
+            Self::Stats => "stats/",
+            Self::ShuffleWeights => "shuffle.json",
         }
     }
 
     /// 这类缓存的内容说明
     pub fn description(self) -> &'static str {
         match self {
-            Self::StaleRecent => "30 天前的播放记录，以及指向已删除歌曲的条目",
-            Self::Metadata => "在线匹配写下的标题 / 歌手 / 专辑覆盖（不改原音乐文件）",
-            Self::CoverArt => "封面图缓存：60 / 240 / 640 三档 + 历史 artwork 图片",
-            Self::MatchedLyrics => "匹配下载的 .lrc、搜索映射，以及解析后的逐字歌词时间轴",
-            Self::InvalidData => "已失效的链接曲目与没有对应歌曲的孤儿缓存目录",
-            Self::Recommend => "每日推荐 / 猜你喜欢的结果快照，同一自然日不重算",
+            Self::Info => "匹配得到的歌曲信息、逐曲目命中记录与人工映射",
+            Self::Lyrics => "带项目文件头的歌词原件与解析后的逐字时间轴",
+            Self::Artwork => "原始封面、60/240/640 三档缩略与取色快照",
+            Self::Search => "各来源的在线搜索候选，切源 / 重开不重复联网",
+            Self::Recom => "每日 / 猜你喜欢 / 大家都在听 / 新歌推荐，一卡一文件",
+            Self::Ranking => "口味画像、全局热度排序与每首歌的派生因子",
+            Self::Stats => "概览 / 歌曲 / 歌手 / 专辑 / 歌单，一维度一文件",
             Self::ShuffleWeights => "随机播放的加权跳转表，每播 10 首才重算一次",
         }
     }
@@ -192,25 +203,118 @@ impl CacheKind {
     /// 清理影响，逐类明示
     pub fn impact(self) -> &'static str {
         match self {
-            Self::StaleRecent => "最近播放列表变短；曲库、歌单不受影响",
-            Self::Metadata => "曲目信息回到音频文件内嵌标签；封面与歌词保留",
-            Self::CoverArt => "下次显示封面需重新解码，曲库不受影响",
-            Self::MatchedLyrics => "歌词需重新解析 / 下载；已嵌入文件的歌词保留",
-            Self::InvalidData => "仅清理死链与孤儿目录，不影响有效曲目",
-            Self::Recommend => "下次打开首页重算一次推荐，内容不变",
+            Self::Info => "曲目信息回到内嵌标签；下次需重新匹配",
+            Self::Lyrics => "下次播放需重新读取 / 下载歌词",
+            Self::Artwork => "下次显示封面需重新下载，曲库不受影响",
+            Self::Search => "下次打开匹配窗口需重新搜索",
+            Self::Recom => "下次打开首页重算四张推荐卡",
+            Self::Ranking => "下次推荐重算热度，原始数据仍在 library.toml",
+            Self::Stats => "下次打开统计页重算报表，原始数据仍在 library.toml",
             Self::ShuffleWeights => "下次随机切曲重算权重表，播放习惯不变",
         }
     }
 }
 
 /// 单类缓存占用
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CacheUsage {
     pub kind: CacheKind,
     /// 命中文件 / 条目数
     pub files: usize,
     /// 占用字节数（磁盘文件；纯资料条目按 0 计）
     pub bytes: u64,
+}
+
+/// 缓存明细快照：一次完整磁盘扫描的结果。
+///
+/// 缓存页是 egui 立即模式界面，每帧都会重绘；若每帧都递归扫描磁盘，
+/// 在缓存目录文件多时会导致 CPU 飙升、帧率下降。此快照把"扫描结果"落地：
+/// 进入页面时计算一次并落盘，停留期间读内存，点刷新重算，离开页面销毁。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CacheDetailSnapshot {
+    /// 各类缓存占用
+    pub rows: Vec<CacheUsage>,
+    /// 磁盘类缓存总字节
+    pub total_bytes: u64,
+    /// 派生缓存根总字节
+    pub derived_bytes: u64,
+    /// 计算时间戳（Unix 秒），仅供展示"更新于"
+    pub computed_at: i64,
+}
+
+/// 缓存明细临时快照路径（退出缓存页即删除，不长期占用磁盘）。
+pub fn cache_detail_path() -> PathBuf {
+    crate::paths::data_dir().join("cache-detail.json")
+}
+
+/// 落盘缓存明细快照。
+pub fn write_cache_detail(snapshot: &CacheDetailSnapshot) {
+    write_cache_detail_to(&cache_detail_path(), snapshot);
+}
+
+/// 写快照到指定路径（便于测试隔离）。
+pub fn write_cache_detail_to(path: &Path, snapshot: &CacheDetailSnapshot) {
+    if let Ok(text) = serde_json::to_string(snapshot)
+        && let Err(reason) = crate::persist::write_atomic(path, &text)
+    {
+        tracing::warn!(error = %reason, "写入缓存明细快照失败");
+    }
+}
+
+/// 读缓存明细快照；缺失、损坏或过期（>5 分钟，通常是上次异常退出残留）返回 None。
+pub fn read_cache_detail() -> Option<CacheDetailSnapshot> {
+    read_cache_detail_from(&cache_detail_path())
+}
+
+/// 从指定路径读快照（便于测试隔离）；过期阈值 300 秒。
+pub fn read_cache_detail_from(path: &Path) -> Option<CacheDetailSnapshot> {
+    let text = crate::persist::read_text(path)?;
+    let snapshot: CacheDetailSnapshot = serde_json::from_str(&text).ok()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    if now.saturating_sub(snapshot.computed_at) > 300 {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// 销毁缓存明细快照（离开缓存页时调用）。
+pub fn remove_cache_detail() {
+    let path = cache_detail_path();
+    if path.exists() && std::fs::remove_file(&path).is_ok() {
+        tracing::debug!("缓存明细快照已销毁");
+    }
+}
+
+/// 一次性扫描全部缓存占用，返回完整快照（供进入缓存页时计算一次）。
+///
+/// 这是原来每帧在 `section_cache` 里执行的扫描逻辑，现集中到此，
+/// 由 UI 层按需调用（进入页面 / 点刷新），避免每帧递归磁盘。
+pub fn compute_cache_detail(
+    artwork_dir: &Path,
+    match_cache: &Path,
+    derived: &Path,
+    extra: CacheDetailExtra,
+) -> CacheDetailSnapshot {
+    let rows = merge_usage(&[scan_disk(artwork_dir, match_cache), scan_derived(derived)]);
+    let total_bytes = rows
+        .iter()
+        .filter(|row| row.kind.on_disk())
+        .map(|row| row.bytes)
+        .sum();
+    CacheDetailSnapshot {
+        rows,
+        total_bytes,
+        derived_bytes: derived_bytes(derived),
+        computed_at: extra.now,
+    }
+}
+
+/// 扫描时间（由 App 层提供，避免缓存层依赖 Store）。
+pub struct CacheDetailExtra {
+    pub now: i64,
 }
 
 /// 递归统计目录里符合谓词的文件数与字节数。
@@ -266,59 +370,67 @@ fn is_json(path: &Path) -> bool {
 fn file_usage(path: PathBuf) -> CacheUsage {
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     CacheUsage {
-        kind: CacheKind::Recommend, // 由调用方覆盖 kind
+        kind: CacheKind::Info, // 由调用方覆盖 kind
         files: usize::from(bytes > 0),
         bytes,
     }
 }
 
-/// 扫描磁盘缓存：历史 `data/artwork` + 匹配缓存。
-/// 传入统一缓存根（`data/artwork`）与匹配缓存文件（`data/match_cache.toml`）。
+fn is_info_file(path: &Path) -> bool {
+    is_json(path) || is_meta(path)
+}
+
+fn is_lyric_file(path: &Path) -> bool {
+    is_json(path) || is_lyric(path)
+}
+
+fn is_artwork_file(path: &Path) -> bool {
+    is_cover(path) || is_json(path)
+}
+
+fn usage(kind: CacheKind, dir: &Path, accept: &impl Fn(&Path) -> bool) -> CacheUsage {
+    let (files, bytes) = measure_files(dir, accept);
+    CacheUsage { kind, files, bytes }
+}
+
+/// 扫描历史 `data/artwork` + 旧匹配缓存，归入新分类（只读兼容）。
 pub fn scan_disk(artwork_dir: &Path, match_cache: &Path) -> Vec<CacheUsage> {
-    let (cover_files, cover_bytes) = measure_files(artwork_dir, &is_cover);
-    let (lyric_files, lyric_bytes) = measure_files(artwork_dir, &is_lyric);
-    let (meta_files, meta_bytes) = measure_files(artwork_dir, &is_meta);
-    let match_bytes = std::fs::metadata(match_cache).map(|m| m.len()).unwrap_or(0);
-    let match_files = if match_bytes > 0 { 1 } else { 0 };
+    let (match_bytes, match_files) = match std::fs::metadata(match_cache) {
+        Ok(meta) => (meta.len(), 1),
+        Err(_) => (0, 0),
+    };
+    let mut info = usage(CacheKind::Info, artwork_dir, &is_info_file);
+    info.files += match_files;
+    info.bytes += match_bytes;
     vec![
-        CacheUsage {
-            kind: CacheKind::CoverArt,
-            files: cover_files,
-            bytes: cover_bytes,
-        },
-        CacheUsage {
-            kind: CacheKind::MatchedLyrics,
-            files: lyric_files + match_files,
-            bytes: lyric_bytes + match_bytes,
-        },
-        CacheUsage {
-            kind: CacheKind::Metadata,
-            files: meta_files,
-            bytes: meta_bytes,
-        },
+        info,
+        usage(CacheKind::Lyrics, artwork_dir, &is_lyric),
+        usage(CacheKind::Artwork, artwork_dir, &is_cover),
     ]
 }
 
-/// 扫描派生缓存目录（三档封面 / 歌词解析 / 推荐 / 权重）。
+/// 扫描新功能目录 + 历史派生缓存，归入新分类。
 pub fn scan_derived(derived: &Path) -> Vec<CacheUsage> {
-    let (cover_files, cover_bytes) = measure_files(&derived.join("covers"), &is_cover);
-    let (lyric_files, lyric_bytes) = measure_files(&derived.join("lyrics"), &is_json);
-    let mut recommend = file_usage(recommend_path(derived));
-    recommend.kind = CacheKind::Recommend;
-    let mut shuffle = file_usage(shuffle_path(derived));
+    let root = derived;
+    let mut recom = usage(CacheKind::Recom, &root.join("recom"), &is_json);
+    let legacy_recommend = file_usage(recommend_path(root));
+    recom.files += legacy_recommend.files;
+    recom.bytes += legacy_recommend.bytes;
+    let mut artwork = usage(CacheKind::Artwork, &root.join("artwork"), &is_artwork_file);
+    let legacy_covers = usage(CacheKind::Artwork, &root.join("covers"), &is_cover);
+    artwork.files += legacy_covers.files;
+    artwork.bytes += legacy_covers.bytes;
+    let lyrics = usage(CacheKind::Lyrics, &root.join("lyrics"), &is_lyric_file);
+    let mut shuffle = file_usage(crate::cache_layout::shuffle_path(root));
     shuffle.kind = CacheKind::ShuffleWeights;
     vec![
-        CacheUsage {
-            kind: CacheKind::CoverArt,
-            files: cover_files,
-            bytes: cover_bytes,
-        },
-        CacheUsage {
-            kind: CacheKind::MatchedLyrics,
-            files: lyric_files,
-            bytes: lyric_bytes,
-        },
-        recommend,
+        usage(CacheKind::Info, &root.join("info"), &is_info_file),
+        lyrics,
+        artwork,
+        usage(CacheKind::Search, &root.join("search"), &is_json),
+        recom,
+        usage(CacheKind::Ranking, &root.join("ranking"), &is_json),
+        usage(CacheKind::Stats, &root.join("stats"), &is_json),
         shuffle,
     ]
 }
@@ -365,35 +477,79 @@ pub fn remove_files<F: Fn(&Path) -> bool>(dir: &Path, accept: &F) -> (usize, u64
     (removed, reclaimed)
 }
 
-/// 清理封面图缓存（历史 + 派生三档）。
-pub fn clean_cover_art(artwork_dir: &Path, derived: &Path) -> (usize, u64) {
-    let a = remove_files(artwork_dir, &is_cover);
-    let b = remove_files(&derived.join("covers"), &is_cover);
-    (a.0 + b.0, a.1 + b.1)
-}
-
-/// 清理歌词缓存（历史 .lrc / 匹配文本 + 派生解析缓存）。
-pub fn clean_matched_lyrics(
-    artwork_dir: &Path,
-    match_cache: &Path,
+/// 按新功能分类清理，同时兼容历史路径；返回（删除数，回收字节）。
+pub fn clean_by_kind(
+    kind: CacheKind,
     derived: &Path,
+    legacy_artwork: &Path,
+    legacy_match_cache: &Path,
 ) -> (usize, u64) {
-    let (mut n, mut b) = remove_files(artwork_dir, &is_lyric);
-    let parsed = remove_files(&derived.join("lyrics"), &is_json);
-    n += parsed.0;
-    b += parsed.1;
-    if let Ok(len) = std::fs::metadata(match_cache).map(|m| m.len())
-        && std::fs::remove_file(match_cache).is_ok()
-    {
-        n += 1;
-        b += len;
+    let all = &|_: &Path| true;
+    let mut total = (0usize, 0u64);
+    let mut add = |item: (usize, u64)| {
+        total.0 += item.0;
+        total.1 += item.1;
+    };
+    match kind {
+        CacheKind::Info => {
+            add(remove_files(&derived.join("info"), all));
+            add(remove_files(legacy_artwork, &is_meta));
+            add(clean_snapshot(legacy_match_cache));
+        }
+        CacheKind::Lyrics => {
+            add(remove_files(&derived.join("lyrics"), all));
+            add(remove_files(legacy_artwork, &is_lyric));
+        }
+        CacheKind::Artwork => {
+            add(remove_files(&derived.join("artwork"), all));
+            add(remove_files(&derived.join("covers"), all));
+            add(remove_files(legacy_artwork, &is_cover));
+        }
+        CacheKind::Search => add(remove_files(&derived.join("search"), all)),
+        CacheKind::Recom => {
+            add(remove_files(&derived.join("recom"), all));
+            add(clean_snapshot(&recommend_path(derived)));
+        }
+        CacheKind::Ranking => add(remove_files(&derived.join("ranking"), all)),
+        CacheKind::Stats => add(remove_files(&derived.join("stats"), all)),
+        CacheKind::ShuffleWeights => {
+            add(clean_snapshot(&crate::cache_layout::shuffle_path(derived)))
+        }
     }
-    (n, b)
+    total
 }
 
-/// 清理元数据覆盖文件。
-pub fn clean_metadata_files(artwork_dir: &Path) -> (usize, u64) {
-    remove_files(artwork_dir, &is_meta)
+/// 一键清空：新布局全部清掉，历史路径也一并清理（用户资料保留）。
+pub fn clear_all_caches(
+    derived: &Path,
+    legacy_artwork: &Path,
+    legacy_match_cache: &Path,
+) -> (usize, u64) {
+    let mut total = clear_derived(derived);
+    for kind in CacheKind::ALL {
+        // 新布局已由 clear_derived 覆盖；这里只补历史路径。
+        if matches!(
+            kind,
+            CacheKind::Info | CacheKind::Lyrics | CacheKind::Artwork | CacheKind::Recom
+        ) {
+            let (n, b) = match kind {
+                CacheKind::Info => {
+                    let mut sum = remove_files(legacy_artwork, &is_meta);
+                    let extra = clean_snapshot(legacy_match_cache);
+                    sum.0 += extra.0;
+                    sum.1 += extra.1;
+                    sum
+                }
+                CacheKind::Lyrics => remove_files(legacy_artwork, &is_lyric),
+                CacheKind::Artwork => remove_files(legacy_artwork, &is_cover),
+                CacheKind::Recom => clean_snapshot(&recommend_path(derived)),
+                _ => (0, 0),
+            };
+            total.0 += n;
+            total.1 += b;
+        }
+    }
+    total
 }
 
 /// 清空一个派生快照文件，返回（删除数，回收字节）。
@@ -617,12 +773,26 @@ fn read_lyric_cache_at(path: &Path, fingerprint: &str) -> Option<Vec<LyricLine>>
     (file.fingerprint == fingerprint).then_some(file.lines)
 }
 
-/// 写语义化命名的歌词缓存（原子写）。
+/// 写语义化命名的歌词缓存（原子写）。历史写入口保留，便于诊断 / 迁移回退。
+#[allow(dead_code)]
 pub fn write_lyric_cache_named(root: &Path, name: &str, fingerprint: &str, lines: &[LyricLine]) {
     write_lyric_cache_at(&lyrics_cache_path_named(root, name), fingerprint, lines);
 }
 
+#[allow(dead_code)]
 fn write_lyric_cache_at(path: &Path, fingerprint: &str, lines: &[LyricLine]) {
+    write_parsed_at(path, fingerprint, lines);
+}
+
+/// 读新布局的解析歌词：`<缓存根>/lyrics/<曲目>/parsed.json`。
+pub fn read_parsed_at(path: &Path, fingerprint: &str) -> Option<Vec<LyricLine>> {
+    let text = crate::persist::read_text(path)?;
+    let file: LyricCacheFile = serde_json::from_str(&text).ok()?;
+    (file.fingerprint == fingerprint).then_some(file.lines)
+}
+
+/// 写新布局的解析歌词（原子写）。
+pub fn write_parsed_at(path: &Path, fingerprint: &str, lines: &[LyricLine]) {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
@@ -632,10 +802,10 @@ fn write_lyric_cache_at(path: &Path, fingerprint: &str, lines: &[LyricLine]) {
         fingerprint: fingerprint.to_string(),
         lines: lines.to_vec(),
     };
-    if let Ok(text) = serde_json::to_string(&file) {
-        if let Err(reason) = crate::persist::write_atomic(path, &text) {
-            tracing::warn!(error = %reason, "写入歌词解析缓存失败");
-        }
+    if let Ok(text) = serde_json::to_string(&file)
+        && let Err(reason) = crate::persist::write_atomic(path, &text)
+    {
+        tracing::warn!(error = %reason, "写入歌词解析缓存失败");
     }
 }
 
@@ -695,6 +865,111 @@ impl ShuffleSnapshot {
     }
 }
 
+// ---------------------------------------------------------------- 功能快照（一功能一文件）
+
+/// 曲库指纹：曲目 key 去重排序后做 FNV-1a，曲库增删即失效派生快照。
+pub fn library_fingerprint(keys: &[String]) -> String {
+    let mut unique: Vec<&String> = keys.iter().collect();
+    unique.sort();
+    unique.dedup();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for key in unique {
+        for byte in key.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 带自然日 + 曲库指纹的派生快照包装。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DatedSnapshot<T> {
+    pub computed_day: String,
+    pub library_fingerprint: String,
+    pub value: T,
+}
+
+impl<T> DatedSnapshot<T> {
+    pub fn valid(&self, today: &str, fingerprint: &str) -> bool {
+        self.computed_day == today && self.library_fingerprint == fingerprint
+    }
+}
+
+/// 推荐卡快照：按自然日 + 配方版本失效，一卡一文件互不影响。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CardSnapshot<T> {
+    pub day: String,
+    pub recipe_version: u32,
+    pub value: T,
+}
+
+impl<T> CardSnapshot<T> {
+    pub fn valid(&self, today: &str) -> bool {
+        self.day == today && self.recipe_version == RECOMMEND_RECIPE_VERSION
+    }
+}
+
+/// 「大家都在听」独立刷新状态，与三张卡的日期互不牵连。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AlsoListenCard {
+    pub tracks: Vec<String>,
+    pub day: String,
+    pub seed: u64,
+}
+
+/// 每首歌的派生因子（跨日 / 曲库变化失效）。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FactorSnapshot {
+    pub computed_day: String,
+    pub library_fingerprint: String,
+    pub count: u32,
+    pub listened: f32,
+    pub affinity: f32,
+    pub recency: f32,
+    pub heat_score: f32,
+}
+
+/// 写功能快照（原子写，自动建目录）。
+pub fn write_dated<T: serde::Serialize>(path: &Path, today: &str, fingerprint: &str, value: &T) {
+    let snapshot = DatedSnapshot {
+        computed_day: today.to_string(),
+        library_fingerprint: fingerprint.to_string(),
+        value,
+    };
+    write_snapshot(path, &snapshot);
+}
+
+/// 读功能快照；日期或曲库指纹不匹配返回 None。
+pub fn read_dated<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    today: &str,
+    fingerprint: &str,
+) -> Option<T> {
+    let snapshot = read_snapshot::<DatedSnapshot<T>>(path)?;
+    snapshot.valid(today, fingerprint).then_some(snapshot.value)
+}
+
+/// 写一张推荐卡。
+pub fn write_card<T: serde::Serialize>(path: &Path, today: &str, value: &T) {
+    write_snapshot(
+        path,
+        &CardSnapshot {
+            day: today.to_string(),
+            recipe_version: RECOMMEND_RECIPE_VERSION,
+            value,
+        },
+    );
+}
+
+/// 读一张推荐卡；日期或配方版本不匹配返回 None。
+pub fn read_card<T: serde::de::DeserializeOwned>(path: &Path, today: &str) -> Option<T> {
+    let snapshot = read_snapshot::<CardSnapshot<T>>(path)?;
+    snapshot.valid(today).then_some(snapshot.value)
+}
+
 /// 把字节数格式化为可读大小（1024 进制）。
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
@@ -751,7 +1026,10 @@ mod tests {
 
     #[test]
     fn kind_metadata_is_complete() {
-        assert_eq!(CacheKind::ALL.len(), 7);
+        assert_eq!(CacheKind::ALL.len(), 8);
+        for kind in CacheKind::ALL {
+            assert!(!kind.folder().is_empty());
+        }
         for kind in CacheKind::ALL {
             assert!(!kind.label().is_empty());
             assert!(!kind.description().is_empty());
@@ -780,22 +1058,13 @@ mod tests {
         let artwork = make_layout(&root);
         let match_cache = root.join("data").join("match_cache.toml");
         let usage = scan_disk(&artwork, &match_cache);
-        let cover = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::CoverArt)
-            .unwrap();
+        let cover = usage.iter().find(|u| u.kind == CacheKind::Artwork).unwrap();
         assert_eq!(cover.files, 2);
         assert_eq!(cover.bytes, 10 * 2);
-        let lyric = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::MatchedLyrics)
-            .unwrap();
-        assert_eq!(lyric.files, 3, "两份 .lrc + 一份匹配缓存");
-        let meta = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::Metadata)
-            .unwrap();
-        assert_eq!(meta.files, 2);
+        let lyric = usage.iter().find(|u| u.kind == CacheKind::Lyrics).unwrap();
+        assert_eq!(lyric.files, 2, "两份 .lrc");
+        let info = usage.iter().find(|u| u.kind == CacheKind::Info).unwrap();
+        assert_eq!(info.files, 3, "两份 meta.toml + 一份旧匹配缓存");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -811,20 +1080,11 @@ mod tests {
         std::fs::write(root.join("lyrics").join("a.json"), b"[]").unwrap();
         std::fs::write(recommend_path(&root), b"rec").unwrap();
         let usage = scan_derived(&root);
-        let cover = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::CoverArt)
-            .unwrap();
+        let cover = usage.iter().find(|u| u.kind == CacheKind::Artwork).unwrap();
         assert_eq!(cover.files, 3, "三档各一张");
-        let lyric = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::MatchedLyrics)
-            .unwrap();
+        let lyric = usage.iter().find(|u| u.kind == CacheKind::Lyrics).unwrap();
         assert_eq!(lyric.files, 1);
-        let rec = usage
-            .iter()
-            .find(|u| u.kind == CacheKind::Recommend)
-            .unwrap();
+        let rec = usage.iter().find(|u| u.kind == CacheKind::Recom).unwrap();
         assert_eq!(rec.files, 1);
         let shuffle = usage
             .iter()
@@ -837,20 +1097,17 @@ mod tests {
     #[test]
     fn merge_usage_sums_same_kind() {
         let a = vec![CacheUsage {
-            kind: CacheKind::CoverArt,
+            kind: CacheKind::Info,
             files: 2,
             bytes: 10,
         }];
         let b = vec![CacheUsage {
-            kind: CacheKind::CoverArt,
+            kind: CacheKind::Info,
             files: 3,
             bytes: 20,
         }];
         let merged = merge_usage(&[a, b]);
-        let cover = merged
-            .iter()
-            .find(|u| u.kind == CacheKind::CoverArt)
-            .unwrap();
+        let cover = merged.iter().find(|u| u.kind == CacheKind::Info).unwrap();
         assert_eq!((cover.files, cover.bytes), (5, 30));
         assert_eq!(merged.len(), CacheKind::ALL.len());
     }
@@ -975,14 +1232,14 @@ mod tests {
         let artwork = make_layout(&root);
         let match_cache = root.join("data").join("match_cache.toml");
         let derived = root.join("data").join("cache");
-        let (n, _) = clean_cover_art(&artwork, &derived);
+        let (n, _) = clean_by_kind(CacheKind::Artwork, &derived, &artwork, &match_cache);
         assert_eq!(n, 2);
-        assert_eq!(scan_disk(&artwork, &match_cache)[0].files, 0);
-        let (n, _) = clean_matched_lyrics(&artwork, &match_cache, &derived);
-        assert_eq!(n, 3);
+        assert_eq!(scan_disk(&artwork, &match_cache)[2].files, 0);
+        let (n, _) = clean_by_kind(CacheKind::Lyrics, &derived, &artwork, &match_cache);
+        assert_eq!(n, 2);
+        let (n, _) = clean_by_kind(CacheKind::Info, &derived, &artwork, &match_cache);
+        assert_eq!(n, 3, "两份 meta.toml + 一份旧匹配缓存");
         assert!(!match_cache.exists());
-        let (n, _) = clean_metadata_files(&artwork);
-        assert_eq!(n, 2);
         assert_eq!(prune_empty_dirs(&artwork), 3);
         assert!(!artwork.join("a").exists());
         assert!(!artwork.join("orphan").exists());
@@ -994,5 +1251,114 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(2048), "2.0 KB");
         assert_eq!(human_bytes(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn cache_detail_snapshot_roundtrip_and_expiry() {
+        let root = temp_root("detail_snapshot");
+        let path = root.join("cache-detail.json");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let snapshot = CacheDetailSnapshot {
+            rows: vec![CacheUsage {
+                kind: CacheKind::Info,
+                files: 3,
+                bytes: 1024,
+            }],
+            total_bytes: 1024,
+            derived_bytes: 2048,
+            computed_at: now,
+        };
+        write_cache_detail_to(&path, &snapshot);
+        let loaded = read_cache_detail_from(&path).expect("新鲜快照应可读");
+        assert_eq!(loaded.rows, snapshot.rows);
+        assert_eq!(loaded.total_bytes, 1024);
+        assert_eq!(loaded.derived_bytes, 2048);
+
+        // 过期快照（6 分钟前）应被拒绝
+        let stale = CacheDetailSnapshot {
+            computed_at: now - 360,
+            ..snapshot.clone()
+        };
+        write_cache_detail_to(&path, &stale);
+        assert!(read_cache_detail_from(&path).is_none(), "过期快照应失效");
+
+        // 损坏文件应返回 None
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(read_cache_detail_from(&path).is_none(), "损坏快照应失效");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_cache_detail_groups_by_feature_dirs() {
+        let root = temp_root("compute_detail");
+        let artwork = root.join("artwork");
+        let derived = root.join("cache");
+        let match_cache = root.join("match_cache.toml");
+        std::fs::create_dir_all(artwork.join("a")).unwrap();
+        std::fs::create_dir_all(derived.join("covers/60")).unwrap();
+        std::fs::create_dir_all(derived.join("recom")).unwrap();
+        std::fs::write(artwork.join("a/cover.jpg"), b"x").unwrap();
+        std::fs::write(derived.join("covers/60/k.jpg"), b"y").unwrap();
+        std::fs::write(derived.join("recom/daily.json"), b"[]").unwrap();
+        std::fs::write(&match_cache, b"m").unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let got = compute_cache_detail(&artwork, &match_cache, &derived, CacheDetailExtra { now });
+        let info = got.rows.iter().find(|r| r.kind == CacheKind::Info).unwrap();
+        assert_eq!(info.files, 1, "旧匹配缓存归入歌曲信息");
+        let cover = got
+            .rows
+            .iter()
+            .find(|r| r.kind == CacheKind::Artwork)
+            .unwrap();
+        assert_eq!(cover.files, 2, "历史 artwork + 派生三档各 1 张封面");
+        let recom = got
+            .rows
+            .iter()
+            .find(|r| r.kind == CacheKind::Recom)
+            .unwrap();
+        assert_eq!(recom.files, 1);
+        assert_eq!(got.computed_at, now);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_fingerprint_is_order_independent() {
+        let a = vec!["b".to_string(), "a".to_string()];
+        let b = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+        assert_eq!(library_fingerprint(&a), library_fingerprint(&b));
+        assert_ne!(
+            library_fingerprint(&a),
+            library_fingerprint(&["c".to_string()])
+        );
+    }
+
+    #[test]
+    fn dated_and_card_snapshots_expire_by_day_and_version() {
+        let root = temp_root("snapshots");
+        let dated = root.join("ranking").join("taste.json");
+        write_dated(&dated, "2026-12-19", "fp1", &vec![1, 2, 3]);
+        assert_eq!(
+            read_dated::<Vec<i32>>(&dated, "2026-12-19", "fp1"),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(read_dated::<Vec<i32>>(&dated, "2026-12-20", "fp1"), None);
+        assert_eq!(read_dated::<Vec<i32>>(&dated, "2026-12-19", "fp2"), None);
+
+        let card = root.join("recom").join("daily.json");
+        write_card(&card, "2026-12-19", &vec!["a".to_string()]);
+        assert_eq!(
+            read_card::<Vec<String>>(&card, "2026-12-19"),
+            Some(vec!["a".to_string()])
+        );
+        assert_eq!(read_card::<Vec<String>>(&card, "2026-12-20"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

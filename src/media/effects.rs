@@ -1254,11 +1254,16 @@ where
         match snap.mode {
             DSP_FX => {
                 // 预设或版本变化才重建；单纯退出再进入也 reset，杜绝残留。
-                self.fx.configure(snap.preset, self.sample_rate);
+                self.fx
+                    .configure(snap.preset, self.sample_rate, snap.agc_enabled);
             }
             DSP_EQ if snap.eq_enabled => {
-                self.eq
-                    .configure(&snap.eq_gains, snap.eq_preamp, snap.version);
+                self.eq.configure(
+                    &snap.eq_gains,
+                    snap.eq_preamp,
+                    snap.version,
+                    snap.agc_enabled,
+                );
             }
             _ => {} // Off：不处理，状态保持（下次进入会 reset）
         }
@@ -1340,7 +1345,7 @@ where
         // seek 后 DSP 历史无意义，重置状态。
         self.fx.reset();
         self.eq
-            .configure(&[0.0; 10], 0.0, self.last_version.wrapping_add(1));
+            .configure(&[0.0; 10], 0.0, self.last_version.wrapping_add(1), true);
         self.pending_right = None;
         self.inner.try_seek(pos)
     }
@@ -1357,7 +1362,7 @@ mod tests {
         let control = Arc::new(FxControl::new());
 
         fn render(control: &Arc<FxControl>, preset: u8, freq: f32) -> (f32, f32) {
-            control.publish(DSP_FX, preset, false, &[0.0; 10], 0.0);
+            control.publish(DSP_FX, preset, false, true, &[0.0; 10], 0.0);
             let src = rodio::source::SineWave::new(freq)
                 .take_duration(Duration::from_millis(300))
                 .amplify(0.05);
@@ -1385,7 +1390,7 @@ mod tests {
         );
 
         // 全景环绕应让左右输出不同（去相关生效）。
-        control.publish(DSP_FX, FX_SURROUND, false, &[0.0; 10], 0.0);
+        control.publish(DSP_FX, FX_SURROUND, false, true, &[0.0; 10], 0.0);
         let src = rodio::source::SineWave::new(1000.0)
             .take_duration(Duration::from_millis(300))
             .amplify(0.05);
@@ -1408,14 +1413,14 @@ mod tests {
     #[test]
     fn off_mode_is_transparent_bypass() {
         let control = Arc::new(FxControl::new());
-        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        control.publish(DSP_OFF, FX_OFF, false, true, &[0.0; 10], 0.0);
         let src = rodio::source::SineWave::new(440.0)
             .take_duration(Duration::from_millis(100))
             .amplify(0.2);
         let mut chain = EffectChain::new(src, control.clone());
         while let Some(_) = chain.next() {}
         // 旁路时输出峰值应等于输入幅度 0.2（无增益、无限幅残留）。
-        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        control.publish(DSP_OFF, FX_OFF, false, true, &[0.0; 10], 0.0);
         let src = rodio::source::SineWave::new(440.0)
             .take_duration(Duration::from_millis(100))
             .amplify(0.2);
@@ -1457,7 +1462,7 @@ mod tests {
     #[test]
     fn stereo_off_mode_is_sample_exact_identity() {
         let control = Arc::new(FxControl::new());
-        control.publish(DSP_OFF, FX_OFF, false, &[0.0; 10], 0.0);
+        control.publish(DSP_OFF, FX_OFF, false, true, &[0.0; 10], 0.0);
         // 64 帧立体声：左右样本刻意不同，便于发现错位/重复。
         let mut input = Vec::with_capacity(128);
         for i in 0..64 {
@@ -1495,7 +1500,7 @@ mod tests {
     fn stereo_fx_preserves_sample_count_and_is_bounded() {
         for preset in [FX_BASS, FX_SURROUND, 3, 4, 5, 6, 7] {
             let control = Arc::new(FxControl::new());
-            control.publish(DSP_FX, preset, false, &[0.0; 10], 0.0);
+            control.publish(DSP_FX, preset, false, true, &[0.0; 10], 0.0);
             let mut input = Vec::with_capacity(256);
             for i in 0..128 {
                 let t = i as f32 / 48_000.0;

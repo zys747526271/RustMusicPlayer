@@ -2,6 +2,118 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v3.3.1 — 2026-12-20
+
+二十三轮｜全局圆角统一到 16px。
+
+- 变更类型：视觉规范统一。
+- 原因：用户反馈卡片、播放栏、预选框、软件窗口等圆角弧度各自为政（卡片 14 / 播放栏 18 / 控件 10 / 小标签 8 / 搜索框 13 / 窗口 14），视觉语言不一致，要求统一弧度。
+- 改动：
+  1. `theme.rs` 新增权威常量 `RADIUS = 16.0`，`RADIUS_CARD` / `RADIUS_CTRL` / `RADIUS_SM` / `RADIUS_BAR` 全部改为它的别名——所有引用语义常量的地方（全应用卡片、播放栏、预选框、菜单、控件底色）一次切到 16，无需逐处改。
+  2. `theme.rs` 的 `window_corner_radius` / `menu_corner_radius` 与 `WidgetVisuals`（原硬编码 8）统一引用 `RADIUS`；`widgets.rs` 的通用按钮、分段控件、卡片容器（原 8 / 9 / 7 / 12）与 `titlebar.rs` 的按钮 hover 底色（原 6 / 8 / 7）全部改为 `theme::RADIUS`。
+  3. `wnd.rs` 系统 DWM 圆角保持 `DWMWCP_ROUNDLARGE` 预设（Win11 只能取预设档，无法精确到像素，大圆角档最接近 16px），更新注释说明与全局统一圆角对齐。
+- 保持不动：`draw_cover` 的封面缩略图圆角（6/7/8/10 及播放页动态放大动画）属内容图片层、按尺寸自适应，其 hover 遮罩与封面逐一配对；进度条/细线胶囊（2/3/5px）、开关胶囊（10.5）、圆形播放按钮与品牌标记、全屏遮罩（0）均为语义形状，不参与统一。
+- 验证：`cargo fmt` + `cargo test`（340 passed / 0 failed / 3 ignored）+ `cargo check --all-targets` + `cargo build --release` 零警告。GUI 肉眼验收留用户在播放器确认。
+
+## v3.3.0 — 2026-12-20
+
+二十二轮｜音效系统三批修复：全局响度、两个空间 DSP bug、四个音色预设。
+
+- 变更类型：Bug 修复 + 音色调校。
+- 原因：用户全量试听七个音效后反馈——所有音效音量变小、部分预设时大时小；全景环绕左耳比右耳响、现场律动无临场感、超重低音下潜不足、清澈人声鼓声突出、外放环绕立体声不明显、虚拟音乐厅时大时小。用户确认调整方向后授权全权实施，明确不做「低频强度/下潜」可调 UI 参数（不扩展 FxParams）。
+- 改动：
+  1. **批次一 · 全局响度**：`dsp.rs` 的 AGC 目标 -16→-13dBFS、增益范围 ±6→-6/+3dB、检测窗 300→1000ms；Limiter 的 desired 改由峰值包络驱动（快 attack / 300ms release）并保留瞬时峰值硬天花板兜底，消除跟鼓点呼吸。`FxControl` / `DspSnapshot` 新增 `agc_enabled`，设置页「自动增益补偿」开关首次真正接入音效链（此前只写旧链、新链不读）；`FxProcessor` / `EqProcessor` 的 configure 接收该开关。
+  2. **批次二 · 两个 DSP bug**：全景环绕的交叉延迟从「只有一条线且只作用于右声道」改为左右各一条、互质延迟（8ms/7ms）对称去相关，消除右耳 62.5Hz 反相相消导致的低频衰减；虚拟音乐厅的预延迟从单条（左右读到同一左声道样本）改为左右各一条，`ReverbTail.feedback` 从单值改为 `[f32;4]` 按 comb 分别计算，统一 RT60。
+  3. **批次三 · 四个音色预设**：现场律动加 3 tap 早期反射 + RT60 0.4s 短混响、100Hz 宽低架改 70Hz 峰值 + 40Hz 高通；超重低音 HP25→32、80Hz 低架 +6→+3dB、新增 55Hz +4dB 峰值与 60~120Hz 带限谐波（mix 0.12）补下潜；清澈人声 HP120→80 保男声厚度、新增 200Hz -3dB 宽峰压居中鼓声；外放环绕交叉混合 0.22→0.55 + 2 tap 早期反射。
+- 验证：`cargo test` 340 passed / 0 failed / 3 ignored；`cargo check --all-targets`、`cargo build --release` 零警告。专项指标：超重低音 100Hz 提升 5.79dB、环绕相关性 1.000→0.609、清澈人声 1-4kHz 占比 +139.2%、音乐厅混响高频衰减（早期 0.3449→后期 0.1237）、七预设 AGC 响度跨度 2.40dB（≤3dB）。
+- 说明：新增「静音后响音不被 AGC 冲高」测试的响度对齐基准改用接近真实母带的粉噪电平，信号时长 4 秒待 AGC 收敛；AGC 下限放宽到 -6dB 以压住空间类预设的能量抬升。未做 GUI 肉眼试听验收。
+
+## v3.2.1 — 2026-12-19
+
+二十一轮续｜消除 `data/artwork` 双写残留：在线匹配写入统一到新布局。
+
+- 变更类型：Bug 修复（缓存双写）。
+- 原因：用户发现 `data/artwork/<哈希>/` 与 `data/cache/artwork/<曲目>/` 同时存在且都在更新。诊断：v3.2.0 只把读取侧切到新布局，写入侧仍双写——`app/matching.rs` 的封面 / 歌词先调 `artifacts::write_cover` / `write_lyrics_with_meta` 写历史 `data/artwork/<哈希>/`，再调 `cache_store::put_*` 写新布局；历史目录对读取已无价值，纯冗余。
+- 改动：
+  1. `core/cache_store.rs`：`put_artwork` 改为只写新布局并返回 `Result<PathBuf,_>`；新增 `put_lyrics_source`（原文 + 解析轴只写 `lyrics/<曲目>/`，带自有文件头）、`has_cached_lyrics` / `has_cached_artwork`（新布局命中判定）、`remove_track`（删除曲目时清理新布局并移出 catalog）。
+  2. `app/matching.rs`：4 处封面写入、2 处歌词写入全部去掉 `artifacts::write_*` 历史调用，只走 `cache_store`；`is_already_matched` 增加新布局命中判定。
+  3. `app/mod.rs`：删除音频时同时清 `cache_store::remove_track`，避免新布局孤儿目录。
+  4. `media/artifacts.rs`：`write_cover` 标 `#[allow(dead_code)]`，保留仅供旧路径兼容与测试。
+- 验证：`cargo test` 340 passed / 0 failed / 3 ignored（新增「原文只落新布局」单测）；`cargo check --all-targets`、`cargo build --release` 零警告。
+- 说明：旧 `data/artwork/<哈希>/` 目录不再被写入，用户按原计划手动删除整个 `data/artwork` 即可；读取侧仍保留历史路径兼容，删掉不影响新布局命中。
+
+## v3.2.0 — 2026-12-19
+
+二十一轮续｜缓存体系全量重构：功能优先目录 + 按曲目分文件 + 派生快照一功能一文件 + 统一缓存服务层。
+
+- 变更类型：落盘架构重构 + 清理分类重做 + 数据格式升级。
+- 原因：用户决定跳过旧哈希目录物理迁移与 `library.toml` 拆分（改由手动删目录重置应用），其余 P0/P1 全部实施；缓存清理分类必须按即将完成的新缓存管理重做。
+- 改动：
+  1. **功能优先目录**（`core/cache_layout.rs` 新增）：`<缓存根>/info|lyrics|artwork|search|recom|ranking|stats/<曲目>/`，文件名按类型后缀；`catalog.json` 保存可读名 ↔ 曲目路径；同名冲突才追加短哈希；写 `CACHE-MANIFEST.md`。`source.md5` 去重基准移到资料区 `data/index/`。
+  2. **匹配记忆方案 B**（`net/online/cache.rs`）：全局 `match_cache.toml` 改为按曲目 `info/<曲目>/match-hits.json` + `mapping.json`，旧文件只读兼容；每次只写当前曲目文件。
+  3. **派生快照拆分**（`core/cache.rs` + `app/mod.rs` + `app/stats_view.rs`）：推荐四卡一卡一文件；热度拆 `ranking/taste.json` + `ranked.json` + 每曲 `factors.json`；统计拆 `stats/overview|songs|artists|albums|playlists.json`；均带自然日 + 曲库指纹失效，消除双重落盘。
+  4. **统一缓存服务层**（`core/cache_store.rs` 新增）：`get_lyrics` / `put_lyrics` / `get_info` / `put_info` / `get_artwork` / `get_match_memory` / `get_factors` / `get_ranking` / `get_stats` / `get_recommend` 统一「内存 → 新缓存 → 历史路径 → 在线」链路；曲库扫描、匹配应用、统计页、推荐页均已接入。
+  5. **歌词文件头**（`media/artifacts.rs`）：缓存原件写 `[re:韵律Music]` / `[ve:RustMusicPlayer 0.9.0]` / `[by:仓库]` / `[length:]`，不写回用户曲库；删除 `favorites.txt` 迁移代码。
+  6. **清理分类重做**（`core/cache.rs` + `settings_view.rs`）：从老 7 类（含过期最近播放 / 无效数据）改为与新目录一一对应的 8 类，明细行显示对应文件夹；清理只动可重建缓存，不再删用户资料。
+- 验证：`cargo test` 339 passed / 0 failed / 3 ignored；`cargo check --all-targets`、`cargo build --release` 零警告。
+- 未做（用户明确跳过）：旧哈希 artwork 目录物理迁移与 `library.toml` 的 history/plays 拆分；P2（GUI 截图验收、旧三项动态验收、旧文档状态同步）按用户指示不做。
+
+## v3.1.0 — 2026-12-19
+
+二十一轮｜逐字扫色改用 BetterLyrics 直接均分算法 + 缓存清理页卡顿修复 + 派生缓存"一股脑乱塞"拆分（第一批）。
+
+- 变更类型：核心算法替换 + UI 性能修复 + 缓存数据结构调整。
+- 原因：用户要求① 学 BetterLyrics 的扫色方法（其逐字 LRC 存储格式我们已一致，差异在算法）；② 对落盘缓存"一股脑乱塞"的地方立即改；③ 缓存清理页点开卡顿、CPU 飙升、帧数低，要求缓存明细"进入算一次落盘、刷新重算、关闭销毁"。诊断：`section_cache` 是 egui 立即模式渲染函数，每帧（60fps）都递归跑 `scan_disk`+`scan_derived`+`derived_bytes` 三轮磁盘扫描。
+- 改动：
+  1. **扫色算法替换**（`core/lyrics.rs`）：删除 `CharRun`/`char_runs`/`run_at`/`previous_word_span` 末字收敛启发式，改为 BetterLyrics 的"字符区间=[char_times[i], char_times[i+1])，共享时间戳音节内均分、忠实时间戳不收敛"；`word_progress` 按已完成字符+当前字进度成正比；`word_span` 保留为区间探针。更新 6 个收敛测试为"忠实时间戳/字内均分"断言。风险（历史末字吞停顿问题可能复现）已记入方案 §1.4。
+  2. **缓存页卡顿修复**（`core/cache.rs` + `settings_view.rs` + `mod.rs`）：新增可序列化 `CacheDetailSnapshot`（一次扫描结果 + 时间戳），落盘到 `data/cache-detail.json`；进入缓存页首帧计算一次并存内存，停留期间只读内存零扫盘；加"刷新明细"按钮按用户触发重算；离开 tab / 离开设置页时销毁内存快照 + 删临时文件；超过 5 分钟的残留快照（异常退出）自动失效重算。清理后立即重算明细。
+  3. **派生缓存一股脑拆分（第一批）**：`sorts` 从"仅内存 + 只有音乐库写 config.sort"改为全集合落盘 `config.sorts`（BTreeMap，兼容旧 `config.sort`）；`recommend_cache` 从 `library.toml` 迁出（`#[serde(skip)]`，消除与 `cache/recommend.json` 的双重落盘），启动时整体从派生快照恢复，不再用内存空值覆盖 most_played。
+- 验证：`cargo test` 332 passed / 0 failed / 3 ignored（新增 cache 快照 2 测试、扫色测试改写、config sorts 往返）；`cargo check --all-targets`、`cargo build --release` 零警告。
+- 待办（方案 §2.11/§2.10，需用户拍板后单独做）：60+ 哈希 artwork 目录迁移到可读功能目录（info/lyrics/artwork/search + recom/ranking/stats 分文件）+ catalog.json 索引；`library.toml` 写放大处理（history/plays 是否按曲目拆分）。GUI 截图验收未做。
+
+## v3.0.11 — 2026-12-19
+
+二十轮｜在线匹配精简（去纯音乐 / 清除记忆）+ 普通歌词可预览（网易云 / iTunes）。
+
+- 变更类型：功能裁剪 + 歌词预览行为修正。
+- 原因：用户反馈在线匹配窗口里的「纯音乐」「清除记忆」两个按钮没用，要求关闭；并反馈看不到网易云和苹果（iTunes）的歌词，认为「没有逐字就应该显示普通歌词」。诊断：① `search_info` 只给 `accepted` 高置信度候选拉歌词，而网易云榜首常是翻唱 / 标注版（如「晴天 (原唱 周杰伦) RyaVocal」）评分不达标，被整条跳过 → 预览全无歌词；② iTunes 的 `provides_lyrics()` 为 false、`lyrics()` 直接返回 `Ok(None)`，根本没有歌词来源。自动匹配 `run_match` 的「逐字优先、无逐字用普通兜底」逻辑本身正确，未改动。
+- 改动：
+  1. **删除纯音乐 / 清除记忆**：`match_view.rs` 去掉两个按钮、状态变量与事件处理；`matching.rs` 删除 `mark_match_pure_music` / `forget_match_mapping`；`online/mod.rs` 删除对应包装函数；cache 层保留底层能力与历史纯音乐标记兼容（`#[allow(dead_code)]`）；设置页文案去掉相关提示。
+  2. **低分候选也预览歌词**：`search_info` 去掉 `accepted` 门槛，按匹配度顺序逐条尝试拉歌词，取到 2 条即停（控制风控）；逐字仍标 `word_lyric`，普通 LRC 一样写入 `text` 供预览。
+  3. **iTunes 歌词兜底**：`RealProviders::lyrics` 的 iTunes 分支改为用候选标题 / 歌手经 lrclib 拉普通歌词；`Source::provides_lyrics()` 纳入 iTunes。实测 lrclib 按「晴天 / 周杰伦」返回带行级时间戳的歌词（无逐字标签，正确归类为普通 LRC）。
+  4. 新增回归测试 `search_info_previews_lyrics_even_for_low_score_candidates`。
+- 验证：`cargo test` 330 passed / 0 failed / 3 ignored；`cargo check --all-targets` 与 `cargo build --release` 零警告。GUI 截图验收未做（需用户肉眼确认）。
+
+## v3.0.10 — 2026-12-19
+
+十九轮｜匹配窗口信息与歌词合并为一次搜索（去掉双标签，歌词随候选一起返回并显示在封面下方）。
+
+- 变更类型：交互流程合并 + 数据结构简化 + 缓存目录收敛。
+- 原因：用户反馈在线匹配没必要把「获取歌词」和「获取歌曲信息」分开，应统一为获取歌曲信息；曲目信息候选预览图下方有空位可放歌词正文，还能省掉再单独搜索一遍歌词的请求。
+- 改动：
+  1. **一次搜索带歌词**：`TrackInfo` 增加 `text`/`word_lyric`；`search_info` 搜到候选后复用同一候选顺带拉歌词（高置信度前 3 条、取到 2 条即停，控制风控），不再单独发歌词搜索请求；`MatchItem::from_info` 带上歌词；歌词类型仍区分逐字 / 普通 / 无。
+  2. **匹配窗口去双标签**：删除「曲目信息 / 歌词」标签与 `tab` 维度（cache/pending/searched 的 key 从 `(tab, source)` 收敛为 `source`），来源统一为 `Source::ALL`；预览区封面下始终显示歌词类型与歌词正文；「应用所选」一次写入信息 + 封面 + 歌词，并同时记忆映射与歌词缓存。
+  3. **落盘缓存收敛**：`search_cache` 去掉 `info`/`lyric` 分类目录，改为每首歌一个文件夹、按来源分目录存候选（含歌词），重新搜索仍只清当前来源。
+  4. 保留独立 `search_lyrics` 能力（诊断测试在用）并标注 `#[allow(dead_code)]`；自动匹配逐字优先逻辑不变。
+- 验证：`cargo test` 通过（含新增回归测试 `search_info_brings_lyrics_without_second_search`：一次搜索、歌词随候选返回、取 2 条即停、逐字识别）；`cargo check --all-targets` 与 `cargo build --release` 零警告。
+
+## v3.0.9 — 2026-12-19
+
+十八轮｜逐字扫色根因修复（QQ 风控 + 逐字优先选源）+ 搜索结果按源落盘缓存 + 取消写入歌曲文件。
+
+- 变更类型：网络请求修复 + 逐字选源策略 + 缓存架构改造 + 需求行为调整。
+- 原因：用户发来 QQ 音乐 BetterLyrics 导出的增强 LRC 样本（每字带 `<mm:ss.mmm>`），反馈逐字扫色一直不生效 / 效果差，且 QQ 音乐「第一次点没反应、显示风控，多点两次又能刷出来」；并要求：① 检查我们实际获取的歌词是不是逐字格式，若不是就修；② 学习 BetterLyrics 的逐字获取方法；③ 获取歌词 / 封面 / 歌曲信息后不再写进歌曲文件，改为纯本地缓存；④ 每次搜索按源分别缓存，一首歌一个文件夹、不同源分目录存歌词与歌曲信息，只有点「重新搜索」才刷新落盘。
+- 诊断结论（实测《不凡2024 - 王铮亮》，ignored 诊断测试 `qq_live_probe`）：解密算法本身正常——酷狗 KRC 解密后逐字 44/44 行、与用户样本几乎一致，QQ QRC 3DES 解密后也逐字 44/44 行。真正根因有两层：
+  1. **自动匹配歌词源顺序里网易云排第一**，网易云只返回普通 LRC（逐字 0 行），一旦命中就 `break`，不再试酷狗 / QQ 的逐字版本；
+  2. **缓存校验只酷狗 / QQ 校验逐字**，网易云普通 LRC 被判「可用」永久复用，第一次拿错就一直错。
+  另：QQ 搜索单独调用时 `comm` 同时送 `ct=11` 与 `cv=1003006`——BetterLyrics 上游注释明确「ct=11 与 cv 同发会得到空结果」，这正是首次搜索风控 / 空结果的根因。
+- 修复：
+  1. **QQ 风控**：`mobile_body` 对齐 BetterLyrics / Lyricify-Lyrics-Helper 匿名调用格式——`comm` 只带 `ct=11` + 协议版本 `v=20080508` + tmeLoginType/Method，**去掉 cv**；请求节点改完整别名 `music.search.SearchCgiService.DoSearchForQQMusicMobile`；补齐官方参数（searchid / nqc_flag / sin / ein / cat / grp 等）；headers 改 `application/x-www-form-urlencoded` + `Referer: c.y.qq.com`。实测 QQ 源搜索正常返回逐字歌词、不再触发 2001。
+  2. **逐字优先选源**：`Source::LYRIC_ALL` 改为酷狗、QQ 排在网易云前面；歌词缓存命中与联网搜索都改为「逐字优先」——带 `<mm:ss.mmm>` 的歌词立即采用并停止跨源搜索，普通 LRC 只记为 `plain_fallback`，所有源都没有逐字时才兜底使用。删除旧的 `cached_lyric_is_usable`。
+  3. **搜索结果按源落盘**：新增 `media::search_cache`（`data/artwork/<曲目key>/search/{info,lyric}/<source_id>/items.json`），每首歌一个文件夹、按标签与来源分目录。点源搜索成功后（含空结果）立即落盘；切源 / 关窗重开 / 切回都按「内存 → 落盘 → 联网」逐级回退，落盘命中即不联网；只有点「重试当前源 / 重新搜索」才清该源落盘缓存并重新联网刷新。
+  4. **取消写入歌曲文件**：`write_lyrics` / `write_cover` 改为一律写应用内 `data/artwork/<key>/`，不再往曲库目录写同名 `.lrc` / `<stem>.cover.jpg`；移除匹配应用后的内嵌标签链路（`spawn_embed` / `poll_embed_apply` / `embed_rx/tx` / `EmbedApplyDone` 全部删除）。读取侧仍兼容历史遗留的内嵌与同名 sidecar，只是不再新增写入。
+- 验证：`cargo test` 328 passed / 0 failed / 3 ignored；`cargo check --all-targets` 与 `cargo build --release` 均零警告。GUI 截图验收本轮未做（桌面控制需用户授权），视觉/交互项留待用户肉眼确认。
+
 ## v3.0.8 — 2026-12-19
 
 十七轮｜封面取色落盘 + 切页淡入修复 + 大家都在听播放图标统一 + 列表列名改「歌曲」。

@@ -297,10 +297,16 @@ impl MusicApp {
                         .on_hover_cursor(CursorIcon::PointingHand);
                     self.draw_cover(ui, cover, index, 8);
                     if cover_response.hovered() {
-                        ui.painter()
-                            .rect_filled(cover, 8.0, theme::with_alpha(Color32::BLACK, 110));
-                        ui.painter()
-                            .circle_filled(cover.center(), 15.0, theme::with_alpha(accent, 230));
+                        ui.painter().rect_filled(
+                            cover,
+                            8.0,
+                            theme::with_alpha(Color32::BLACK, 110),
+                        );
+                        ui.painter().circle_filled(
+                            cover.center(),
+                            15.0,
+                            theme::with_alpha(accent, 230),
+                        );
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(cover.center(), Vec2::splat(14.0)),

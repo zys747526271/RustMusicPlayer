@@ -134,35 +134,22 @@ pub fn active_index(lines: &[LyricLine], pos: Duration) -> Option<usize> {
     lo.checked_sub(1)
 }
 
-/// 同起点词组：逐字时间轴里连续共享同一时间戳的一串字符。
+/// 每个字符的演唱区间 `[start, end)`（BetterLyrics 算法）。
 ///
-/// KRC / QRC 按「词」打点——「OneRepublic」11 个字符共享一个时间戳，
-/// 分句末字与它后面的空格也共享同一时间戳。词组才是真正的时间粒度：
-/// 按字符逐个判断会让整个词在起点瞬间染满，扫色永远领先人声一个词。
-struct CharRun {
-    /// 词组首个字符的下标
-    first: usize,
-    /// 实际演唱的字符数（去掉词组尾部空格；空格只是分隔，不占扫色时间）
-    sung_len: usize,
-    /// 演唱窗口 `[start, end)`：起点为本词组时间戳，终点为下一词组时间戳
-    start: Duration,
-    end: Duration,
-}
-
-/// 把逐字时间轴切成词组序列（start 单调递增，词组互不重叠）。
+/// 忠实逐字时间轴、不做任何收敛 / clamp / 停顿修正：
+/// - 字符 `i` 的起点 = 该字的时间戳 `char_times[i]`；
+/// - 终点 = 下一个字符的时间戳 `char_times[i+1]`，最后一个字符用 `line_end`；
+/// - 连续共享同一时间戳的一串字符（如英文词 "OneRepublic"）视为一个音节，
+///   在音节窗口内按字符数均分——`avgCharDuration = 音节时长 / 音节字数`，
+///   与 BetterLyrics `LyricsLine.cs` 的 `avgCharDuration` 完全一致。
 ///
-/// 词组演唱窗口 = `[词起点, 下一词起点)`，窗口在词内非空格字符间顺序铺开——
-/// 唱多快、扫多快，一个词唱完才轮到下一个词，扫色因此有了演唱的节奏。
-/// 分句末（词组尾部吞了空格）与行末词组按真实间隔收敛：正常拖音完整保留，
-/// 夹着大段停顿的异常间隔按「前一个非空格字的演唱时长 × 2」（下限 400ms）
-/// 收敛，避免末字吞停顿反衬段首字飞快（统计依据：分句末字真实间隔中位
-/// 664ms、行末字中位 1144ms，见词组收敛测试）。
-fn char_runs(line: &LyricLine, line_end: Duration, chars: &[char]) -> Vec<CharRun> {
-    let count = chars.len();
-    if count == 0 || line.char_times.is_empty() || count != line.char_times.len() {
+/// 这样扫色节奏直接由原始时间戳决定，不掺入任何启发式修正。
+fn char_spans(line: &LyricLine, line_end: Duration) -> Vec<(Duration, Duration)> {
+    let count = line.text.chars().count();
+    if count == 0 || line.char_times.len() != count {
         return Vec::new();
     }
-    let mut runs = Vec::new();
+    let mut spans = Vec::with_capacity(count);
     let mut first = 0usize;
     while first < count {
         let start = line.char_times[first];
@@ -170,103 +157,73 @@ fn char_runs(line: &LyricLine, line_end: Duration, chars: &[char]) -> Vec<CharRu
         while next < count && line.char_times[next] == start {
             next += 1;
         }
-        let len = next - first;
-        let mut sung_len = len;
-        while sung_len > 0 && chars[first + sung_len - 1].is_whitespace() {
-            sung_len -= 1;
-        }
-        let mut end = if next < count {
+        // 音节终点 = 下一个音节起点；行末音节用本行结束时间（下一行时间戳）。
+        let end = if next < count {
             line.char_times[next]
         } else {
-            line_end.max(start + Duration::from_millis(60))
+            line_end.max(start)
         };
-        let is_clause_end = sung_len < len;
-        let is_line_end = next >= count;
-        if (is_clause_end || is_line_end) && end > start {
-            let reference = previous_word_span(line, first, chars)
-                .unwrap_or(Duration::from_millis(400))
-                .clamp(Duration::from_millis(180), Duration::from_millis(900));
-            let ceiling_ms = ((reference.as_millis() as f32) * 2.0).round() as u64;
-            let ceiling = Duration::from_millis(ceiling_ms.max(400));
-            end = end.min(start + ceiling);
+        let syllable_len = next - first;
+        let avg = end.saturating_sub(start).div_f64(syllable_len as f64);
+        for i in first..next {
+            let char_start = start + avg.mul_f64((i - first) as f64);
+            let char_end = char_start + avg;
+            spans.push((char_start, char_end));
         }
-        runs.push(CharRun {
-            first,
-            sung_len,
-            start,
-            end,
-        });
         first = next;
     }
-    runs
-}
-
-/// 定位 `pos` 落在（或其后紧邻）的词组：起点 ≤ pos 的最后一个词组；
-/// pos 还没唱到行首时返回第一个词组（进度为 0）。
-fn run_at<'a>(runs: &'a [CharRun], pos: Duration) -> &'a CharRun {
-    let index = runs.iter().rposition(|run| run.start <= pos).unwrap_or(0);
-    &runs[index]
+    spans
 }
 
 /// 逐字 KTV 进度：返回 `[0,1]` 表示当前行已唱到的字符位置（可为小数，
-/// 小数部分是「正在唱的那个词」内的扫色进度）。
+/// 小数部分是「正在唱的那个字」内的扫色进度）。
 ///
-/// `line_end` 是本行结束时间（通常是下一行时间戳），给行末词组一个演唱
-/// 区间下界。没有逐字轴（或时间轴与文本长度不一致）时返回 `None`。
+/// 采用 BetterLyrics 的直接均分算法：每个字符按 `[char_times[i], char_times[i+1])`
+/// 的区间线性扫色，整行进度 = 已完成字符数 + 当前字符进度，除以总字符数。
+/// 没有逐字轴（或时间轴与文本长度不一致）时返回 `None`。
 pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Option<f32> {
-    let chars: Vec<char> = line.text.chars().collect();
-    let runs = char_runs(line, line_end, &chars);
-    if runs.is_empty() {
+    let spans = char_spans(line, line_end);
+    if spans.is_empty() {
         return None;
     }
-    let run = run_at(&runs, pos);
-    let within = if pos >= run.end {
-        // 词组窗口结束但下一词还没开始（句间停顿）：停在满色等下一句起唱
-        1.0
-    } else {
-        (pos.saturating_sub(run.start).as_secs_f32()
-            / run.end.saturating_sub(run.start).as_secs_f32())
-        .clamp(0.0, 1.0)
-    };
-    let sung = run.sung_len.max(1);
-    let filled = run.first as f32 + within * sung as f32;
-    Some((filled / chars.len() as f32).clamp(0.0, 1.0))
+    let mut filled = 0.0f32;
+    for &(start, end) in &spans {
+        if pos >= end {
+            filled += 1.0;
+        } else if pos >= start {
+            let span_secs = end.saturating_sub(start).as_secs_f32();
+            let progress = if span_secs > 0.0 {
+                ((pos - start).as_secs_f32() / span_secs).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            filled += progress;
+            break;
+        } else {
+            break;
+        }
+    }
+    Some((filled / spans.len() as f32).clamp(0.0, 1.0))
 }
 
-/// 当前正在唱的词组及其演唱区间：`(词组首字下标, 起点, 终点)`。
-/// 行末词组用下一行时间作为区间终点（真实间隔优先，异常长停顿收敛），
-/// 保证最后一个字也有完整的演唱区间，扫色不会提前跳满。
-///
-/// 生产渲染统一走 [`word_progress`]（它还需要词内 `sung_len` 做顺序铺开）；
-/// 本函数作为区间探针仅供回归测试断言末字/分句末的收敛区间，故非测试构建未调用。
+/// 当前正在唱的字符及其演唱区间：`(字符下标, 起点, 终点)`。
+/// 供进度条 / 回归测试定位当前字；生产扫色统一走 [`word_progress`]。
 #[allow(dead_code)]
 pub fn word_span(
     line: &LyricLine,
     pos: Duration,
     line_end: Duration,
 ) -> Option<(usize, Duration, Duration)> {
-    let chars: Vec<char> = line.text.chars().collect();
-    let runs = char_runs(line, line_end, &chars);
-    if runs.is_empty() {
+    let spans = char_spans(line, line_end);
+    if spans.is_empty() {
         return None;
     }
-    let run = run_at(&runs, pos);
-    Some((run.first, run.start, run.end))
-}
-
-/// 取 index 之前最近一个非空格字的演唱时长（即该字起点到 index 起点），
-/// 用作分句/行末词组的合理扫色时长参考，让末词与句中词速度一致。
-fn previous_word_span(line: &LyricLine, index: usize, chars: &[char]) -> Option<Duration> {
-    for j in (0..index).rev() {
-        if chars.get(j).copied().unwrap_or(' ').is_whitespace() {
-            continue;
-        }
-        let span = line.char_times[index].saturating_sub(line.char_times[j]);
-        if !span.is_zero() {
-            return Some(span);
-        }
-    }
-    None
+    let index = spans
+        .iter()
+        .rposition(|&(start, _)| start <= pos)
+        .unwrap_or(0);
+    let (start, end) = spans[index];
+    Some((index, start, end))
 }
 
 /// 歌词文本是否带逐字时间轴。缓存升级时用它区分旧版普通 LRC 与增强 LRC。
@@ -484,19 +441,19 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // 分句末字保留适度拖音（比前字长），但绝不吞掉整段停顿变飞慢。
-        for (end_idx, prev_idx) in [(2usize, 1usize), (6, 5)] {
-            let last = sweep_ms(&line, end_idx, line_end);
-            let prev = sweep_ms(&line, prev_idx, line_end);
-            assert!(last > 150, "分句末字[{end_idx}]扫色过短: {last}ms");
-            assert!(
-                last > prev && last <= prev * 2,
-                "分句末字[{end_idx}]({last}ms) 应比前字[{prev_idx}]({prev}ms) 有拖音但不过分: 期望 (prev, 2*prev]"
-            );
-        }
-        // 分句首字不能被空格抢占而变得飞快，应有与相邻字相当的时长。
+        // BetterLyrics 忠实时间戳：分句末字「过」(666) 与空格共享时间戳，
+        // 到下一音节「自」(1476) 共 810ms，按 2 字符均分 ≈405ms/字。
+        // 末字严格用均分后的真实间隔，前字「性」= 666-351 = 315ms。
+        let last = sweep_ms(&line, 2, line_end);
+        let prev = sweep_ms(&line, 1, line_end);
+        assert!(
+            (390..=420).contains(&last),
+            "分句末字[2]应按均分真实间隔≈405ms: {last}ms"
+        );
+        assert_eq!(prev, 315, "前字[1]「性」应严格用真实间隔 315ms");
+        // 分句首字「自」1476→1808 = 332ms，严格按真实间隔。
         let zi = sweep_ms(&line, 4, line_end);
-        assert!(zi > 200, "分句首字「自」扫色过短: {zi}ms");
+        assert_eq!(zi, 332, "分句首字「自」应严格用真实间隔 332ms");
     }
 
     #[test]
@@ -519,16 +476,19 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // 分句末字「单」适度拖音（1.4x 前字），行末字「行」保留完整拖音（1.8x 前字）。
+        // BetterLyrics 忠实时间戳：分句末字「单」+空格共享 1821ms，到「长」2871
+        // 共 1050ms 均分 525ms/字；前字「孤」1334→1821 = 487ms。
         let (dan, gu) = (sweep_ms(&line, 5, line_end), sweep_ms(&line, 4, line_end));
         assert!(
-            dan > gu && dan <= gu * 2,
-            "分句末字「单」({dan}ms) 应比「孤」({gu}ms) 有拖音但不过分"
+            (510..=540).contains(&dan),
+            "分句末字「单」应按均分真实间隔≈525ms: {dan}ms"
         );
-        let (xing, ni) = (sweep_ms(&line, 12, line_end), sweep_ms(&line, 11, line_end));
+        assert_eq!(gu, 487, "前字「孤」应严格用真实间隔 487ms");
+        // 行末「行」4859→6000 = 1141ms，完整保留真实间隔（不设 900ms 硬上限）。
+        let xing = sweep_ms(&line, 12, line_end);
         assert!(
-            xing > ni && xing <= ni * 2,
-            "行末字「行」({xing}ms) 应保留拖音（比「你」({ni}ms) 长）但不过分"
+            (1120..=1160).contains(&xing),
+            "行末字「行」应完整用真实间隔≈1141ms: {xing}ms"
         );
     }
 
@@ -605,10 +565,14 @@ mod tests {
         );
         // 「- 」唱完满色，进度落到 Stars 词组首字符（下标 14）。
         assert_eq!(progress(560), 14.0 / 19.0);
-        // 行末词按收敛后的区间（前词 51ms→下限 180ms→上限 400ms）渐进到满色。
+        // 行末词 Stars（6 字符共享 560ms）按 BetterLyrics 字内均分，
+        // 区间 [560, 2000)÷6 ≈ 240ms/字：700ms 时渐进了第一个字，未提前满色。
         let tail = progress(700);
-        assert!(tail > 15.0 / 19.0 && tail < 1.0, "行末词应渐进扫色: {tail}");
-        assert_eq!(progress(960), 1.0);
+        assert!(
+            tail > 14.0 / 19.0 && tail < 16.0 / 19.0,
+            "行末词应字内均分渐进扫色: {tail}"
+        );
+        assert_eq!(progress(2000), 1.0);
     }
 
     #[test]
@@ -627,16 +591,22 @@ mod tests {
         let line_end = Duration::from_millis(3000);
         let progress = |ms: u64| word_progress(&line, Duration::from_millis(ms), line_end).unwrap();
         assert_eq!(progress(666), 2.0 / 5.0);
-        // 分句末字按收敛区间（前字 315ms×2=630ms）渐进，不瞬间满色。
-        let sweeping = progress(1000);
+        // BetterLyrics 忠实时间戳：「过」+空格共享 666ms，区间到下一音节 1476ms，
+        // 两字符均分 405ms/字。「过」在 [666,1071) 渐进，「空格」在 [1071,1476) 渐进。
+        let sweeping = progress(900);
         assert!(
-            sweeping > 2.5 / 5.0 && sweeping < 3.0 / 5.0,
-            "分句末字应在 630ms 窗口内渐进扫色，实际 {sweeping}"
+            sweeping > 2.0 / 5.0 && sweeping < 3.0 / 5.0,
+            "分句末字应按真实间隔渐进扫色，实际 {sweeping}"
         );
-        // 停顿期保持满色。
-        assert_eq!(progress(1296), 3.0 / 5.0);
-        assert_eq!(progress(1400), 3.0 / 5.0, "句间停顿不得提前染色");
-        // 下一分句起唱才继续。
+        // BetterLyrics 忠实时间戳：该音节（过+空格）区间到 1476ms 结束，
+        // 期间空格字符持续扫色，1475ms 时 progress 已接近 4/5（空格几乎满）。
+        // 不设"停顿停满色"的旧语义——时间戳说到几时就唱到几时。
+        let near_end = progress(1475);
+        assert!(
+            near_end > 3.9 / 5.0 && near_end <= 4.0 / 5.0,
+            "音节末应渐进到满: {near_end}"
+        );
+        // 下一分句起唱（1476ms）才进入第 5 个字符。
         assert_eq!(progress(1476), 4.0 / 5.0);
     }
 
@@ -658,10 +628,11 @@ mod tests {
     }
 
     #[test]
-    fn trailing_word_does_not_swallow_line_pause() {
-        // 复刻真实缓存「途人长嗟短叹 礼貌里笑面也短暂」：分句末字后跟同时间戳空格，
-        // 行末字后有约 1 秒停顿。旧逻辑末字吞掉整段停顿（978ms/1085ms），
-        // 反衬段首字「飞快」。修复后末字扫色时长应与前字相当，节奏均匀。
+    fn trailing_word_uses_real_timestamp_span() {
+        // 复刻真实缓存「途人长嗟短叹 礼貌里笑面也短暂」：分句末字后跟同时间戳空格。
+        // BetterLyrics 忠实时间戳、不做末字收敛：末字区间 = 相邻时间戳真实间隔，
+        // 共享时间戳的音节内均分。故末字可能"吞掉"整段停顿（这是算法的预期行为，
+        // 与旧版"末字收敛"启发式相反，见方案 §1.4 风险提示）。
         let pairs = [
             ('途', 0),
             ('人', 281),
@@ -681,24 +652,24 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6039; // 下一行时间戳，末字后约 1 秒停顿
-        // 分句末字「叹」有适度拖音（比前字「短」长），但不再吞到「礼」@2868。
+        // BetterLyrics 忠实时间戳：分句末字「叹」+空格共享 1890ms，到「礼」2868
+        // 共 978ms 均分 489ms/字；前字「短」1476→1890 = 414ms。
         let tan = sweep_ms(&line, 5, line_end);
         let duan = sweep_ms(&line, 4, line_end);
         assert!(
-            tan > duan && tan <= duan * 2,
-            "分句末字「叹」({tan}ms) 应比「短」({duan}ms) 有拖音但不过分"
+            (470..=510).contains(&tan),
+            "分句末字「叹」应按均分真实间隔≈489ms: {tan}ms"
         );
-        // 行末字「暂」保留完整演唱拖音（明显长于前字），但仍不吞满整段行尾停顿。
+        assert_eq!(duan, 414, "前字「短」应严格用真实间隔 414ms");
+        // 行末字「暂」4954→6039 = 1085ms，完整吞掉行尾停顿（算法预期，不做收敛）。
         let zan = sweep_ms(&line, 14, line_end);
-        let duan2 = sweep_ms(&line, 13, line_end);
         assert!(
-            zan > duan2,
-            "行末字「暂」({zan}ms) 应保留拖音（长于「短」({duan2}ms)）"
+            (1060..=1100).contains(&zan),
+            "行末字「暂」应完整用真实间隔≈1085ms: {zan}ms"
         );
-        assert!(zan < 1000, "行末字「暂」不应吞掉整段停顿: {zan}ms");
-        // 段首字「礼」不应被反衬成瞬间满色，应有与前字相当的时长。
+        // 段首字「礼」2868→3143 = 275ms，严格按真实间隔。
         let li = sweep_ms(&line, 7, line_end);
-        assert!(li > 150, "段首字「礼」扫色过短: {li}ms");
+        assert_eq!(li, 275, "段首字「礼」应严格用真实间隔 275ms");
     }
 
     #[test]
@@ -727,20 +698,18 @@ mod tests {
         let line = line_from_chars(0, &pairs);
         let line_end = 5959; // 真实缓存：下一行时间戳
         let dan = sweep_ms(&line, 5, line_end);
-        // 「单」真实间隔 1050ms，扫色应 ≥900ms（旧方案仅 682ms，会提前满色）。
+        // BetterLyrics 忠实时间戳：「单」+空格共享 1821ms，到下一音节 2871ms
+        // 共 1050ms，按字符均分 525ms/字。「单」严格用均分后的真实间隔，
+        // 不做任何"前字×系数"或"末字收敛"，也不提前满色。
         assert!(
-            dan >= 900,
-            "分句末字「单」扫色应跟随真实间隔(≥900ms)，实测 {dan}ms——过短会让颜色跑到歌声前面"
+            (500..=540).contains(&dan),
+            "分句末字「单」应按真实间隔均分(约525ms)，实测 {dan}ms"
         );
-        assert!(
-            dan <= 1050,
-            "分句末字「单」不应吞掉停顿超过真实间隔 1050ms，实测 {dan}ms"
-        );
-        // 行末「行」真实间隔 1100ms，扫色应 ≥950ms（旧方案 900ms 硬上限偏短）。
+        // 行末「行」到 line_end 共 1100ms（单字符区间），完整保留真实间隔。
         let xing = sweep_ms(&line, 12, line_end);
         assert!(
-            xing >= 950,
-            "行末字「行」扫色应跟随真实间隔(≥950ms)，实测 {xing}ms"
+            (1080..=1120).contains(&xing),
+            "行末字「行」应完整用真实间隔(约1100ms)，实测 {xing}ms"
         );
         // 普通字仍严格按真实间隔扫色，不受末字逻辑影响。
         let chang = sweep_ms(&line, 7, line_end);

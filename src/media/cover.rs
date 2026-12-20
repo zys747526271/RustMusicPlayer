@@ -29,7 +29,13 @@ const TEXTURE_MAX: u32 = 1024;
 pub fn load_bytes(path: &Path) -> Option<Vec<u8>> {
     use lofty::file::TaggedFileExt;
 
-    // 1) 应用内存储（`data/artwork/<key>/cover.jpg`）
+    // 1) 新功能目录 `artwork/<曲目>/original.jpg` / 大档缩略，再退历史 artwork。
+    if let Some(target) = crate::cache_store::get_artwork_for(path, 640)
+        .or_else(|| crate::cache_store::get_artwork_for(path, 240))
+        && let Ok(bytes) = std::fs::read(target)
+    {
+        return Some(bytes);
+    }
     if let Some(bytes) = crate::artifacts::read_cover(path) {
         return Some(bytes);
     }
@@ -124,8 +130,12 @@ impl CoverColorSnapshot {
 
     fn into_colors(self) -> DominantColors {
         DominantColors {
-            colors: self.colors.map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
-            edges: self.edges.map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
+            colors: self
+                .colors
+                .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
+            edges: self
+                .edges
+                .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)),
         }
     }
 }
@@ -459,12 +469,9 @@ impl CoverCache {
         if let Some(colors) = self.colors.get(path) {
             return Some(*colors);
         }
-        // 落盘快照：按曲目 art_key 命名，与曲库路径解耦。
-        let art_key = crate::artifacts::key(path);
-        let snapshot_path = crate::cache::cover_color_path(&crate::cache::root(), &art_key);
-        if let Some(snapshot) =
-            crate::cache::read_snapshot::<CoverColorSnapshot>(&snapshot_path)
-        {
+        // 落盘快照：已登记曲目进新布局 artwork/<曲目>/colors.json，未登记回退历史路径。
+        let snapshot_path = crate::cache_store::colors_path_for(path);
+        if let Some(snapshot) = crate::cache::read_snapshot::<CoverColorSnapshot>(&snapshot_path) {
             let colors = snapshot.into_colors();
             self.colors.insert(path.to_path_buf(), colors);
             return Some(colors);
@@ -488,7 +495,7 @@ impl CoverCache {
         for tier in crate::cache::COVER_TIERS {
             let _ = std::fs::remove_file(crate::cache::cover_tier_path(&root, tier, &art_key));
         }
-        let _ = std::fs::remove_file(crate::cache::cover_color_path(&root, &art_key));
+        let _ = std::fs::remove_file(crate::cache_store::colors_path_for(path));
     }
 
     fn evict_if_needed(&mut self) {

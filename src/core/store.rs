@@ -1,7 +1,7 @@
 //! 用户资料持久化：喜欢、最近播放、播放热度、歌单、链接曲目、元数据覆盖。
 //!
 //! 全部落在 `data/library.toml`，与 `config.toml`（界面偏好）分开，
-//! 避免频繁写偏好时把收藏歌单一起重写。首次运行会把旧版 `data/favorites.txt` 迁移进来。
+//! 避免频繁写偏好时把收藏歌单一起重写。旧版 `favorites.txt` 迁移已移除。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -83,8 +83,10 @@ pub struct Store {
     /// 近 30 天有效收听事件（Unix 秒 + 收听时长），热度/统计多因子共用
     #[serde(default)]
     pub history: BTreeMap<String, Vec<PlayEvent>>,
-    /// 首页推荐结果缓存（按自然日固定）
-    #[serde(default)]
+    /// 首页推荐结果缓存（按自然日固定）。
+    /// v1.4 起不再写进 library.toml（用户资料与可清理缓存分离、消除双重落盘）；
+    /// 唯一持久化来源是派生快照 cache/recommend.json，启动时由 App 恢复。
+    #[serde(skip)]
     pub recommend_cache: RecommendCache,
     /// 每首歌独立的歌词时间偏移（秒）；没有条目的曲目沿用全局默认值。
     #[serde(default)]
@@ -167,7 +169,7 @@ impl Store {
                 }
             }
         }
-        Self::migrate_favorites()
+        Self::default()
     }
 
     fn relocate_to_current_root(&mut self) {
@@ -212,28 +214,6 @@ impl Store {
         self.lyric_offsets = relocate_keys(std::mem::take(&mut self.lyric_offsets), root, root);
         self.overrides = relocate_keys(std::mem::take(&mut self.overrides), root, root);
         self.saved_root = Some(root.to_path_buf());
-    }
-
-    /// 旧版 favorites.txt：每行一个路径。
-    fn migrate_favorites() -> Self {
-        let legacy = paths::data_dir().join("favorites.txt");
-        let Some(text) = crate::text::read_file(&legacy) else {
-            return Self::default();
-        };
-        let likes: Vec<String> = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect();
-        if likes.is_empty() {
-            return Self::default();
-        }
-        tracing::info!(count = likes.len(), "迁移旧版收藏歌单");
-        Self {
-            likes,
-            ..Default::default()
-        }
     }
 
     pub fn save(&self) {
@@ -601,13 +581,20 @@ mod tests {
         store.recommend_cache.day = "2026-12-18".to_string();
         store.recommend_cache.daily.push("x.flac".to_string());
         let text = toml::to_string_pretty(&store).unwrap();
+        // v1.4：recommend_cache 已迁出 library.toml，序列化文本里不应再出现它。
+        assert!(
+            !text.contains("recommend_cache"),
+            "推荐缓存不应写进资料文件"
+        );
         let back: Store = toml::from_str(&text).unwrap();
         assert_eq!(back.recent, store.recent);
         assert_eq!(back.playlists.len(), 1);
         assert_eq!(back.plays.get("x.flac"), Some(&1));
         assert_eq!(back.history.get("x.flac").unwrap().len(), 1);
-        assert_eq!(back.recommend_cache.day, "2026-12-18");
-        assert_eq!(back.recommend_cache.daily, vec!["x.flac"]);
+        assert_eq!(
+            back.recommend_cache.day, "",
+            "推荐缓存由派生快照恢复，不从资料文件读"
+        );
         assert_eq!(back.linked.len(), 1);
     }
 

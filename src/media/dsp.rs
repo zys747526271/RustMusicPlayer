@@ -404,11 +404,18 @@ impl StereoWidth {
 // ---------------------------------------------------------------------------
 
 /// 峰值限幅器：Gain Computer + 硬天花板。保证输出峰值 ≤ -0.3dBFS。
-/// 增益下降瞬时（硬天花板防过冲），恢复按 release 平滑，避免音量抽动。
+///
+/// 抽动根因（上一版）：desired 由每帧瞬时峰值计算，鼓点一来 desired 猛降、
+/// 间隙又瞬间回 1.0，`safe = gain.min(desired)` 让 gain 平滑形同虚设，
+/// 输出跟着鼓点一压一放形成呼吸声。
+///
+/// 修复：desired 改由**峰值包络**（快 attack 抓瞬态、慢 release 不追间隙）
+/// 驱动，包络稳定后增益才平滑变化；硬天花板仍保留，杜绝任何单帧过冲。
 #[derive(Clone, Copy, Debug)]
 pub struct Limiter {
     threshold: f32,
     gain: f32,
+    peak_env: EnvelopeFollower,
     attack_coef: f32,
     release_coef: f32,
 }
@@ -418,6 +425,8 @@ impl Limiter {
         Self {
             threshold: db_to_linear(LIMITER_THRESHOLD_DB),
             gain: 1.0,
+            // 峰值包络：attack 用传入值（抓瞬态），release 固定 300ms（不追间隙）。
+            peak_env: EnvelopeFollower::new(Detect::Peak, attack_ms, 300.0, sample_rate),
             attack_coef: smoothing_alpha(attack_ms, sample_rate),
             release_coef: smoothing_alpha(release_ms, sample_rate),
         }
@@ -427,8 +436,9 @@ impl Limiter {
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
         let peak = frame.l.abs().max(frame.r.abs());
-        let desired = if peak > self.threshold {
-            self.threshold / peak
+        let env = self.peak_env.process(peak);
+        let desired = if env > self.threshold {
+            self.threshold / env
         } else {
             1.0
         };
@@ -438,8 +448,14 @@ impl Limiter {
             self.release_coef
         };
         self.gain += (desired - self.gain) * coef;
-        // 硬天花板：任何时刻输出都不超过阈值，杜绝瞬态过冲。
-        let safe = self.gain.min(desired);
+        // 硬天花板：包络 attack 有延迟，瞬态峰值来时包络可能还没跟上，
+        // 因此除平滑 gain 外，再对当前瞬时峰值做一次兜底，杜绝任何单帧过冲。
+        let instant = if peak > self.threshold {
+            self.threshold / peak
+        } else {
+            1.0
+        };
+        let safe = self.gain.min(desired).min(instant);
         StereoFrame {
             l: (frame.l * safe).clamp(-1.0, 1.0),
             r: (frame.r * safe).clamp(-1.0, 1.0),
@@ -449,6 +465,7 @@ impl Limiter {
     #[inline]
     pub fn reset(&mut self) {
         self.gain = 1.0;
+        self.peak_env.reset();
     }
 }
 
@@ -562,32 +579,34 @@ impl Compressor {
 // 9. Agc（自动增益补偿：长时响度对齐，跟不上节拍、无 pumping）
 // ---------------------------------------------------------------------------
 
-/// 自动增益补偿：用较慢的 RMS 包络估计长时响度，向目标 -16dBFS 收敛。
+/// 自动增益补偿：用较慢的 RMS 包络估计长时响度，向目标 -13dBFS 收敛。
 ///
 /// 听感要点（上一版的问题是 pumping，即"一会儿大一会儿小"）：
 /// - **方向**：信号变响需要压低增益时用快速 attack（防过响），信号变轻需要
 ///   恢复增益时用慢速 release（不追着停顿猛拉）。上一版把两者写反了。
-/// - **时间常数**：检测 300ms + attack 200ms / release 2000ms，慢到跟不上
-///   鼓点与句间停顿，只对齐长时响度；快 AGC 会把音乐动态压成呼吸声。
-/// - **增益范围**：-6dB ~ +6dB。上一版 +12dB 上限会在安静处猛拉 4 倍再被
-///   限幅器压住，形成抽吸；±6dB 足够对齐预设间响度又不产生明显喘息。
+/// - **时间常数**：检测 1000ms + attack 200ms / release 2000ms。检测窗从
+///   300ms 拉长到 1000ms，慢到彻底跟不上鼓点与句间停顿，只对齐长时响度；
+///   300ms 能跟上鼓点，会把音乐动态压成呼吸声。
+/// - **增益范围**：-6dB ~ +3dB。目标 -13dBFS 接近主流母带 RMS（-12~-9），
+///   增益因此接近 1，开/关音效的音量差基本消失。上限 +3dB 防止安静曲目被拉爆；
+///   下限 -6dB 用于压住空间类预设（全景环绕 / 音乐厅）叠加后的能量抬升。
 #[derive(Clone, Copy, Debug)]
 pub struct Agc {
     detector: EnvelopeFollower,
-    target: f32, // -16dBFS 线性
+    target: f32, // -13dBFS 线性
     gain: f32,
     attack_coef: f32,
     release_coef: f32,
 }
 
 impl Agc {
-    pub const TARGET_DB: f32 = -16.0;
+    pub const TARGET_DB: f32 = -13.0;
     pub const MIN_GAIN_DB: f32 = -6.0;
-    pub const MAX_GAIN_DB: f32 = 6.0;
+    pub const MAX_GAIN_DB: f32 = 3.0;
 
     pub fn new(sample_rate: f32) -> Self {
         Self {
-            detector: EnvelopeFollower::new(Detect::Rms, 300.0, 300.0, sample_rate),
+            detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
             target: db_to_linear(Self::TARGET_DB),
             gain: 1.0,
             // 压低快、恢复慢：这才能避免安静处被快速拉高、音乐进来又被慢压。
@@ -780,7 +799,7 @@ mod tests {
 
     #[test]
     fn limiter_enforces_ceiling() {
-        let mut limiter = Limiter::new(SR, 0.5, 100.0);
+        let mut limiter = Limiter::new(SR, 0.5, 300.0);
         let ceiling = db_to_linear(LIMITER_THRESHOLD_DB);
         let mut max_out = 0.0_f32;
         // 大幅瞬态 + 持续满幅，任何一帧都不得越界。

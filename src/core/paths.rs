@@ -102,12 +102,15 @@ pub fn ensure_app_dirs_in(root: &Path) -> std::io::Result<()> {
     for dir in [
         root.to_path_buf(),
         root.join("data"),
+        root.join("data").join("index"),
         artwork_dir_in(root),
         root.join("logs"),
         root.join("music"),
     ] {
         std::fs::create_dir_all(dir)?;
     }
+    // 功能优先缓存骨架：新布局随应用目录一起初始化，不迁移历史 data。
+    crate::cache_layout::ensure_layout(&root.join("data").join("cache"));
     Ok(())
 }
 

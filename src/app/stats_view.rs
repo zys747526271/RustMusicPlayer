@@ -84,8 +84,45 @@ impl MusicApp {
         );
     }
 
-    /// 从 store 的 history 与曲库标签聚合统计报表。
+    /// 从 store 的 history 与曲库标签聚合统计报表；一维度一文件落盘，当日命中即复用。
     fn build_stats_report(&self) -> stats::StatsReport {
+        let today = crate::store::today_key();
+        let keys: Vec<String> = self
+            .tracks
+            .iter()
+            .map(|track| track.path.to_string_lossy().into_owned())
+            .collect();
+        let fingerprint = crate::cache::library_fingerprint(&keys);
+        let root = crate::cache::root();
+        let dim = |name: &str| {
+            crate::cache_store::get_stats_dim::<Vec<stats::DimStat>>(name, &today, &fingerprint)
+        };
+        use crate::cache_layout as layout;
+        let overview = crate::cache_store::get_stats_dim::<stats::StatsReport>(
+            layout::STATS_DIMS[0],
+            &today,
+            &fingerprint,
+        );
+        if let (Some(report), Some(songs), Some(artists), Some(albums), Some(playlists)) = (
+            overview,
+            dim("songs"),
+            dim("artists"),
+            dim("albums"),
+            dim("playlists"),
+        ) {
+            return stats::StatsReport {
+                today_count: report.today_count,
+                today_listened: report.today_listened,
+                total_count: report.total_count,
+                total_listened: report.total_listened,
+                top_songs: report.top_songs,
+                songs,
+                artists,
+                albums,
+                playlists,
+            };
+        }
+
         let now = Store::now_secs();
         let from = crate::heat::window_start(now);
         let stats = stats::collect_stats(&self.store.history, from);
@@ -98,7 +135,7 @@ impl MusicApp {
                 album: track.album.clone(),
             })
             .collect();
-        let playlists: Vec<(String, Vec<String>)> = self
+        let playlist_refs: Vec<(String, Vec<String>)> = self
             .store
             .playlists
             .iter()
@@ -106,14 +143,35 @@ impl MusicApp {
             .collect();
         // 今日起点：本地自然日 00:00
         let today_start = local_today_start(now);
-        stats::build(
+        let report = stats::build(
             &stats,
             &labels,
-            &playlists,
+            &playlist_refs,
             today_start,
             &self.store.history,
             10,
-        )
+        );
+        crate::cache::write_dated(
+            &crate::cache_layout::stats_path(&root, "overview"),
+            &today,
+            &fingerprint,
+            &report,
+        );
+        let dims = [
+            (layout::STATS_DIMS[1], report.songs.clone()),
+            (layout::STATS_DIMS[2], report.artists.clone()),
+            (layout::STATS_DIMS[3], report.albums.clone()),
+            (layout::STATS_DIMS[4], report.playlists.clone()),
+        ];
+        for (name, rows) in dims {
+            crate::cache::write_dated(
+                &crate::cache_layout::stats_path(&root, name),
+                &today,
+                &fingerprint,
+                &rows,
+            );
+        }
+        report
     }
 
     /// 概览：四张指标卡 + 歌手雷达 + 常听 Top10

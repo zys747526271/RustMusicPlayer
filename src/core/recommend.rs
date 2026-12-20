@@ -50,6 +50,7 @@ pub struct RankContext {
 
 /// 构建共享上下文（口味画像只用于生成本次排序，不对外保留）。
 /// `now` 为当前 Unix 秒，驱动 30 天新近度衰减。
+#[allow(dead_code)]
 pub fn build_context(facts: &[TrackFact], now: i64) -> RankContext {
     let profile = heat::build_taste(facts);
     let ranked = heat::rank(facts, &profile, now);

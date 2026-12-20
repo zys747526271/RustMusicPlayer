@@ -3,7 +3,7 @@
 | 文档信息 | 内容 |
 | --- | --- |
 | 文档编号 | REQ-001-TRACKER |
-| 版本 | v2.8.0 |
+| 版本 | v2.11.0 |
 | 状态 | 首轮 6 批次 + 二轮截图反馈修正 5 批次 + 三轮首页搜索细化 3 批次 + 四轮算法与缓存细化 3 批次全部交付；GUI 实测验收完成（22 项全通过） |
 | 创建日期 | 2026-12-18 |
 | 最后更新 | 2026-12-19 |
@@ -167,6 +167,8 @@
 
 ## 变更记录
 
+- v2.10.0 — 2026-12-19：匹配窗口信息与歌词合并为一次搜索（v3.0.10）。去掉「曲目信息 / 歌词」双标签与 `tab` 维度（cache/pending/searched 的 key 收敛为 `source`），来源统一 `Source::ALL`。`TrackInfo` 增加 `text`/`word_lyric`，`search_info` 搜到候选后复用同一候选顺带拉歌词（高置信度前 3 条、取 2 条即停，控制风控），不再单独发歌词搜索请求；预览区封面下显示歌词类型与正文，「应用所选」一次写入信息+封面+歌词并同时记忆映射与歌词缓存。`search_cache` 去掉 info/lyric 分类目录，改为每歌一文件夹、按来源分目录存候选。保留独立 `search_lyrics`（诊断在用以 `#[allow(dead_code)]` 标注），自动匹配逐字优先不变。329 passed / 3 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补12。
+- v2.9.0 — 2026-12-19：逐字扫色根因修复 + 搜索结果按源落盘 + 取消写入歌曲文件（v3.0.9）。实测《不凡2024》确认解密链路正常（酷狗 KRC / QQ QRC 均解出 44/44 行逐字，与用户 BetterLyrics 样本一致），根因在选源：网易云普通 LRC（逐字 0 行）排第一且命中即 break、缓存永久复用。改为 `LYRIC_ALL` 酷狗/QQ 优先，缓存与联网均「逐字优先、普通 LRC 仅兜底」，删除 `cached_lyric_is_usable`。QQ 风控：搜索 `comm` 去掉 cv（与 ct=11 同发会空结果）、改完整别名请求节点 + form-urlencoded + c.y.qq.com Referer，对齐 BetterLyrics，实测不再首次风控。新增 `media::search_cache`（每歌一文件夹、按 info/lyric + source 分目录存 items.json），点源搜索即落盘、切源/重开走「内存→落盘→联网」、仅「重新搜索」清缓存重刷。`write_lyrics`/`write_cover` 一律写应用内缓存，删除匹配应用后的内嵌标签链路（spawn_embed / poll_embed_apply / embed_rx-tx / EmbedApplyDone）。328 passed / 3 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补11。
 - v2.8.0 — 2026-12-19：缓存落盘与交互收口（v3.0.8）。封面取色新增落盘快照（`cover_color_path` + `CoverColorSnapshot`，`colors_for` 三级命中「内存→落盘→重算」，换封面同步失效），补齐推荐链路唯一还在内存反复重算的取色（推荐结果此前已落盘）；`view_fade` 改为只在首次启动淡入、切页不再重播，消除猜你想听大卡「切回来闪一下」；大家都在听封面播放图标改歌单样式（深色罩 + 白色 Play/Pause 随状态切换、点当前曲切播放/暂停、封面 hover 用几何命中），喜欢/更多按钮改为仅触碰该行显示、收没收藏都不常驻（去掉 `|| is_fav`）；列表列名「标题」→「歌曲」。326 passed / 2 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补10。
 
 - v2.7.0 — 2026-12-19：GUI 四项修复（v3.0.7）。占位封面统一圆角（`vertical_gradient_rounded`，覆盖搜索/播放/列表/首页/队列/导航）；大家都在听喜欢/更多按钮改用几何命中、碰到不再隐藏且可点；整行双击播放；猜你想听大卡切页闪色修复（取色排序加确定性次级键 + 回归测试）。325 passed / 2 ignored，release 零警告。详见 GUI-ACCEPTANCE 八·补9。

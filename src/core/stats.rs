@@ -11,7 +11,7 @@ use super::heat::TrackStats;
 use super::store::PlayEvent;
 
 /// 单个统计维度条目
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DimStat {
     pub name: String,
     pub count: u32,
@@ -19,7 +19,7 @@ pub struct DimStat {
 }
 
 /// 完整统计报表
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct StatsReport {
     /// 今日有效次数
     pub today_count: u32,

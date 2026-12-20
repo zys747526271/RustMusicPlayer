@@ -537,14 +537,22 @@ impl MusicApp {
                 );
             }
             let heart_response = ui
-                .interact(heart, ui.scope_id().with(("home_most_fav", slot)), Sense::click())
+                .interact(
+                    heart,
+                    ui.scope_id().with(("home_most_fav", slot)),
+                    Sense::click(),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(if is_fav { "取消喜欢" } else { "喜欢" });
             if show_actions && heart_response.clicked() {
                 self.toggle_favorite(index);
             }
             let more_response = ui
-                .interact(more, ui.scope_id().with(("home_most_more", slot)), Sense::click())
+                .interact(
+                    more,
+                    ui.scope_id().with(("home_most_more", slot)),
+                    Sense::click(),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("更多操作");
             if show_actions && more_response.clicked() {
@@ -571,7 +579,10 @@ impl MusicApp {
             let artist = self.track_artist(index);
             let artist_rect = Rect::from_min_size(
                 pos2(tx, cover_top + title_size + 3.0),
-                vec2(tw.min(artist.chars().count() as f32 * (artist_size + 1.0)), artist_size + 4.0),
+                vec2(
+                    tw.min(artist.chars().count() as f32 * (artist_size + 1.0)),
+                    artist_size + 4.0,
+                ),
             );
             theme::text_in(
                 ui.painter(),

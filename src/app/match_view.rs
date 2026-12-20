@@ -1,8 +1,8 @@
 //! 在线匹配独立窗口。
 //!
-//! 右键歌词区 / 曲目后弹出：顶部可切换「曲目信息 / 歌词」标签与曲目信息源，
+//! 右键歌词区 / 曲目后弹出：顶部只有一个来源行（信息与歌词统一为一次搜索），
 //! 左侧是候选列表，右侧预览封面、标题 / 歌手 / 专辑与歌词正文，
-//! 用户选中某条后点「应用所选」才写入，不会自动改动曲库。
+//! 用户选中某条后点「应用所选」一次性写入信息 + 封面 + 歌词，不会自动改动曲库。
 
 use super::*;
 
@@ -19,10 +19,9 @@ impl MusicApp {
         let p = self.p();
         let accent = self.accent();
         let index = picker.index;
-        let tab = picker.tab;
         let source_idx = picker.source;
         // 当前源是否仍在搜索（缓存未命中时显示搜索中）
-        let loading = picker.pending.contains(&(tab, source_idx));
+        let loading = picker.pending.contains(&source_idx);
         let status = picker.status.clone();
         let selected = picker.selected;
         let anim = theme::ease_in_out(picker.anim.clamp(0.0, 1.0));
@@ -36,12 +35,9 @@ impl MusicApp {
         let height = 500.0_f32.min(screen.height() - 120.0).max(360.0);
         let mut apply = false;
         let mut close = false;
-        let mut switch_tab: Option<u8> = None;
         let mut switch_source: Option<usize> = None;
         let mut select: Option<usize> = None;
         let mut retry = false;
-        let mut mark_pure = false;
-        let mut forget = false;
 
         // 初次打开居中；egui 记住拖动后的位置（标题栏整行可拖动）。
         let initial = screen.center() - vec2(width / 2.0, height / 2.0);
@@ -106,39 +102,11 @@ impl MusicApp {
                         });
                         ui.add_space(10.0);
 
-                        // ---------------- 标签 / 源切换
-                        ui.horizontal(|ui| {
-                            for (id, label) in [(0u8, "曲目信息 / 封面"), (1u8, "歌词")] {
-                                let active = tab == id;
-                                let (rect, response) =
-                                    ui.allocate_exact_size(vec2(128.0, 30.0), Sense::click());
-                                let bg = if active {
-                                    theme::with_opacity(accent, 0.16)
-                                } else if response.hovered() {
-                                    p.card_hover
-                                } else {
-                                    p.card
-                                };
-                                ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
-                                theme::text_center(
-                                    ui.painter(),
-                                    ui,
-                                    rect,
-                                    label,
-                                    11.5,
-                                    if active { accent } else { p.text_muted },
-                                );
-                                if response.clicked() && !active {
-                                    switch_tab = Some(id);
-                                }
-                            }
-                        });
-                        ui.add_space(5.0);
-                        // 源切换：曲目信息 / 歌词各自一组源，两个标签都能换源。
+                        // ---------------- 源切换（信息与歌词统一为一次搜索）
                         ui.horizontal(|ui| {
                             ui.label(theme::rich("来源", 10.0, p.text_dim));
                             ui.add_space(4.0);
-                            for (i, source) in online::Source::for_tab(tab).iter().enumerate() {
+                            for (i, source) in online::Source::ALL.iter().enumerate() {
                                 let rect =
                                     ui.allocate_exact_size(vec2(76.0, 26.0), Sense::click()).0;
                                 let response = ui.interact(
@@ -276,9 +244,9 @@ impl MusicApp {
                                         .and_then(|picker| picker.items.get(picker.selected))
                                         .cloned();
                                     if let Some(item) = item {
-                                        let mut info_x = 0.0_f32;
-                                        if tab == 0 {
-                                            let side = 116.0_f32.min(preview_w * 0.4);
+                                        let side = 116.0_f32.min(preview_w * 0.4);
+                                        let info_x = side + 12.0;
+                                        {
                                             let cover_rect = Rect::from_min_size(
                                                 ui.cursor().min,
                                                 Vec2::splat(side),
@@ -328,7 +296,6 @@ impl MusicApp {
                                                 );
                                             }
                                             ui.allocate_rect(cover_rect, Sense::hover());
-                                            info_x = side + 12.0;
                                         }
                                         let info_top = ui.min_rect().top();
                                         let info_left = ui.min_rect().left() + info_x;
@@ -344,17 +311,12 @@ impl MusicApp {
                                             14.0,
                                             p.text,
                                         );
-                                        let mut info_rows = vec![
+                                        let info_rows = vec![
                                             format!("歌手：{}", item.artist),
                                             format!("专辑：{}", item.album),
                                             format!("来源：{}", item.source.label()),
+                                            format!("歌词：{}", item.lyric_kind_label()),
                                         ];
-                                        if tab == 1 {
-                                            info_rows.push(format!(
-                                                "歌词类型：{}",
-                                                item.lyric_kind_label()
-                                            ));
-                                        }
                                         for (row, label) in info_rows.iter().enumerate() {
                                             theme::text_in(
                                                 ui.painter(),
@@ -372,9 +334,11 @@ impl MusicApp {
                                             );
                                         }
 
-                                        if tab == 1 && !item.text.is_empty() {
-                                            ui.add_space(92.0);
-                                            // 预览里不显示逐字时间戳标签；应用后仍使用原文解析 KTV。
+                                        if !item.text.is_empty() {
+                                            ui.add_space(6.0);
+                                            // 封面下的空位直接放歌词正文：信息一次搜索就带回来，
+                                            // 不再单独切到「歌词」标签去搜。预览不显示逐字时间戳标签，
+                                            // 应用后仍使用原文解析 KTV 扫色。
                                             let plain =
                                                 crate::lyrics::strip_inline_tags(&item.text);
                                             let preview: String = plain
@@ -384,7 +348,7 @@ impl MusicApp {
                                                 .join("\n");
                                             egui::ScrollArea::vertical()
                                                 .id_salt("match_lyric_preview")
-                                                .max_height((height - 340.0).max(80.0))
+                                                .max_height((height - 370.0).max(80.0))
                                                 .show(ui, |ui| {
                                                     ui.label(theme::rich(&preview, 11.0, p.text));
                                                 });
@@ -409,12 +373,6 @@ impl MusicApp {
                         ui.horizontal(|ui| {
                             if ui.button("重试当前源").clicked() {
                                 retry = true;
-                            }
-                            if ui.button("纯音乐").clicked() {
-                                mark_pure = true;
-                            }
-                            if ui.button("清除记忆").clicked() {
-                                forget = true;
                             }
                             ui.add_space(ui.available_width().max(0.0) - 168.0);
                             if ui.button("取消").clicked() {
@@ -445,18 +403,8 @@ impl MusicApp {
         if retry {
             self.retry_match_source();
         }
-        if mark_pure {
-            self.mark_match_pure_music();
-        }
-        if forget {
-            self.forget_match_mapping();
-        }
-        if let Some(tab) = switch_tab {
-            self.switch_match_tab(tab);
-        }
         if let Some(source) = switch_source {
-            let tab = self.match_picker.as_ref().map(|p| p.tab).unwrap_or(0);
-            self.switch_match_view(tab, source);
+            self.switch_match_view(source);
         }
         if let Some(index) = select
             && let Some(picker) = self.match_picker.as_mut()

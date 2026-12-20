@@ -71,7 +71,25 @@ impl Providers for RealProviders {
             Source::Kugou => kugou::lyrics(query, candidate),
             Source::Kuwo => kuwo::lyrics(candidate),
             Source::Lrclib => lrclib::lyrics(candidate),
-            Source::ITunes => Ok(None),
+            Source::ITunes => {
+                // iTunes Search API 本身不返回歌词。用候选的标题 / 歌手走 lrclib 兜底拉
+                // 普通歌词，这样在线匹配窗口里 iTunes 候选也能有歌词预览（无逐字时间轴）。
+                let keyword = SearchKeyword {
+                    title: candidate.title.clone(),
+                    artist: candidate.artist.clone(),
+                };
+                match lrclib::search(query, &keyword) {
+                    Ok(list) => {
+                        for top in list.iter().take(1) {
+                            if let Ok(Some(text)) = lrclib::lyrics(top) {
+                                return Ok(Some(text));
+                            }
+                        }
+                        Ok(None)
+                    }
+                    Err(_) => Ok(None),
+                }
+            }
         }
     }
 

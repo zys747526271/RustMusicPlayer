@@ -13,4 +13,5 @@ pub(crate) mod embed;
 pub(crate) mod fx_engine;
 pub(crate) mod md5;
 pub(crate) mod opus_source;
+pub(crate) mod search_cache;
 pub(crate) mod smtc;
