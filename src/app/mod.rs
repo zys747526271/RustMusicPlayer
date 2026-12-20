@@ -337,6 +337,8 @@ pub struct MusicApp {
     smtc_cover_scaled: Option<(PathBuf, u64, Vec<u8>)>,
     /// 歌词样式设置窗口是否打开
     lyric_settings_open: bool,
+    /// 播放页/歌词设置窗口当前选中的子卡片（0 专辑封面 / 1 歌词样式 / 2 歌词效果 / 3 叠层 / 4 视觉风格）
+    lyric_settings_tab: u8,
     /// 歌词设置窗口实际矩形（点击外部关闭用）
     lyric_settings_rect: Option<Rect>,
     /// 刚打开歌词设置时跳过一次外部点击判定，避免被打开动作自身误关
@@ -667,6 +669,7 @@ impl MusicApp {
             smtc_state_key: None,
             smtc_cover_scaled: None,
             lyric_settings_open: false,
+            lyric_settings_tab: 1,
             lyric_settings_rect: None,
             lyric_settings_guard: false,
             lyric_ctx_menu: None,
@@ -4095,7 +4098,7 @@ impl MusicApp {
         self.volume_popup_rect = Some(area.response.rect);
     }
 
-    /// 播放页歌词右键小菜单：选「曲目匹配」/「歌词样式设置」/「歌词偏移」。
+    /// 播放页歌词右键小菜单：选「曲目匹配」/「播放页/歌词设置」/「歌词偏移」。
     /// 位置跟随右键点，点菜单外或选中任一项即关闭。
     fn draw_lyric_ctx_menu(&mut self, ctx: &egui::Context) {
         let Some(pos) = self.lyric_ctx_menu else {
@@ -4172,7 +4175,7 @@ impl MusicApp {
                         if item(ui, "曲目匹配", Icon::Search) {
                             open_match = true;
                         }
-                        if item(ui, "歌词样式设置", Icon::MusicNote) {
+                        if item(ui, "播放页/歌词设置", Icon::MusicNote) {
                             open_settings = true;
                         }
                         if item(ui, "歌词偏移", Icon::Clock) {

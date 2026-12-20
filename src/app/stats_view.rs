@@ -5,6 +5,7 @@
 use super::settings_view::card_heading;
 use super::*;
 use crate::stats::{self, DimStat, StatLabel};
+use crate::widgets;
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Vec2, pos2, vec2};
 
 impl MusicApp {
@@ -38,29 +39,15 @@ impl MusicApp {
         });
         ui.add_space(14.0);
 
-        // 维度切换
+        // 维度切换（Apple 分段控件，公共实现）
         if self.stats_tab >= Self::STATS_TABS.len() {
             self.stats_tab = 0;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (index, label) in Self::STATS_TABS.iter().enumerate() {
-                let selected = self.stats_tab == index;
-                if widgets::button(
-                    ui,
-                    label,
-                    if selected {
-                        widgets::ButtonKind::Primary
-                    } else {
-                        widgets::ButtonKind::Ghost
-                    },
-                    p,
-                    self.accent(),
-                ) {
-                    self.stats_tab = index;
-                }
-            }
-        });
+        if let Some(index) =
+            widgets::segmented_apple(ui, &Self::STATS_TABS, self.stats_tab, p, self.accent())
+        {
+            self.stats_tab = index;
+        }
         ui.add_space(12.0);
 
         // 计算报表（history 有限，按帧聚合成本可忽略）

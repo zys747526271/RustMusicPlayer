@@ -102,44 +102,15 @@ impl MusicApp {
                         });
                         ui.add_space(10.0);
 
-                        // ---------------- 源切换（信息与歌词统一为一次搜索）
-                        ui.horizontal(|ui| {
-                            ui.label(theme::rich("来源", 10.0, p.text_dim));
-                            ui.add_space(4.0);
-                            for (i, source) in online::Source::ALL.iter().enumerate() {
-                                let rect =
-                                    ui.allocate_exact_size(vec2(76.0, 26.0), Sense::click()).0;
-                                let response = ui.interact(
-                                    rect,
-                                    Id::unique(("match_source", i)),
-                                    Sense::click(),
-                                );
-                                let bg = if i == source_idx {
-                                    theme::with_opacity(accent, 0.16)
-                                } else if response.hovered() {
-                                    p.card_hover
-                                } else {
-                                    p.card
-                                };
-                                ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
-                                theme::text_center(
-                                    ui.painter(),
-                                    ui,
-                                    rect,
-                                    source.label(),
-                                    10.5,
-                                    if i == source_idx {
-                                        accent
-                                    } else {
-                                        p.text_muted
-                                    },
-                                );
-                                // 首次开窗不自动搜索：点击任意源（含默认源）才按需拉取。
-                                if response.clicked() {
-                                    switch_source = Some(i);
-                                }
-                            }
-                        });
+                        // ---------------- 源切换（Apple 分段控件，公共实现）
+                        // 信息与歌词统一为一次搜索；首次开窗不自动搜索，点任意源才按需拉取。
+                        let source_labels: Vec<&str> =
+                            online::Source::ALL.iter().map(|s| s.label()).collect();
+                        if let Some(i) =
+                            widgets::segmented_apple(ui, &source_labels, source_idx, p, accent)
+                        {
+                            switch_source = Some(i);
+                        }
                         ui.add_space(8.0);
                         ui.label(theme::rich(&status, 10.8, p.text_dim));
                         ui.add_space(6.0);

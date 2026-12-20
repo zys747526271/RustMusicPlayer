@@ -43,29 +43,16 @@ impl MusicApp {
         if self.settings_tab >= TABS.len() {
             self.settings_tab = 0;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (index, label) in TABS.iter().enumerate() {
-                let selected = self.settings_tab == index;
-                if widgets::button(
-                    ui,
-                    label,
-                    if selected {
-                        widgets::ButtonKind::Primary
-                    } else {
-                        widgets::ButtonKind::Ghost
-                    },
-                    p,
-                    self.accent(),
-                ) {
-                    // 离开缓存页（tab 6）时销毁明细快照，避免残留与陈旧数据。
-                    if self.settings_tab == 6 && index != 6 {
-                        self.drop_cache_detail();
-                    }
-                    self.settings_tab = index;
-                }
+        // Apple 分段控件（公共实现）：选中段浮起，切换更直观。
+        if let Some(index) =
+            widgets::segmented_apple(ui, &TABS, self.settings_tab, p, self.accent())
+        {
+            // 离开缓存页（tab 6）时销毁明细快照，避免残留与陈旧数据。
+            if self.settings_tab == 6 && index != 6 {
+                self.drop_cache_detail();
             }
-        });
+            self.settings_tab = index;
+        }
         ui.add_space(12.0);
         ui.allocate_ui_with_layout(
             vec2(width, ui.available_height()),
@@ -162,7 +149,7 @@ impl MusicApp {
             ui.add_space(10.0);
             if widgets::button(
                 ui,
-                "打开歌词样式设置",
+                "打开播放页/歌词设置",
                 widgets::ButtonKind::Secondary,
                 p,
                 accent,
@@ -926,35 +913,12 @@ impl MusicApp {
             );
             ui.add_space(10.0);
 
-            // 双 Tab：音效 / 均衡器，二者互斥。
-            let tab_w = (width - 42.0) / 2.0;
-            ui.horizontal(|ui| {
-                for (label, is_eq) in [("音效", false), ("均衡器", true)] {
-                    let selected = self.eq_tab_eq == is_eq;
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(tab_w, 30.0), Sense::click());
-                    let bg = if selected {
-                        theme::with_opacity(accent, 0.15)
-                    } else if response.hovered() {
-                        p.card_hover
-                    } else {
-                        p.card
-                    };
-                    ui.painter().rect_filled(rect, theme::RADIUS_SM, bg);
-                    theme::text_center(
-                        ui.painter(),
-                        ui,
-                        rect,
-                        label,
-                        12.0,
-                        if selected { accent } else { p.text_muted },
-                    );
-                    response.clone().on_hover_cursor(CursorIcon::PointingHand);
-                    if response.clicked() {
-                        self.set_eq_tab(is_eq);
-                    }
-                }
-            });
+            // 双 Tab：音效 / 均衡器，二者互斥（Apple 分段控件，公共实现）。
+            let cur = if self.eq_tab_eq { 1 } else { 0 };
+            if let Some(i) = widgets::segmented_apple(ui, &["音效", "均衡器"], cur, p, accent)
+            {
+                self.set_eq_tab(i == 1);
+            }
             ui.add_space(12.0);
 
             if !self.eq_tab_eq {

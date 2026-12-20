@@ -475,7 +475,7 @@ impl MusicApp {
         let blur_others = style.blur_others;
         let blur_strength = style.blur_strength;
 
-        // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「歌词样式设置」。
+        // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「播放页/歌词设置」。
         // 滑移后的歌词可视区：交互与绘制裁剪都跟整组一起走。
         let visible = lyrics_visible_rect(rect, clip, slide_dy);
         // 播放页全局右键（UI-123）：整页任意非浮层区域都可唤起右键菜单，

@@ -83,29 +83,104 @@ pub fn button(
             ui.painter().rect_filled(
                 rect,
                 theme::RADIUS,
-                if hovered { p.card_hover } else { p.card_active },
+                if hovered {
+                    theme::button_fill_hover(p, accent)
+                } else {
+                    theme::button_fill(p)
+                },
             );
             ui.painter().rect_stroke(
                 rect,
                 theme::RADIUS,
-                Stroke::new(1.0, p.divider),
+                Stroke::new(1.0, p.hairline),
                 StrokeKind::Inside,
             );
         }
         ButtonKind::Ghost => {
-            if hovered {
-                ui.painter().rect_filled(rect, theme::RADIUS, p.card_hover);
-            }
+            // 常驻浅底（仿 Apple secondary 按钮），hover 时再深一档，
+            // 让"看起来像按钮"的控件在明暗主题下都能一眼认出可点击。
+            ui.painter().rect_filled(
+                rect,
+                theme::RADIUS,
+                if hovered {
+                    theme::button_fill_hover(p, accent)
+                } else {
+                    theme::button_fill(p)
+                },
+            );
         }
     }
     let color = match kind {
         ButtonKind::Primary => Color32::from_rgb(13, 15, 20),
         ButtonKind::Secondary => p.text,
-        ButtonKind::Ghost => p.text_muted,
+        ButtonKind::Ghost => p.text,
     };
     theme::text_center(ui.painter(), ui, rect, label, 12.5, color);
     response.clone().on_hover_cursor(CursorIcon::PointingHand);
     response.clicked()
+}
+
+/// Apple 风格分段控件（segmented control）：一条浅灰轨道把 N 段框成整体，
+/// 选中段浮起（浅色白底 / 深色高亮底）+ 单行居中文字，未选中段 hover 淡显。
+///
+/// 用于统一「播放页/歌词设置」「音效/均衡器」「曲目匹配」「全局设置」「听歌统计」
+/// 等页面的顶部切换。宽度自动铺满可用宽度，返回新选中项索引。
+pub fn segmented_apple(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    selected: usize,
+    p: Palette,
+    accent: Color32,
+) -> Option<usize> {
+    if labels.is_empty() {
+        return None;
+    }
+    let seg_w = ui.available_width().max(180.0);
+    let seg_h = 36.0;
+    let (seg_rect, _) = ui.allocate_exact_size(vec2(seg_w, seg_h), Sense::hover());
+    // 轨道：与按钮同款的浅灰底，明暗主题自动适配。
+    ui.painter()
+        .rect_filled(seg_rect, theme::RADIUS, theme::button_fill(p));
+    let pad = 3.0;
+    let count = labels.len() as f32;
+    let cell_w = (seg_w - pad * 2.0) / count;
+    let mut changed = None;
+    for (i, label) in labels.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(
+                seg_rect.left() + pad + cell_w * i as f32,
+                seg_rect.top() + pad,
+            ),
+            vec2(cell_w, seg_h - pad * 2.0),
+        );
+        let response = ui
+            .interact(cell, ui.scope_id().with(("seg_apple", i)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let active = selected == i;
+        if active {
+            let raised = if p.dark {
+                p.card_active
+            } else {
+                Color32::WHITE
+            };
+            ui.painter().rect_filled(cell, theme::RADIUS - 4.0, raised);
+            ui.painter().rect_stroke(
+                cell,
+                theme::RADIUS - 4.0,
+                Stroke::new(0.5, p.hairline),
+                StrokeKind::Inside,
+            );
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(cell, theme::RADIUS - 4.0, p.hover_wash());
+        }
+        let color = if active { accent } else { p.text_muted };
+        theme::text_center(ui.painter(), ui, cell, label, 12.0, color);
+        if response.clicked() {
+            changed = Some(i);
+        }
+    }
+    changed
 }
 
 /// 分段控件（列表/网格、歌词/队列）。返回新选中项。

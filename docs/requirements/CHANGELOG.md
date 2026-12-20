@@ -2,6 +2,46 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v3.4.2 — 2026-12-20
+
+二十六轮｜修复关闭按钮偏移 + Apple 分段控件统一五页面。
+
+- 变更类型：UI 样式统一 + bug 修复。
+- 原因：用户反馈「播放页/歌词设置」浮层的关闭按钮位置偏左（红框标出），并表示喜欢该页的 Apple 风格，要求统一到曲目匹配、音效/均衡器、听歌统计、全局设置。
+- 改动：
+  1. 修复 `lyric_settings_view.rs` 标题行 `add_space(available_width - 88)` 导致关闭按钮左边多留 60px 的偏移，改为 `- 28`（与其他浮层一致），按钮贴回右上角。
+  2. `widgets.rs` 新增公共 `segmented_apple`（浅灰轨道 + 选中段浮起白底/高亮底 + 单行居中文字，明暗自适应），统一各页切换控件，避免重复实现。
+  3. 五个页面切换控件全部替换为该公共实现：播放页/歌词设置、音效/均衡器双 Tab、在线匹配来源、全局设置 8 分类、听歌统计 5 维度。原先用 `widgets::button`（Primary/Ghost）或自绘 accent 淡底，现统一为分段控件。
+- 验证：340 passed / 0 failed / 3 ignored；check --all-targets 与 build --release 零警告。
+
+## v3.4.1 — 2026-12-20
+
+二十五轮｜按钮浅底色统一（仿 Apple）+ 子卡片导航重做。
+
+- 变更类型：UI 视觉打磨。
+- 原因：用户反馈顶部五个子卡片按钮里的「设置」二字多余、页名未居中、按钮缺少浅底色看不出是按钮，要求仿 Apple 风格美化，并检查在线匹配 / 全局设置等其他页面的按钮，注意明暗两套外观。
+- 改动：
+  1. `theme.rs` 新增 `button_fill` / `button_fill_hover` / `button_fill_active`：从 `Palette` 派生的按钮浅底色（浅色为卡片与激活态之间的中间灰、深色为稍亮的深灰），明暗主题自动适配，取 `card`→`card_active` 中间值避免与分段选中色撞色。
+  2. 全局 `visuals.widgets.inactive/hovered/active` 的 `weak_bg_fill` 切到新底色（egui 0.38 原生按钮走该字段），`bg_fill` 保持原值供 checkbox / slider 使用——所有原生 `ui.button`（在线匹配「重试当前源 / 取消」等）自动获得浅底。
+  3. `widgets::button` 的 Secondary / Ghost 改用新底色（Ghost 从"仅 hover 显底"改为常驻浅底 + hover 加深），文字色统一为 `p.text`；Primary 强调色实心不变。
+  4. `lyric_settings_view.rs` 顶部五个子卡片去掉「设置」二字（TABS 改短名），重做为仿 Apple 分段控件：浅灰轨道容器 + 选中段浮起白底/高亮底 + 单行居中文字，去掉一道分隔线改善留白。
+- 验证：340 passed / 0 failed / 3 ignored；check --all-targets 与 build --release 零警告。
+
+## v3.4.0 — 2026-12-20
+
+二十四轮｜播放页/歌词设置框架：五子卡片分区。
+
+- 变更类型：UI 框架改造（按 BetterLyrics 歌词窗口管理分区规划）。
+- 原因：用户要求把播放页右键的「歌词样式」设置改名为「播放页/歌词设置」，内部增加五个子卡片（专辑封面 / 歌词样式 / 歌词效果 / 叠层 / 视觉风格），原配色移入「歌词样式」，旧排版的字号 / 加粗 / 虚化撤掉重做，按 BetterLyrics 效果先搭框架。
+- 改动：
+  1. 右键菜单项「歌词样式设置」→「播放页/歌词设置」（设置页「歌词」卡片按钮同步改名）；`MusicApp` 新增 `lyric_settings_tab` 记录当前子卡片，默认选中「歌词样式」。
+  2. `lyric_settings_view.rs` 重写：窗口加宽到 560，顶部五张可切换子卡片（选中高亮 + 描边），内容区按选中项渲染；底部恢复默认 / 完成保留。
+  3. 「歌词样式」卡片：配色（底色 / 扫色 / 调色盘 / 预设）迁入并真实生效，预览固定字号；旧字号 / 加粗 / 虚化控件撤除，config 字段保留兼容（绘制层继续读，原样回写不改动）。
+  4. 其余四卡片按 `BETTERLYRICS-WINDOW-SETTINGS-FEASIBILITY.md` 的对应分区列出规划骨架（分组标题 + 条目 + "规划中"标注），不放可交互的假开关，不新增落盘配置。
+  5. `depth_blur_style` 因设置窗口撤掉虚化预览而失去生产调用方，加 `#[allow(dead_code)]` 保留给重做中的景深效果。
+- 说明：本轮只搭框架 + 迁移已生效的配色；四张新卡片的设置项尚未接入渲染，属规划预览。窗口圆角经诊断确认 DWM 已生效（Win11 预设半径约 8px，不可精确到自定义值），用户接受现状不做自绘。
+- 验证：`cargo fmt` + `cargo test`（340 passed / 0 failed / 3 ignored）+ `cargo check --all-targets` 零警告；`cargo build --release` 零警告。
+
 ## v3.3.1 — 2026-12-20
 
 二十三轮｜全局圆角统一到 16px。

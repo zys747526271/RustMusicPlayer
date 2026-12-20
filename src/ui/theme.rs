@@ -334,9 +334,24 @@ pub fn apply_global_style(ctx: &egui::Context, accent: AccentTheme, p: Palette) 
         expansion: 0.0,
     };
     visuals.widgets.noninteractive = widget(p.card, p.text_muted, RADIUS as u8);
-    visuals.widgets.inactive = widget(p.card, p.text, RADIUS as u8);
-    visuals.widgets.hovered = widget(p.card_hover, p.text, RADIUS as u8);
-    visuals.widgets.active = widget(p.card_active, a, RADIUS as u8);
+    // 原生 ui.button 走 weak_bg_fill：给它一个常驻浅底色（仿 Apple 的 secondary 按钮），
+    // 明暗主题都由 Palette 派生，避免浅色下按钮底色≈白卡片而"看不出是按钮"。
+    // bg_fill 仍用原值，供 checkbox / slider 等需要实底的控件使用。
+    visuals.widgets.inactive = egui::style::WidgetVisuals {
+        weak_bg_fill: button_fill(p),
+        bg_fill: p.card,
+        ..widget(p.card, p.text, RADIUS as u8)
+    };
+    visuals.widgets.hovered = egui::style::WidgetVisuals {
+        weak_bg_fill: button_fill_hover(p, a),
+        bg_fill: p.card_hover,
+        ..widget(p.card_hover, p.text, RADIUS as u8)
+    };
+    visuals.widgets.active = egui::style::WidgetVisuals {
+        weak_bg_fill: button_fill_active(p, a),
+        bg_fill: p.card_active,
+        ..widget(p.card_active, a, RADIUS as u8)
+    };
     visuals.widgets.open = widget(p.card_active, p.text, RADIUS as u8);
 
     let theme = if p.dark {
@@ -395,6 +410,31 @@ pub fn mix(base: Color32, target: Color32, t: f32) -> Color32 {
         (base.b() as f32 + (target.b() as f32 - base.b() as f32) * t) as u8,
         (base.a() as f32 + (target.a() as f32 - base.a() as f32) * t) as u8,
     )
+}
+
+/// 按钮的常驻浅底色（仿 Apple 的 secondary button：柔和、有一点点分层但不过分）。
+///
+/// 浅色主题下比卡片略深、靠近 `card_active`，让按钮从近白的卡片里浮出来；
+/// 深色主题下比卡片略亮、靠近 `track`，同样能看出是一枚可点击的控件。
+/// 明暗两套都由传入的 `Palette` 决定，随主题切换自动适配。
+pub fn button_fill(p: Palette) -> Color32 {
+    // 取卡片与激活态之间的中间灰：比卡片深一档、比选中态浅一档，
+    // 既能让按钮从近白的卡片里浮出来，又不会和分段控件的选中色撞色。
+    mix(p.card, p.card_active, 0.55)
+}
+
+/// 按钮 hover 态底色：到 `card_active`，再往强调色方向偏一点点。
+pub fn button_fill_hover(p: Palette, accent: Color32) -> Color32 {
+    mix(
+        mix(p.card, p.card_active, 0.85),
+        accent,
+        if p.dark { 0.10 } else { 0.08 },
+    )
+}
+
+/// 按钮按下态底色：比 hover 更深一档。
+pub fn button_fill_active(p: Palette, accent: Color32) -> Color32 {
+    mix(p.card_active, accent, if p.dark { 0.18 } else { 0.14 })
 }
 
 /// 解析 `#rrggbb` / `rrggbb` 为颜色；无效时返回 None。
@@ -1411,6 +1451,8 @@ pub fn blur_samples(strength: f32) -> Vec<(f32, f32, f32)> {
 /// 近处轻虚、清晰度高；越远模糊越强、透明度越低，到视野尽头 alpha→0，
 /// 歌词自然淡出并融入背景，形成「从近到远逐渐虚化」的景深。
 /// 纯函数，便于对渐变方向与边界做单测。
+/// 保留给重做中的「歌词效果」景深虚化使用；当前设置窗口撤掉了虚化控件，生产路径暂无调用方。
+#[allow(dead_code)]
 pub fn depth_blur_style(distance: f32, strength: f32) -> (f32, f32) {
     let s = strength.clamp(0.0, 1.0);
     let depth = (distance.max(0.0) / 3.2).clamp(0.0, 1.0);
