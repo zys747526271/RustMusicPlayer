@@ -12,7 +12,7 @@ docs/
 └── requirements/
     ├── REQ-001-ui-improvement.md      # 界面改进需求计划（主文档）
     ├── IMPLEMENTATION_TRACKER.md      # 本轮 12 大块/6 批次实施跟踪（状态/commit/完成分数）
-    └── CHANGELOG.md                   # 需求变更记录（按版本倒序，已记至 v3.6.2；v2.x 起为迭代记录号）
+    └── CHANGELOG.md                   # 需求变更记录（按版本倒序，已记至 v3.6.3；v2.x 起为迭代记录号）
 ```
 
 ## 其它文档

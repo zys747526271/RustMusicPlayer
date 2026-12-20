@@ -1197,6 +1197,9 @@ pub struct EffectChain<S> {
     last_version: u64,
     last_mode: u8,
     last_preset: u8,
+    /// 当前实际处理模式（DSP_FX / DSP_EQ / DSP_OFF）：sync 时缓存，
+    /// process_frame 直接使用，避免每帧读原子快照以及看到未配置的新 mode。
+    active_mode: u8,
     counter: usize,
 }
 
@@ -1221,6 +1224,7 @@ where
             last_version: u64::MAX,
             last_mode: u8::MAX,
             last_preset: u8::MAX,
+            active_mode: crate::media::fx_engine::DSP_OFF,
             counter: 0,
         };
         // 构造时立即同步一次：播放开始的第一帧就用当前配置（预设/均衡器），
@@ -1248,24 +1252,39 @@ where
         if !mode_changed && !preset_changed && !version_changed {
             return;
         }
+        let old_mode = self.last_mode;
+        let old_preset = self.last_preset;
         self.last_mode = snap.mode;
         self.last_preset = snap.preset;
         self.last_version = snap.version;
         match snap.mode {
             DSP_FX => {
-                // 预设或版本变化才重建；单纯退出再进入也 reset，杜绝残留。
-                self.fx
-                    .configure(snap.preset, self.sample_rate, snap.agc_enabled);
+                // 只有切预设 / 从其它模式进入才重建并清空混响与延迟线；单纯切换
+                // AGC 开关只更新开关，不截断尾音、不重置 AGC。
+                if self.active_mode != DSP_FX || snap.mode != old_mode || snap.preset != old_preset
+                {
+                    self.fx
+                        .configure(snap.preset, self.sample_rate, snap.agc_enabled);
+                    self.active_mode = DSP_FX;
+                } else {
+                    self.fx.set_agc_enabled(snap.agc_enabled);
+                }
             }
             DSP_EQ if snap.eq_enabled => {
+                // 重新进入 EQ（或首次）清一次历史状态；连续拖动只更新系数并
+                // 保留滤波器/AGC/Limiter 状态，避免每帧咔哒与 AGC 重启。
+                if self.active_mode != DSP_EQ {
+                    self.eq.reset_state();
+                }
                 self.eq.configure(
                     &snap.eq_gains,
                     snap.eq_preamp,
                     snap.version,
                     snap.agc_enabled,
                 );
+                self.active_mode = DSP_EQ;
             }
-            _ => {} // Off：不处理，状态保持（下次进入会 reset）
+            _ => self.active_mode = crate::media::fx_engine::DSP_OFF,
         }
     }
 
@@ -1273,12 +1292,11 @@ where
     fn process_frame(&mut self, l: Sample, r: Sample) -> (Sample, Sample) {
         use crate::media::dsp::StereoFrame;
         use crate::media::fx_engine::{DSP_EQ, DSP_FX};
-        let snap = self.control.snapshot();
         let frame = StereoFrame::new(l, r);
-        let out = match snap.mode {
+        let out = match self.active_mode {
             DSP_FX => self.fx.process(frame),
-            DSP_EQ if snap.eq_enabled => self.eq.process(frame),
-            _ => frame, // Off 或 EQ 关闭：彻底旁路
+            DSP_EQ => self.eq.process(frame),
+            _ => frame,
         };
         (out.l, out.r)
     }
@@ -1291,17 +1309,16 @@ where
     type Item = Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // 每 512 帧同步一次参数（与旧的实时生效节奏一致）。
+        // 先输出上一帧缓存的右声道，不计入帧同步计数。
+        if let Some(right) = self.pending_right.take() {
+            return Some(right);
+        }
+        // 每 512 个音频帧同步一次参数（立体声与单声道节奏一致）。
         if self.counter >= 512 {
             self.counter = 0;
             self.sync();
         }
         self.counter += 1;
-
-        // 先输出上一帧缓存的右声道。
-        if let Some(right) = self.pending_right.take() {
-            return Some(right);
-        }
 
         if self.channels < 2 {
             // 单声道：复制成 L=R 处理，只取左声道输出。
@@ -1342,10 +1359,10 @@ where
         self.inner.total_duration()
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        // seek 后 DSP 历史无意义，重置状态。
+        // seek 后 DSP 历史无意义：只清空滤波器/延迟/动态状态，保留当前预设与
+        // EQ 系数（旧实现把 EQ 重置为全 0dB，导致 seek 后均衡器失效）。
         self.fx.reset();
-        self.eq
-            .configure(&[0.0; 10], 0.0, self.last_version.wrapping_add(1), true);
+        self.eq.reset_state();
         self.pending_right = None;
         self.inner.try_seek(pos)
     }
@@ -1354,7 +1371,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::fx_engine::{DSP_FX, DSP_OFF, FX_BASS, FX_OFF, FX_SURROUND, FxControl};
+    use crate::media::fx_engine::{
+        DSP_EQ, DSP_FX, DSP_OFF, FX_BASS, FX_OFF, FX_SURROUND, FxControl,
+    };
 
     /// 端到端：原子快照切换预设，EffectChain 输出确实变化（无锁链路生效）。
     #[test]
@@ -1523,6 +1542,83 @@ mod tests {
             let peak = out.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             assert!(peak <= 1.0, "预设 {preset} 输出不得破音：peak={peak}");
         }
+    }
+
+    /// 可 seek 的立体声源：样本为交替 L/R 的 48k 正弦/数据。
+    struct SeekableStereoSource {
+        samples: Vec<f32>,
+        idx: usize,
+    }
+    impl SeekableStereoSource {
+        fn new(samples: Vec<f32>) -> Self {
+            Self { samples, idx: 0 }
+        }
+    }
+    impl Iterator for SeekableStereoSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            let v = self.samples.get(self.idx).copied();
+            if v.is_some() {
+                self.idx += 1;
+            }
+            v
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let rem = self.samples.len().saturating_sub(self.idx);
+            (rem, Some(rem))
+        }
+    }
+    impl Source for SeekableStereoSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+        fn channels(&self) -> ChannelCount {
+            std::num::NonZeroU16::new(2).unwrap()
+        }
+        fn sample_rate(&self) -> SampleRate {
+            std::num::NonZeroU32::new(48_000).unwrap()
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs_f64(
+                self.samples.len() as f64 / 2.0 / 48_000.0,
+            ))
+        }
+        fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+            let frame = (pos.as_secs_f64() * 48_000.0).round() as usize;
+            self.idx = (frame * 2).min(self.samples.len());
+            Ok(())
+        }
+    }
+
+    /// 回归：seek 不得把 EQ 配置清空（旧实现会重置成 0dB 且吞掉下一次调节）。
+    #[test]
+    fn seek_preserves_eq_configuration() {
+        let control = Arc::new(FxControl::new());
+        let mut gains = [0.0_f32; 10];
+        gains[5] = 12.0;
+        control.publish(DSP_EQ, 0, true, false, &gains, 0.0);
+        let mut samples = Vec::with_capacity(96_000);
+        for i in 0..48_000 {
+            let x = 0.05 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+            samples.push(x);
+            samples.push(x);
+        }
+        let mut chain = EffectChain::new(SeekableStereoSource::new(samples), control);
+        // 先处理一段让 EQ 进入工作状态。
+        for _ in 0..8_192 {
+            let _ = chain.next();
+        }
+        chain
+            .try_seek(Duration::from_millis(100))
+            .expect("test source seek should succeed");
+        let mut peak = 0.0_f32;
+        for _ in 0..28_800 {
+            if let Some(s) = chain.next() {
+                peak = peak.max(s.abs());
+            }
+        }
+        // 1kHz +12dB ≈ ×4，输入幅度 0.05 → 约 0.2；若被清零则只有约 0.05。
+        assert!(peak > 0.12, "seek 后 EQ 增益应保持: peak={peak}");
     }
 
     #[test]

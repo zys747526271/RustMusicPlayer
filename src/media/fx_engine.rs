@@ -163,8 +163,9 @@ const P_SMART: FxParams = FxParams {
 /// 超重低音：HP32 去次声、80Hz +3dB 低架 + 55Hz +4dB 峰值（Q0.8）+ 100Hz +2dB。
 /// 上一版 80Hz +6dB 宽低架会连带抬 150Hz 以上造成浑浊；改为「低架给量感、
 /// 峰值给下潜」的组合：55Hz 峰值集中提升下潜段，低架收敛到 +3dB 保整体力度。
-/// 带限谐波（60~120Hz 经 tanh）补"缺失基频"，让小喇叭也有下潜感，mix 很小
-/// 且被带通限制，避免奇次谐波泛滥成"电音"。压缩放宽到 2.5:1 减少泵感。
+/// 带限谐波（60~120Hz 经三次软饱和，只生成奇次谐波、不叠加基频）补"缺失基频"，
+/// 让小喇叭也有下潜感，mix 很小且被带通限制，避免奇次谐波泛滥成"电音"。
+/// 压缩放宽到 2.5:1 减少泵感。
 const P_BASS: FxParams = FxParams {
     key: "bass",
     label: "超重低音",
@@ -181,7 +182,7 @@ const P_BASS: FxParams = FxParams {
     mid_gain_db: 0.0,
     side_hp_hz: 0.0,
     side_peak: (0.0, 1.0, 0.0),
-    // 带限谐波：只取 60~120Hz 经 tanh，mix 0.12，补下潜不浑浊。
+    // 带限谐波：只取 60~120Hz 经三次软饱和谐波，mix 0.12，补下潜不浑浊。
     harm_hp_hz: 60.0,
     harm_lp_hz: 120.0,
     harm_drive: 1.4,
@@ -451,6 +452,11 @@ struct ReverbTail {
     feedback: [f32; 4],
     damp: f32, // 反馈路径低通系数：越大高频衰减越快，去金属音
     ap_feedback: f32,
+    /// 进入 comb 前的输入归一化。高反馈 comb 的稳态增益约 1/(1-feedback)，
+    /// 两个 comb 平均后不缩放会达到 6 倍以上（音乐厅 RT60=1s 时），导致湿声
+    /// 过响、泵动和限幅失真。按 `4 / Σ(1/(1-feedback_i))` 归一化到单声道稳态
+    /// 增益约 1，再按 reverb_mix 混合。
+    input_gain: f32,
     enabled: bool,
 }
 
@@ -466,6 +472,7 @@ impl ReverbTail {
             feedback: [0.0; 4],
             damp: 0.5,
             ap_feedback: 0.5,
+            input_gain: 0.25,
             enabled: false,
         }
     }
@@ -477,12 +484,17 @@ impl ReverbTail {
         }
         let scale = sample_rate / REVERB_REF_SR;
         let rt_samples = (rt60.max(0.1) * sample_rate).max(1.0);
+        let mut inv_gain_sum = 0.0_f32;
         for i in 0..4 {
             self.comb_delay[i] = COMB_BASE[i] * scale;
             // feedback 由 RT60 反推：衰减到 -60dB 所需的反馈系数。
             // 每个 comb 延迟不同，必须各自计算，不能共用最后一个值。
             self.feedback[i] = 10.0_f32.powf(-3.0 * self.comb_delay[i] / rt_samples);
+            inv_gain_sum += 1.0 / (1.0 - self.feedback[i]).max(1e-3);
         }
+        // 左右各两个 comb 取平均（*0.5），4 个 comb 的稳态总增益为
+        // `input_gain * 0.25 * inv_gain_sum`，设为 1 得 input_gain = 4 / sum。
+        self.input_gain = 4.0 / inv_gain_sum.max(1e-3);
         self.ap_delay = ALLPASS_BASE * scale;
         self.ap_feedback = 0.5;
         // 低通阻尼：反馈路径一阶低通，抑制高频共振（去金属音的关键）。
@@ -520,6 +532,8 @@ impl ReverbTail {
             return frame;
         }
         let (d, af) = (self.damp, self.ap_feedback);
+        let in_l = frame.l * self.input_gain;
+        let in_r = frame.r * self.input_gain;
         // 左右各 2 个 comb（交错分配互质延迟），叠加后乘 0.5 归一。
         let mut wl = 0.0_f32;
         let mut wr = 0.0_f32;
@@ -527,7 +541,7 @@ impl ReverbTail {
             let c = Self::comb(
                 &mut self.combs[i],
                 &mut self.comb_damp[i],
-                if i % 2 == 0 { frame.l } else { frame.r },
+                if i % 2 == 0 { in_l } else { in_r },
                 self.comb_delay[i],
                 self.feedback[i],
                 d,
@@ -583,8 +597,9 @@ pub struct FxProcessor {
     /// 在 62.5Hz 附近反相相消，右耳低频掉约 8dB，听感是左耳比右耳响。
     cross_l: ShortDelay,
     cross_r: ShortDelay,
-    early_l: EarlyReflections<8192, MAX_EARLY_TAPS>,
-    early_r: EarlyReflections<8192, MAX_EARLY_TAPS>,
+    /// 早期反射最长 137ms：@192k 需要 26304 samples，容量必须覆盖高采样率。
+    early_l: EarlyReflections<32768, MAX_EARLY_TAPS>,
+    early_r: EarlyReflections<32768, MAX_EARLY_TAPS>,
     /// 左右各一条预延迟线。上一版只有一条：`write_read(l)` 后紧接 `read()`
     /// 读的是同一位置，左右拿到同一个左声道样本，混响输入被单声道化。
     predelay_l: LongDelay,
@@ -592,11 +607,14 @@ pub struct FxProcessor {
     reverb: ReverbTail,
     // 动态
     transient_env: [EnvelopeFollower; 2],
-    comp: [Compressor; 2],
+    /// 立体声联动压缩器：左右共用同一检测器与增益，避免单侧瞬态导致声像偏移。
+    comp: Compressor,
     agc: Agc,
     limiter: Limiter,
     // 当前配置
     params: FxParams,
+    /// 关闭预设时直接旁路，避免每采样比较字符串。
+    bypass: bool,
     /// 设置页「自动增益补偿」开关：关闭后不做响度对齐（保留预设自身的 EQ/空间处理）。
     agc_enabled: bool,
 }
@@ -626,13 +644,11 @@ impl FxProcessor {
                 EnvelopeFollower::new(Detect::Peak, 2.0, 100.0, sample_rate),
                 EnvelopeFollower::new(Detect::Peak, 2.0, 100.0, sample_rate),
             ],
-            comp: [
-                Compressor::new(sample_rate, 0.0, 1.0, 10.0, 120.0, Detect::Rms),
-                Compressor::new(sample_rate, 0.0, 1.0, 10.0, 120.0, Detect::Rms),
-            ],
+            comp: Compressor::new(sample_rate, 0.0, 1.0, 10.0, 120.0, Detect::Rms),
             agc: Agc::new(sample_rate),
-            limiter: Limiter::new(sample_rate, 0.5, 300.0),
+            limiter: Limiter::new(sample_rate, 2.0, 300.0),
             params: P_OFF,
+            bypass: true,
             agc_enabled: true,
         };
         p.configure(0, sample_rate, true);
@@ -653,6 +669,7 @@ impl FxProcessor {
         self.sample_rate = sample_rate.max(8_000.0);
         self.params = *params_for(index);
         self.agc_enabled = agc_enabled;
+        self.bypass = self.params.key == "off";
         let p = self.params;
         let sr = self.sample_rate;
 
@@ -749,12 +766,12 @@ impl FxProcessor {
             p.side_peak.2,
         );
 
-        self.early_l = EarlyReflections::new(sr, &p.early_ms, &p.early_gain);
-        self.early_r = EarlyReflections::new(sr, &p.early_ms, &p.early_gain);
-        self.cross_l = ShortDelay::new();
-        self.cross_r = ShortDelay::new();
-        self.predelay_l = LongDelay::new();
-        self.predelay_r = LongDelay::new();
+        self.early_l.reconfigure(sr, &p.early_ms, &p.early_gain);
+        self.early_r.reconfigure(sr, &p.early_ms, &p.early_gain);
+        self.cross_l.reset();
+        self.cross_r.reset();
+        self.predelay_l.reset();
+        self.predelay_r.reset();
         self.reverb = ReverbTail::new();
         self.reverb.configure(sr, p.reverb_mix, p.reverb_rt60);
 
@@ -764,29 +781,16 @@ impl FxProcessor {
             Detect::Peak
         };
         if p.comp_ratio > 0.0 {
-            self.comp = [
-                Compressor::new(
-                    sr,
-                    p.comp_db,
-                    p.comp_ratio,
-                    p.comp_attack,
-                    p.comp_release,
-                    detect,
-                ),
-                Compressor::new(
-                    sr,
-                    p.comp_db,
-                    p.comp_ratio,
-                    p.comp_attack,
-                    p.comp_release,
-                    detect,
-                ),
-            ];
+            self.comp = Compressor::new(
+                sr,
+                p.comp_db,
+                p.comp_ratio,
+                p.comp_attack,
+                p.comp_release,
+                detect,
+            );
         } else {
-            self.comp = [
-                Compressor::new(sr, 0.0, 1.0, 10.0, 120.0, detect),
-                Compressor::new(sr, 0.0, 1.0, 10.0, 120.0, detect),
-            ];
+            self.comp = Compressor::new(sr, 0.0, 1.0, 10.0, 120.0, detect);
         }
         self.transient_env = [
             EnvelopeFollower::new(
@@ -803,16 +807,23 @@ impl FxProcessor {
             ),
         ];
         self.agc = Agc::new(sr);
-        self.limiter = Limiter::new(sr, 0.5, 300.0);
+        self.limiter = Limiter::new(sr, 2.0, 300.0);
+    }
+
+    /// 只更新 AGC 开关，不重置混响/延迟线状态（切换开关时不截断尾音）。
+    pub fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc_enabled = enabled;
     }
 
     /// 处理一帧立体声。
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
         let p = self.params;
-        if p.key == "off" {
+        if self.bypass {
             return frame; // 彻底旁路，无任何状态推进
         }
+        // 记录干声参考能量，供末尾相对 AGC 对齐响度（开/关音效音量一致）。
+        let ref_mono = ((frame.l * frame.l + frame.r * frame.r) * 0.5).sqrt();
 
         // 1. 每声道：高通 → 低架 → 高架 → peak1/2/3
         let mut l = self.hp[0].process_sample(frame.l);
@@ -828,12 +839,12 @@ impl FxProcessor {
         l = self.p3[0].process_sample(l);
         r = self.p3[1].process_sample(r);
 
-        // 2. 低频谐波激励：带通 → tanh 谐波 → 混回
+        // 2. 低频谐波激励：带通 → 三次软饱和谐波（去掉线性基频，仅补谐波）→ 混回
         if p.harm_mix > 0.0 {
             let bp_l = self.harm_lp[0].process_sample(self.harm_hp[0].process_sample(l));
             let bp_r = self.harm_lp[1].process_sample(self.harm_hp[1].process_sample(r));
-            let h_l = soft_clip(bp_l, p.harm_drive, SoftClipKind::Tanh) * p.harm_mix;
-            let h_r = soft_clip(bp_r, p.harm_drive, SoftClipKind::Tanh) * p.harm_mix;
+            let h_l = cubic_harmonic(bp_l, p.harm_drive * 2.0) * p.harm_mix;
+            let h_r = cubic_harmonic(bp_r, p.harm_drive * 2.0) * p.harm_mix;
             l += h_l;
             r += h_r;
         }
@@ -897,22 +908,22 @@ impl FxProcessor {
             r += tr.copysign(r);
         }
         if p.comp_ratio > 0.0 {
-            l = self.comp[0].process(l);
-            r = self.comp[1].process(r);
+            let (cl, cr) = self.comp.process_stereo(l, r);
+            l = cl;
+            r = cr;
         }
 
-        // 7. AGC（全局响度估计）
-        // 用左右声道的能量均值 sqrt((l²+r²)/2) 作为等效单声道送入 RMS 检测，
-        // 而非算术平均 (l+r)/2——后者在左右去相关（全景环绕）时会互相抵消、
-        // 低估响度导致增益过高。能量平均对声像/相位不敏感，各预设响度才能对齐。
+        // 7. AGC（长时相对响度估计：以处理前干声为参考）
+        // 左右能量均值 sqrt((l²+r²)/2) 对声像/相位不敏感；目标增益使输出
+        // 长时 RMS 贴近输入干声，关闭/开启音效及各预设之间响度一致。
         if p.agc && self.agc_enabled {
             let mono = ((l * l + r * r) * 0.5).sqrt();
-            let g = self.agc.process(mono);
+            let g = self.agc.process(ref_mono, mono);
             l *= g;
             r *= g;
         }
 
-        // 8. Limiter（强制，-0.3dBFS 天花板）
+        // 8. Limiter（强制，-0.3dBFS 天花板，2ms lookahead）
         self.limiter.process(StereoFrame::new(l, r))
     }
 
@@ -957,8 +968,9 @@ pub struct DspSnapshot {
     pub version: u64,
 }
 
-/// 无锁参数控制块：UI 侧 `publish` 写原子（release），音频回调 `snapshot` 读原子（acquire）。
-/// 版本 `version` 单调递增，回调据此判断是否需要重建滤波器系数。
+/// 无锁参数控制块：UI 侧 `publish` 用 seqlock 写（写开始 version 变奇数，
+/// 写完再变偶数），音频回调 `snapshot` 读前后两次 version 一致才采用，
+/// 杜绝 mode/增益撕裂读。version 每次发布 +2，仍保持单调递增。
 pub struct FxControl {
     mode: AtomicU8,
     preset: AtomicU8,
@@ -993,6 +1005,8 @@ impl FxControl {
         bands: &[f32; 10],
         preamp: f32,
     ) {
+        // 进入写临界区：version 变奇数（SeqCst 保证后续字段写入不会被重排到前面）。
+        self.version.fetch_add(1, Ordering::SeqCst);
         for i in 0..10 {
             self.eq_gains[i].store(bands[i].to_bits(), Ordering::Relaxed);
         }
@@ -1002,26 +1016,36 @@ impl FxControl {
             .store(if eq_enabled { 1 } else { 0 }, Ordering::Relaxed);
         self.agc_enabled
             .store(if agc_enabled { 1 } else { 0 }, Ordering::Relaxed);
-        // mode 最后写、version 最后递增（release），保证回调读到的参数一致。
         self.mode.store(mode, Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+        // 退出写临界区：version 变偶数，作为新快照的发布点。
+        self.version.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// 音频回调侧读取快照（无锁、无分配）。
+    /// 音频回调侧读取一致快照（无锁、无分配）。seqlock 重试直到前后 version 相同；
+    /// 写端只在设置变更时短暂进入临界区，正常一两次即可成功。
     #[inline]
     pub fn snapshot(&self) -> DspSnapshot {
-        let mut eq_gains = [0.0_f32; 10];
-        for i in 0..10 {
-            eq_gains[i] = f32::from_bits(self.eq_gains[i].load(Ordering::Relaxed));
-        }
-        DspSnapshot {
-            mode: self.mode.load(Ordering::Relaxed),
-            preset: self.preset.load(Ordering::Relaxed),
-            eq_enabled: self.eq_enabled.load(Ordering::Relaxed) != 0,
-            agc_enabled: self.agc_enabled.load(Ordering::Relaxed) != 0,
-            eq_gains,
-            eq_preamp: f32::from_bits(self.eq_preamp.load(Ordering::Relaxed)),
-            version: self.version.load(Ordering::Acquire),
+        loop {
+            let v1 = self.version.load(Ordering::SeqCst);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let eq_gains =
+                std::array::from_fn(|i| f32::from_bits(self.eq_gains[i].load(Ordering::Relaxed)));
+            let snap = DspSnapshot {
+                mode: self.mode.load(Ordering::Relaxed),
+                preset: self.preset.load(Ordering::Relaxed),
+                eq_enabled: self.eq_enabled.load(Ordering::Relaxed) != 0,
+                agc_enabled: self.agc_enabled.load(Ordering::Relaxed) != 0,
+                eq_gains,
+                eq_preamp: f32::from_bits(self.eq_preamp.load(Ordering::Relaxed)),
+                version: v1,
+            };
+            if self.version.load(Ordering::SeqCst) == v1 {
+                return snap;
+            }
+            std::hint::spin_loop();
         }
     }
 }
@@ -1062,12 +1086,14 @@ impl EqProcessor {
             preamp: 1.0,
             agc: Agc::new(sample_rate),
             agc_enabled: true,
-            limiter: Limiter::new(sample_rate, 0.5, 300.0),
+            limiter: Limiter::new(sample_rate, 2.0, 300.0),
             version: u64::MAX,
         }
     }
 
     /// 当用户调整增益（version 变化）时重建系数。
+    /// 连续拖动只更新系数并保留滤波器 / AGC / Limiter 状态，避免每帧清零
+    /// 造成咔哒声、AGC 反复从 1.0 重启；首次配置时由调用方先 reset_state。
     pub fn configure(
         &mut self,
         gains: &[f32; 10],
@@ -1078,18 +1104,43 @@ impl EqProcessor {
         if version == self.version {
             return;
         }
+        let first = self.version == u64::MAX;
         self.version = version;
         self.agc_enabled = agc_enabled;
         self.preamp = db_to_linear(preamp_db);
         for b in 0..10 {
             for ch in 0..2 {
-                self.bands[b][ch].configure(
-                    BiquadKind::Peak,
-                    self.sample_rate,
-                    Self::BANDS[b],
-                    Self::QS[b],
-                    gains[b],
-                );
+                if first {
+                    self.bands[b][ch].configure(
+                        BiquadKind::Peak,
+                        self.sample_rate,
+                        Self::BANDS[b],
+                        Self::QS[b],
+                        gains[b],
+                    );
+                } else {
+                    // 保留滤波器历史状态，仅更新系数。
+                    self.bands[b][ch].update_coefficients(
+                        BiquadKind::Peak,
+                        self.sample_rate,
+                        Self::BANDS[b],
+                        Self::QS[b],
+                        gains[b],
+                    );
+                }
+            }
+        }
+        if first {
+            self.agc.reset();
+            self.limiter.reset();
+        }
+    }
+
+    /// 清空全部动态/滤波历史状态但保留当前系数与 version（seek / 重新进入 EQ 用）。
+    pub fn reset_state(&mut self) {
+        for bands in &mut self.bands {
+            for band in bands {
+                band.reset();
             }
         }
         self.agc.reset();
@@ -1098,6 +1149,9 @@ impl EqProcessor {
 
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
+        // 参考输入 = 干声 × 前置增益，AGC 只补偿均衡后的净提升，不抵消静态
+        // 前置增益衰减，同时保证开/关 EQ 音量接近。
+        let ref_mono = ((frame.l * frame.l + frame.r * frame.r) * 0.5).sqrt() * self.preamp;
         let mut l = frame.l * self.preamp;
         let mut r = frame.r * self.preamp;
         for b in 0..10 {
@@ -1106,7 +1160,7 @@ impl EqProcessor {
         }
         if self.agc_enabled {
             let mono = ((l * l + r * r) * 0.5).sqrt();
-            let g = self.agc.process(mono);
+            let g = self.agc.process(ref_mono, mono);
             l *= g;
             r *= g;
         }
@@ -1556,5 +1610,85 @@ mod tests {
             "各预设 AGC 后响度跨度应 ≤3dB（±1.5dB），实测 {:.2}dB",
             spread_db
         );
+    }
+
+    #[test]
+    fn hall_reverb_wet_gain_is_normalized() {
+        let mut reverb = ReverbTail::new();
+        reverb.configure(SR, 0.22, 1.0);
+        let mut last = StereoFrame::new(0.0, 0.0);
+        for _ in 0..(SR * 2.0) as usize {
+            last = reverb.process(StereoFrame::new(0.1, 0.1));
+        }
+        // 归一化后湿声稳态应接近输入（不再被高反馈 comb 放大 6 倍）。
+        assert!(
+            (last.l - 0.1).abs() < 0.02 && (last.r - 0.1).abs() < 0.02,
+            "音乐厅混响湿声稳态增益应约 1: {:.3} / {:.3}",
+            last.l,
+            last.r
+        );
+    }
+
+    #[test]
+    fn fx_control_snapshot_is_consistent() {
+        use std::sync::Arc;
+        let control = Arc::new(FxControl::new());
+        let bands_a = [1.0; 10];
+        let bands_b = [-2.0; 10];
+        control.publish(DSP_FX, 3, true, true, &bands_a, 2.0);
+        let writer_control = control.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..20_000 {
+                if i % 2 == 0 {
+                    writer_control.publish(DSP_FX, 3, true, true, &bands_a, 2.0);
+                } else {
+                    writer_control.publish(DSP_EQ, 5, false, false, &bands_b, -3.0);
+                }
+            }
+        });
+        for _ in 0..20_000 {
+            let snap = control.snapshot();
+            if snap.preset == 3 {
+                assert_eq!(snap.mode, DSP_FX);
+                assert!(snap.eq_enabled && snap.agc_enabled);
+                assert_eq!(snap.eq_preamp, 2.0);
+                assert_eq!(snap.eq_gains[0], 1.0);
+            } else {
+                assert_eq!(snap.preset, 5, "不应出现撕裂预设: {snap:?}");
+                assert_eq!(snap.mode, DSP_EQ);
+                assert!(!snap.eq_enabled && !snap.agc_enabled);
+                assert_eq!(snap.eq_preamp, -3.0);
+                assert_eq!(snap.eq_gains[0], -2.0);
+            }
+        }
+        writer.join().expect("writer thread");
+        let snap = control.snapshot();
+        assert!(
+            snap.version & 1 == 0,
+            "写完 version 应为偶数: {}",
+            snap.version
+        );
+    }
+
+    #[test]
+    fn eq_reset_state_preserves_configured_gain() {
+        let mut eq = EqProcessor::new(SR);
+        let mut gains = [0.0_f32; 10];
+        gains[5] = 12.0;
+        eq.configure(&gains, 0.0, 7, false);
+        for i in 0..4_000 {
+            let x = 0.05 * (std::f32::consts::TAU * 1_000.0 * i as f32 / SR).sin();
+            eq.process(StereoFrame::new(x, x));
+        }
+        eq.reset_state();
+        assert_eq!(eq.version, 7, "reset_state 不应改动 version");
+        let mut peak = 0.0_f32;
+        for i in 0..4_000 {
+            let x = 0.05 * (std::f32::consts::TAU * 1_000.0 * i as f32 / SR).sin();
+            let out = eq.process(StereoFrame::new(x, x));
+            peak = peak.max(out.l.abs());
+        }
+        // +12dB 约 4 倍；被清零成平直时峰值只会约 0.05。
+        assert!(peak > 0.14, "reset_state 后 EQ 增益应保留: peak={peak}");
     }
 }

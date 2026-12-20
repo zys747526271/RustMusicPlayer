@@ -223,9 +223,10 @@ impl AudioEngine {
             DspMode::Eq => (DSP_EQ, 0),
             DspMode::Off => (DSP_OFF, 0),
         };
-        // 前置增益：EQ 模式用手动值；FX 模式由引擎内部处理，这里传 0。
+        // 前置增益：EQ 模式应用自动增益补偿后的 preamp（按正增益衰减余量）；
+        // FX 模式由引擎相对 AGC 处理，这里传 0。
         let preamp = if settings.dsp_mode == DspMode::Eq {
-            settings.preamp
+            settings.compensated_preamp_db()
         } else {
             0.0
         };

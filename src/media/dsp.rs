@@ -87,6 +87,31 @@ impl Biquad {
         q: f32,
         gain_db: f32,
     ) {
+        self.set_coefficients(kind, sample_rate, freq, q, gain_db);
+        self.reset();
+    }
+
+    /// 只更新系数、保留滤波器历史状态（参数拖动/连续调参用，避免重建时清零
+    /// 状态产生咔哒声；切换预设或 seek 时仍应调用 `configure` 彻底重置）。
+    pub fn update_coefficients(
+        &mut self,
+        kind: BiquadKind,
+        sample_rate: f32,
+        freq: f32,
+        q: f32,
+        gain_db: f32,
+    ) {
+        self.set_coefficients(kind, sample_rate, freq, q, gain_db);
+    }
+
+    fn set_coefficients(
+        &mut self,
+        kind: BiquadKind,
+        sample_rate: f32,
+        freq: f32,
+        q: f32,
+        gain_db: f32,
+    ) {
         let fs = sample_rate.max(8_000.0) as f64;
         let f0 = (freq as f64).clamp(10.0, fs * 0.45);
         let w0 = std::f64::consts::TAU * f0 / fs;
@@ -175,7 +200,6 @@ impl Biquad {
         self.b2 = b2 * inv;
         self.a1 = a1 * inv;
         self.a2 = a2 * inv;
-        self.reset();
     }
 
     /// 处理单个采样。内部 f64 累加，输出回转 f32。
@@ -347,6 +371,14 @@ pub fn soft_clip(x: f32, drive: f32, kind: SoftClipKind) -> f32 {
     }
 }
 
+/// 纯奇次（以三次为主）谐波发生器：去掉线性基频项，小信号近似三次方增长，
+/// 大信号软钳到 ±1。用于低音激励补小喇叭下潜而不额外抬升原始基频。
+#[inline]
+pub fn cubic_harmonic(x: f32, drive: f32) -> f32 {
+    let a = (x * drive.max(0.0)).clamp(-1.0, 1.0);
+    a * a * a
+}
+
 // ---------------------------------------------------------------------------
 // 5. 立体声 / MidSide
 // ---------------------------------------------------------------------------
@@ -403,32 +435,44 @@ impl StereoWidth {
 // 6. Limiter（峰值限幅，阈值 -0.3dBFS，带 attack/release）
 // ---------------------------------------------------------------------------
 
-/// 峰值限幅器：Gain Computer + 硬天花板。保证输出峰值 ≤ -0.3dBFS。
+/// 峰值限幅器：2ms lookahead + 平滑增益 + 硬天花板，保证输出峰值 ≤ -0.3dBFS。
 ///
-/// 抽动根因（上一版）：desired 由每帧瞬时峰值计算，鼓点一来 desired 猛降、
-/// 间隙又瞬间回 1.0，`safe = gain.min(desired)` 让 gain 平滑形同虚设，
-/// 输出跟着鼓点一压一放形成呼吸声。
-///
-/// 修复：desired 改由**峰值包络**（快 attack 抓瞬态、慢 release 不追间隙）
-/// 驱动，包络稳定后增益才平滑变化；硬天花板仍保留，杜绝任何单帧过冲。
+/// 旧版 `gain.min(desired).min(instant)` 让 attack 平滑形同虚设，并逐采样
+/// `threshold / peak`，瞬态会平顶削波。现在：
+/// - 输入先经过 lookahead 延迟线，检测到峰值后提前开始压增益；
+/// - 峰值包络瞬时 attack 抓峰值、约 120ms release 保持；增益按 lookahead
+///   时间常数平滑压下去，release 沿用慢速恢复；
+/// - 输出端仍做瞬时兜底（仅处理平滑剩余的极小过冲），因此数学上绝不越界。
 #[derive(Clone, Copy, Debug)]
 pub struct Limiter {
     threshold: f32,
+    lookahead_samples: f32,
     gain: f32,
-    peak_env: EnvelopeFollower,
+    peak_env: f32,
+    peak_release_coef: f32,
     attack_coef: f32,
     release_coef: f32,
+    delay_l: DelayLine<512>,
+    delay_r: DelayLine<512>,
 }
 
 impl Limiter {
-    pub fn new(sample_rate: f32, attack_ms: f32, release_ms: f32) -> Self {
+    /// `lookahead_ms` 为预读延迟（约 1~5ms）；`release_ms` 为增益恢复时间常数。
+    pub fn new(sample_rate: f32, lookahead_ms: f32, release_ms: f32) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        let lookahead_ms = lookahead_ms.clamp(0.1, 10.0);
+        let lookahead_samples = (lookahead_ms / 1000.0 * sr).round().clamp(1.0, 511.0);
         Self {
             threshold: db_to_linear(LIMITER_THRESHOLD_DB),
+            lookahead_samples,
             gain: 1.0,
-            // 峰值包络：attack 用传入值（抓瞬态），release 固定 300ms（不追间隙）。
-            peak_env: EnvelopeFollower::new(Detect::Peak, attack_ms, 300.0, sample_rate),
-            attack_coef: smoothing_alpha(attack_ms, sample_rate),
-            release_coef: smoothing_alpha(release_ms, sample_rate),
+            peak_env: 0.0,
+            peak_release_coef: smoothing_alpha(120.0, sr),
+            // 让增益在 lookahead 时间内基本收敛（约 3τ 达到 95%）。
+            attack_coef: smoothing_alpha((lookahead_ms / 3.0).max(0.05), sr),
+            release_coef: smoothing_alpha(release_ms, sr),
+            delay_l: DelayLine::new(),
+            delay_r: DelayLine::new(),
         }
     }
 
@@ -436,9 +480,14 @@ impl Limiter {
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
         let peak = frame.l.abs().max(frame.r.abs());
-        let env = self.peak_env.process(peak);
-        let desired = if env > self.threshold {
-            self.threshold / env
+        // 瞬间抓住新峰值，峰值回落时缓慢释放。
+        if peak > self.peak_env {
+            self.peak_env = peak;
+        } else {
+            self.peak_env += (peak - self.peak_env) * self.peak_release_coef;
+        }
+        let desired = if self.peak_env > self.threshold {
+            self.threshold / self.peak_env
         } else {
             1.0
         };
@@ -448,24 +497,30 @@ impl Limiter {
             self.release_coef
         };
         self.gain += (desired - self.gain) * coef;
-        // 硬天花板：包络 attack 有延迟，瞬态峰值来时包络可能还没跟上，
-        // 因此除平滑 gain 外，再对当前瞬时峰值做一次兜底，杜绝任何单帧过冲。
-        let instant = if peak > self.threshold {
-            self.threshold / peak
+
+        // 读取 lookahead 延迟后的信号再施加平滑增益。
+        let dl = self.delay_l.write_read(frame.l, self.lookahead_samples);
+        let dr = self.delay_r.write_read(frame.r, self.lookahead_samples);
+        let delayed_peak = dl.abs().max(dr.abs());
+        // 硬天花板兜底：平滑收敛剩余的小过冲绝不允许越过阈值。
+        let instant = if delayed_peak > self.threshold {
+            self.threshold / delayed_peak
         } else {
             1.0
         };
-        let safe = self.gain.min(desired).min(instant);
+        let safe = self.gain.min(instant);
         StereoFrame {
-            l: (frame.l * safe).clamp(-1.0, 1.0),
-            r: (frame.r * safe).clamp(-1.0, 1.0),
+            l: (dl * safe).clamp(-1.0, 1.0),
+            r: (dr * safe).clamp(-1.0, 1.0),
         }
     }
 
     #[inline]
     pub fn reset(&mut self) {
         self.gain = 1.0;
-        self.peak_env.reset();
+        self.peak_env = 0.0;
+        self.delay_l.reset();
+        self.delay_r.reset();
     }
 }
 
@@ -478,31 +533,45 @@ impl Limiter {
 #[derive(Clone, Copy, Debug)]
 pub struct EarlyReflections<const N: usize, const T: usize> {
     line: DelayLine<N>,
-    taps: [(f32, f32); T], // (delay_samples, gain)
+    taps: [(f32, f32); T], // (delay_samples, gain)，只保留有效抽头
+    active: usize,
 }
 
 impl<const N: usize, const T: usize> EarlyReflections<N, T> {
     /// `taps_ms` 与 `gains` 等长，逐个换算为采样延迟。
     pub fn new(sample_rate: f32, taps_ms: &[f32; T], gains: &[f32; T]) -> Self {
-        let mut taps = [(0.0_f32, 0.0_f32); T];
-        for i in 0..T {
-            taps[i] = (
-                taps_ms[i].max(0.0) / 1000.0 * sample_rate.max(8_000.0),
-                gains[i],
-            );
-        }
-        Self {
+        let mut er = Self {
             line: DelayLine::<N>::new(),
-            taps,
+            taps: [(0.0_f32, 0.0_f32); T],
+            active: 0,
+        };
+        er.reconfigure(sample_rate, taps_ms, gains);
+        er
+    }
+
+    /// 原地重新配置（避免 128KB 延迟线在音频回调里构造临时对象）；
+    /// 只登记增益非零且延迟 > 0 的抽头，`process` 不再遍历空抽头。
+    pub fn reconfigure(&mut self, sample_rate: f32, taps_ms: &[f32; T], gains: &[f32; T]) {
+        self.line.reset();
+        self.active = 0;
+        self.taps = [(0.0_f32, 0.0_f32); T];
+        for i in 0..T {
+            let delay = taps_ms[i].max(0.0) / 1000.0 * sample_rate.max(8_000.0);
+            let gain = gains[i];
+            // 超过容量时钳制会堆到同一抽头，配置期直接丢弃并保持确定性。
+            if delay > 0.0 && gain.abs() > 1e-9 && self.active < T {
+                self.taps[self.active] = (delay.min((N - 1) as f32), gain);
+                self.active += 1;
+            }
         }
     }
 
-    /// 写入当前采样，返回所有抽头的湿声之和。
+    /// 写入当前采样，返回所有有效抽头的湿声之和。
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         self.line.write(x);
         let mut wet = 0.0_f32;
-        for &(delay, gain) in &self.taps {
+        for &(delay, gain) in &self.taps[..self.active] {
             wet += self.line.read(delay) * gain;
         }
         wet
@@ -548,10 +617,9 @@ impl Compressor {
         }
     }
 
-    /// 输入采样，返回压缩后采样。
     #[inline]
-    pub fn process(&mut self, x: f32) -> f32 {
-        let env = self.detector.process(x);
+    fn next_gain(&mut self, detector_input: f32) -> f32 {
+        let env = self.detector.process(detector_input);
         let desired = if env > self.threshold {
             // dB 域增益衰减：over_db * (1 - 1/ratio)，负分贝。
             let over_db = 20.0 * (env / self.threshold).log10();
@@ -565,7 +633,25 @@ impl Compressor {
             self.release_coef
         };
         self.gain += (desired - self.gain) * coef;
-        x * self.gain
+        self.gain
+    }
+
+    /// 单声道处理。
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let gain = self.next_gain(x);
+        x * gain
+    }
+
+    /// 立体声联动处理：左右共用同一检测器与增益，避免单侧瞬态导致声像偏移。
+    #[inline]
+    pub fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let input = match self.detector.detect {
+            Detect::Rms => ((l * l + r * r) * 0.5).sqrt(),
+            Detect::Peak => l.abs().max(r.abs()),
+        };
+        let gain = self.next_gain(input);
+        (l * gain, r * gain)
     }
 
     #[inline]
@@ -579,56 +665,63 @@ impl Compressor {
 // 9. Agc（自动增益补偿：长时响度对齐，跟不上节拍、无 pumping）
 // ---------------------------------------------------------------------------
 
-/// 自动增益补偿：用较慢的 RMS 包络估计长时响度，向目标 -13dBFS 收敛。
+/// 自动增益补偿：长时 RMS 相对响度对齐（输出对标输入），静音门限保持。
 ///
-/// 听感要点（上一版的问题是 pumping，即"一会儿大一会儿小"）：
-/// - **方向**：信号变响需要压低增益时用快速 attack（防过响），信号变轻需要
-///   恢复增益时用慢速 release（不追着停顿猛拉）。上一版把两者写反了。
-/// - **时间常数**：检测 1000ms + attack 200ms / release 2000ms。检测窗从
-///   300ms 拉长到 1000ms，慢到彻底跟不上鼓点与句间停顿，只对齐长时响度；
-///   300ms 能跟上鼓点，会把音乐动态压成呼吸声。
-/// - **增益范围**：-6dB ~ +3dB。目标 -13dBFS 接近主流母带 RMS（-12~-9），
-///   增益因此接近 1，开/关音效的音量差基本消失。上限 +3dB 防止安静曲目被拉爆；
-///   下限 -6dB 用于压住空间类预设（全景环绕 / 音乐厅）叠加后的能量抬升。
+/// 设计要点：
+/// - **相对对齐而不是绝对目标**：旧版把输出一律拉向 -13dBFS，导致打开音效后
+///   比原声整体轻 1~4dB；现在同时跟踪处理前的参考信号和处理后的输出，
+///   目标增益 = 参考 RMS / 输出 RMS，效果是抵消音效链的净增益差、开关音效
+///   音量基本一致，各预设之间也更统一。
+/// - **静音门限**：参考或输出包络低于 -50dBFS 时保持当前增益，不再向 +3dB
+///   爬升，避免长静音/停顿时增益冲高、音乐回来时突然过响和抽动。
+/// - **时间常数**：检测 1000ms 长时包络；压低 200ms、恢复 1500ms，
+///   跟不上的鼓点不会产生 pumping。
+/// - **增益范围**：-6dB ~ +3dB，防止大增益差或安静曲目被过度拉扯。
 #[derive(Clone, Copy, Debug)]
 pub struct Agc {
-    detector: EnvelopeFollower,
-    target: f32, // -13dBFS 线性
+    reference_detector: EnvelopeFollower,
+    output_detector: EnvelopeFollower,
     gain: f32,
     attack_coef: f32,
     release_coef: f32,
+    floor: f32,
 }
 
 impl Agc {
-    pub const TARGET_DB: f32 = -13.0;
     pub const MIN_GAIN_DB: f32 = -6.0;
     pub const MAX_GAIN_DB: f32 = 3.0;
+    /// 低于 -50dBFS 视为静音并保持增益。
+    pub const SILENCE_FLOOR_DB: f32 = -50.0;
 
     pub fn new(sample_rate: f32) -> Self {
         Self {
-            detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
-            target: db_to_linear(Self::TARGET_DB),
+            reference_detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
+            output_detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
             gain: 1.0,
-            // 压低快、恢复慢：这才能避免安静处被快速拉高、音乐进来又被慢压。
-            attack_coef: smoothing_alpha(200.0, sample_rate),
-            release_coef: smoothing_alpha(2_000.0, sample_rate),
+            // 压低快、恢复慢：相对 AGC 的目标已由 1s 长时包络决定，attack 用 15ms
+            // 快速收敛（避免段落起始 / 静音后重新进入时的短暂过响），release 保持慢速。
+            attack_coef: smoothing_alpha(15.0, sample_rate),
+            release_coef: smoothing_alpha(1_500.0, sample_rate),
+            floor: db_to_linear(Self::SILENCE_FLOOR_DB),
         }
     }
 
-    /// 用立体声能量均值估计响度，返回应施加的增益（调用方在 Limiter 前施加）。
+    /// `reference` 为处理前参考响度，`output` 为应用 AGC 前的输出响度
+    /// （均为左右声道能量均值），返回应施加的增益（调用方在 Limiter 前施加）。
     #[inline]
-    pub fn process(&mut self, mono: f32) -> f32 {
-        let env = self.detector.process(mono);
-        let desired = if env > 1e-5 {
-            (self.target / env).clamp(
-                db_to_linear(Self::MIN_GAIN_DB),
-                db_to_linear(Self::MAX_GAIN_DB),
-            )
-        } else {
-            1.0
-        };
-        // desired < gain 表示要压低（变响）→ 快 attack；
-        // desired > gain 表示要恢复（变轻）→ 慢 release。
+    pub fn process(&mut self, reference: f32, output: f32) -> f32 {
+        let ref_env = self.reference_detector.process(reference);
+        let out_env = self.output_detector.process(output);
+        // 静音门限：保持当前增益，杜绝停顿后增益冲高。
+        if ref_env < self.floor || out_env < self.floor {
+            return self.gain;
+        }
+        let desired = (ref_env / out_env).clamp(
+            db_to_linear(Self::MIN_GAIN_DB),
+            db_to_linear(Self::MAX_GAIN_DB),
+        );
+        // desired < gain 表示要压低 → 快 attack；
+        // desired > gain 表示要恢复 → 慢 release。
         let coef = if desired < self.gain {
             self.attack_coef
         } else {
@@ -639,8 +732,14 @@ impl Agc {
     }
 
     #[inline]
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
-        self.detector.reset();
+        self.reference_detector.reset();
+        self.output_detector.reset();
         self.gain = 1.0;
     }
 }
@@ -799,7 +898,7 @@ mod tests {
 
     #[test]
     fn limiter_enforces_ceiling() {
-        let mut limiter = Limiter::new(SR, 0.5, 300.0);
+        let mut limiter = Limiter::new(SR, 2.0, 300.0);
         let ceiling = db_to_linear(LIMITER_THRESHOLD_DB);
         let mut max_out = 0.0_f32;
         // 大幅瞬态 + 持续满幅，任何一帧都不得越界。
@@ -812,6 +911,28 @@ mod tests {
             max_out <= ceiling + 1e-6,
             "限幅后峰值不得超过 -0.3dBFS: {max_out} > {ceiling}"
         );
+    }
+
+    #[test]
+    fn limiter_lookahead_delays_output_and_keeps_small_signal() {
+        let mut limiter = Limiter::new(SR, 2.0, 300.0);
+        // 2ms @48k = 96 samples lookahead
+        let mut first_nonzero = None;
+        let mut last = 0.0;
+        for i in 0..300 {
+            let x = 0.1; // 低于阈值，不应被压缩
+            let out = limiter.process(StereoFrame::new(x, x));
+            if first_nonzero.is_none() && out.l.abs() > 1e-6 {
+                first_nonzero = Some(i);
+            }
+            last = out.l;
+        }
+        let delay = first_nonzero.expect("lookahead 应有明确延迟");
+        assert!(
+            (delay as i32 - 96).abs() <= 1,
+            "lookahead 延迟应约 96 采样: {delay}"
+        );
+        assert!((last - 0.1).abs() < 1e-4, "阈值以下信号应原样通过: {last}");
     }
 
     #[test]
@@ -828,5 +949,82 @@ mod tests {
             }
         }
         assert!(first_wet < 1e-6, "预延迟期内不应有早期反射");
+    }
+
+    #[test]
+    fn early_reflections_supports_hall_tail_at_192k() {
+        // 137ms @192k = 26304 samples，必须超过旧 8192 容量且不被钳制。
+        let taps_ms = [109.0, 137.0];
+        let gains = [0.15, 0.2];
+        let mut er = EarlyReflections::<32768, 2>::new(192_000.0, &taps_ms, &gains);
+        let target = (137.0 / 1000.0 * 192_000.0) as usize;
+        let mut at_target = 0.0_f32;
+        let mut before = 0.0_f32;
+        for i in 0..=target {
+            let wet = er.process(if i == 0 { 1.0 } else { 0.0 });
+            if i == target - 1000 {
+                before = before.max(wet.abs());
+            }
+            if i == target {
+                at_target = wet;
+            }
+        }
+        assert!(before < 1e-6, "137ms 抽头之前不应提前出现: {before}");
+        assert!(
+            (at_target - 0.2).abs() < 1e-3,
+            "137ms 抽头应完整保留: {at_target}"
+        );
+    }
+
+    #[test]
+    fn compressor_stereo_is_linked() {
+        let mut comp = Compressor::new(SR, -20.0, 4.0, 5.0, 100.0, Detect::Rms);
+        let (l, r) = (0.8_f32, 0.1_f32);
+        let mut out_l = 0.0;
+        let mut out_r = 0.0;
+        for _ in 0..(SR * 0.3) as usize {
+            (out_l, out_r) = comp.process_stereo(l, r);
+        }
+        // 联动后左右共用同一增益，比例保持不变（未联动时左声道会被压得更多）。
+        let ratio_in = l / r;
+        let ratio_out = out_l / out_r;
+        assert!(
+            (ratio_out - ratio_in).abs() < 0.05,
+            "立体声联动应保持左右比例: in={ratio_in} out={ratio_out}"
+        );
+        assert!(out_l < l, "超过阈值时应产生压缩: {out_l}");
+    }
+
+    #[test]
+    fn agc_holds_gain_through_long_silence() {
+        let mut agc = Agc::new(SR);
+        // 参考 0.2、输出 0.4 → 稳态目标增益约 0.5。
+        for _ in 0..(SR * 2.0) as usize {
+            agc.process(0.2, 0.4);
+        }
+        let warmed = agc.gain();
+        assert!((warmed - 0.5).abs() < 0.05, "AGC 应收敛到约 0.5: {warmed}");
+        for _ in 0..(SR * 6.0) as usize {
+            agc.process(0.0, 0.0);
+        }
+        let after_silence = agc.gain();
+        assert!(
+            (after_silence - warmed).abs() < 1e-4,
+            "长静音后应保持增益、不得向 +3dB 爬升: before={warmed} after={after_silence}"
+        );
+    }
+
+    #[test]
+    fn cubic_harmonic_is_bounded_and_nonlinear() {
+        assert_eq!(cubic_harmonic(0.0, 4.0), 0.0);
+        assert!(cubic_harmonic(10.0, 4.0) <= 1.0);
+        assert!(cubic_harmonic(-10.0, 4.0) >= -1.0);
+        // 小信号为三次方：幅度翻倍 → 输出约 ×8，不携带线性基频项。
+        let a = cubic_harmonic(0.02, 3.0);
+        let b = cubic_harmonic(0.04, 3.0);
+        assert!(
+            (b / a - 8.0).abs() < 0.2,
+            "三次谐波小信号应按 x³ 增长: {a} {b}"
+        );
     }
 }

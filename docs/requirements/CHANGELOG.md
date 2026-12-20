@@ -2,6 +2,27 @@
 
 按版本倒序记录。每条包含：版本、日期、变更需求、变更类型、原因。
 
+## v3.6.3 — 2026-12-20
+
+三十七轮｜音效 DSP 全面审查修复：确定性 Bug + 算法/听感优化 + 并发/性能加固。
+
+- 变更类型：Bug 修复 + 算法优化 + 并发/性能优化。
+- 原因：用户要求检查音效算法是否存在 Bug 与可优化点，并确认「Bug、算法与听感优化、并发与性能」全部落地。
+- 改动：
+  1. **seek 后 EQ 失效修复**：`EqProcessor` 新增 `reset_state()`（只清滤波/AGC/Limiter 历史状态，保留系数与 version）；`EffectChain::try_seek` 改用它，不再把 EQ 重置成 0dB 并吞掉下一次调节；补回归测试。
+  2. **连续调参不再重置 DSP 状态**：`Biquad` 新增 `update_coefficients()` 保留滤波器历史；`EqProcessor::configure` 连续拖动只更新系数，不重置 AGC/Limiter，切回 EQ 或 seek 时才清一次状态；FX 模式切换「自动增益补偿」只调用 `set_agc_enabled`，不截断混响尾音与延迟线。
+  3. **AGC 相对响度 + 静音门限**：重做 `Agc` 为「参考干声 RMS / 处理输出 RMS」相对对齐并带 -50dBFS 静音门限（静音时保持增益），attack 15ms / release 1.5s；解决长静音后增益冲到 +3dB 的抽动，以及开/关音效整体音量差 1~4dB 的问题；新增长静音保持测试。
+  4. **自动增益补偿接线**：`AudioEngine::set_eq` 在 EQ 模式传入 `settings.compensated_preamp_db()`，让「按净增益反向补偿前置增益」真正生效。
+  5. **混响湿声归一化**：`ReverbTail` 按 `4 / Σ(1/(1-feedback_i))` 计算 `input_gain`，使高 RT60 下 comb 湿声稳态增益约 1，修复虚拟音乐厅湿声被放大 ~6 倍导致发浑/泵动/限幅失真；新增湿声稳态增益测试。
+  6. **Limiter 改造**：改为 2ms lookahead 延迟线 + 瞬时峰值捕获/120ms 峰值保持 + 平滑增益 + 末端硬天花板兜底，去掉逐采样硬削与失效的 attack 平滑；新增延迟/直通与天花板测试。
+  7. **立体声联动压缩**：`Compressor` 新增 `process_stereo()`，左右共用检测器与增益，保持声像/声道比例；新增联动测试。
+  8. **低音谐波激励改进**：`dsp::cubic_harmonic` 生成不含线性基频的三次奇次谐波，超重低音改用 `harm_drive × 2` 驱动，小喇叭谐波补偿更明确且不直接抬升原基频。
+  9. **高采样率早期反射修复**：`EarlyReflections` 缓冲容量提升到 32768（覆盖 137ms@192k），改为原地 `reconfigure` 并只遍历有效抽头；修复 >48k 时多个抽头钳到同一延迟的问题；新增 192k 长抽头测试。
+  10. **参数快照并发安全**：`FxControl` 改为 seqlock（写开始/结束 version 变奇/偶，快照前后 version 一致才采用），杜绝 mode/增益撕裂读；新增并发一致性测试。
+  11. **音频回调性能与一致性**：`EffectChain::sync` 缓存 `active_mode`，`process_frame` 不再每采样读原子快照，也不存在「新 mode 已见但处理器未配置」窗口；同步计数改为按帧 512；`FxProcessor` 预存 `bypass` 去掉每采样字符串比较。
+- 验证：`cargo fmt` + `cargo check --all-targets`（零警告）+ `cargo test`（359 passed / 0 failed / 3 ignored）+ `cargo build --release` 通过，release 已更新。
+- 工作区：v3.6.3 连同 v3.6.0~v3.6.2 一并提交。
+
 ## v3.6.2 — 2026-12-20
 
 三十六轮收尾｜播放栏歌曲信息阴影展示位收敛。
