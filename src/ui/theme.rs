@@ -2106,7 +2106,7 @@ pub fn vertical_lyric_fit_size(
     // 竖排「行内间距」= 每个字上下的字格倍率：默认 0.1 → 1.1×字号，0 → 紧贴，2.0 → 3×字号。
     let cell_ratio = (1.0 + letter_spacing).max(0.7);
     let fit = avail_h.max(1.0) / (n * cell_ratio);
-    base_size.min(fit).max(8.0)
+    base_size.min(fit).max(8.0).round()
 }
 
 /// 长歌词自动换行：按真实字形宽度把一句拆成多行/多段（每段当作独立行排版）。
@@ -2238,6 +2238,35 @@ fn galley_centered(
         let shape = egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle);
         clip.add(egui::Shape::Text(shape));
     }
+}
+
+/// 同 [`galley_centered`]，但额外以 `center` 为轴心缩放 `scale`（长音节拖音放大）。
+/// 缩放直接作用于已缓存的字形网格（`TextShape::transform`），不切换字号，
+/// 因此动画逐帧平滑且不会把连续字号写满字体图集。
+fn galley_centered_scaled(
+    clip: &egui::Painter,
+    center: egui::Pos2,
+    galley: &std::sync::Arc<egui::Galley>,
+    color: Color32,
+    angle: f32,
+    scale: f32,
+) {
+    if (scale - 1.0).abs() < 1e-3 {
+        galley_centered(clip, center, galley, color, angle);
+        return;
+    }
+    let half = galley.size() * 0.5;
+    let pos = if angle.abs() < 1e-4 {
+        center - half
+    } else {
+        center - egui::emath::Rot2::from_angle(angle) * half
+    };
+    let mut shape = egui::epaint::TextShape::new(pos, galley.clone(), color).with_angle(angle);
+    shape.transform(egui::emath::TSTransform::new(
+        center.to_vec2() * (1.0 - scale),
+        scale,
+    ));
+    clip.add(egui::Shape::Text(shape));
 }
 
 /// 在指定裁剪矩形内绘制辉光（字形回退色由调用方提供的 active_alpha 决定强度）。
@@ -2611,8 +2640,9 @@ fn draw_lyric_horizontal_per_char(
     let draw_galley = |painter: &egui::Painter,
                        center: egui::Pos2,
                        galley: &std::sync::Arc<egui::Galley>,
-                       color: Color32| {
-        galley_centered(painter, map_center(center), galley, color, fx.rotation);
+                       color: Color32,
+                       scale: f32| {
+        galley_centered_scaled(painter, map_center(center), galley, color, fx.rotation, scale);
     };
     let passes = fake_bold_passes(weight_index);
     let strokes = stroke_offsets(stroke_width);
@@ -2644,18 +2674,17 @@ fn draw_lyric_horizontal_per_char(
             A::Center => region.center().x - row_w / 2.0,
             A::Right | A::Justify => region.right() - row_w,
         };
-        let mut slots: Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)> =
+        let mut slots: Vec<(egui::Pos2, std::sync::Arc<egui::Galley>, f32)> =
             Vec::with_capacity(r1 - r0);
         for i in *r0..*r1 {
-            let s = glyph_scales.and_then(|v| v.get(i)).copied().unwrap_or(1.0);
-            let galley = if (s - 1.0).abs() < 0.002 {
-                base_galleys[i].clone()
-            } else {
-                let f = crate::fonts::font_for_weight(size * s, weight_index);
-                single_line(ui, &chars[i].to_string(), f, Color32::PLACEHOLDER)
-            };
+            // 缩放只记录倍率，字形始终复用 base_galleys 的固定字号缓存。
+            let s = glyph_scales
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.5, 2.0);
             let center = egui::pos2(x + base_widths[i] / 2.0, row_y);
-            slots.push((center, galley));
+            slots.push((center, base_galleys[i].clone(), s));
             x += base_widths[i] + letter_points;
         }
 
@@ -2673,43 +2702,52 @@ fn draw_lyric_horizontal_per_char(
                     if a == 0 {
                         continue;
                     }
-                    for (center, g) in &slots {
-                        draw_galley(clip, *center + vec2(dx, dy), g, with_alpha(sh.color, a));
+                    for (center, g, sc) in &slots {
+                        draw_galley(
+                            clip,
+                            *center + vec2(dx, dy),
+                            g,
+                            with_alpha(sh.color, a),
+                            *sc,
+                        );
                     }
                 }
             }
         }
         // 描边 + 未唱底色。
         for (dx, dy) in &strokes {
-            for (center, g) in &slots {
+            for (center, g, sc) in &slots {
                 draw_galley(
                     clip,
                     *center + vec2(*dx, *dy),
                     g,
                     with_alpha(paint.stroke, paint.stroke_alpha),
+                    *sc,
                 );
             }
         }
         for (dx, dy) in passes {
-            for (center, g) in &slots {
+            for (center, g, sc) in &slots {
                 draw_galley(
                     clip,
                     *center + vec2(*dx, *dy),
                     g,
                     with_alpha(paint.base, paint.base_alpha),
+                    *sc,
                 );
             }
         }
 
         let Some(progress) = progress else { continue };
         let filled_f = progress.clamp(0.0, 1.0) * n as f32;
-        for (local_idx, (center, g)) in slots.iter().enumerate() {
+        for (local_idx, (center, g, sc)) in slots.iter().enumerate() {
             let i = *r0 + local_idx;
             let fill_frac = (filled_f - i as f32).clamp(0.0, 1.0);
             if fill_frac <= 0.0 {
                 continue;
             }
-            let gsize = g.size();
+            let sc = *sc;
+            let gsize = g.size() * sc;
             let screen_center = map_center(*center);
             let pad = stroke_width as f32 * 0.7 + 0.6;
 
@@ -2750,7 +2788,7 @@ fn draw_lyric_horizontal_per_char(
                         if a == 0 {
                             continue;
                         }
-                        draw_galley(&gp, *center + vec2(dx, dy), g, with_alpha(*color, a));
+                        draw_galley(&gp, *center + vec2(dx, dy), g, with_alpha(*color, a), sc);
                     }
                 }
             }
@@ -2759,10 +2797,10 @@ fn draw_lyric_horizontal_per_char(
             let color_fill = with_alpha(active_paint.base, active_paint.base_alpha);
             if fill_frac >= 0.999 {
                 for (dx, dy) in &strokes {
-                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_stroke);
+                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_stroke, sc);
                 }
                 for (dx, dy) in passes {
-                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_fill);
+                    draw_galley(clip, *center + vec2(*dx, *dy), g, color_fill, sc);
                 }
             } else {
                 let row_clip = if rot.is_none() {
@@ -2791,10 +2829,10 @@ fn draw_lyric_horizontal_per_char(
                     )
                 };
                 for (dx, dy) in &strokes {
-                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_stroke);
+                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_stroke, sc);
                 }
                 for (dx, dy) in passes {
-                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_fill);
+                    draw_galley(&row_clip, *center + vec2(*dx, *dy), g, color_fill, sc);
                 }
             }
         }
@@ -2881,6 +2919,8 @@ pub fn draw_lyric_line(
             .enumerate()
             .map(|(i, ch)| {
                 let scale = glyph_scales.and_then(|v| v.get(i)).copied().unwrap_or(1.0);
+                // 竖排长音节缩放沿用独立字号路径，量化到 0.05 档以限制字体图集字号种类。
+                let scale = ((scale.clamp(0.5, 2.0) * 20.0).round() / 20.0).max(0.05);
                 let f = if (scale - 1.0).abs() < 0.002 {
                     font.clone()
                 } else {

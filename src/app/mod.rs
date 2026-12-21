@@ -325,6 +325,9 @@ pub struct MusicApp {
     lyric_scale_line: usize,
     /// 3D 歌词跟随鼠标的平滑倾斜输入（-1..1）
     lyric_d3_mouse: egui::Vec2,
+    /// 歌词动效时钟：只在播放时前进，暂停后呼吸 / 浮动 / 3D / 间奏点冻结在当前位置，
+    /// 既避免暂停时持续重绘，也避免恢复绘制时相位突跳。
+    lyric_anim_time: f32,
     /// 非弹簧滚动缓动的补间状态
     lyric_scroll_tween: Option<LyricScrollTween>,
     /// 上次滚动目标行（用于检测目标变化并启动新的补间 / 延迟）
@@ -686,6 +689,7 @@ impl MusicApp {
             lyric_glyph_scale: Vec::new(),
             lyric_scale_line: usize::MAX,
             lyric_d3_mouse: egui::Vec2::ZERO,
+            lyric_anim_time: 0.0,
             lyric_scroll_tween: None,
             lyric_scroll_target: 0.0,
             glow_smooth: 0.0,
@@ -2979,6 +2983,10 @@ impl MusicApp {
     fn tick(&mut self, dt: f32) {
         self.poll_smtc_buttons();
         self.dt = dt;
+        // 歌词动效时钟：只在播放时推进，暂停时冻结，避免后台持续请求重绘。
+        if self.playing() {
+            self.lyric_anim_time += dt;
+        }
         // 跨零点（23:59 → 00:00）自动刷新三张推荐卡；同一自然日只比较日期，不重算。
         // 冷启动后台扫描未完成时先不算：否则会用空曲库写入当天缓存，
         // 等曲库就绪后又因「已是今天」短路，首页一直空着。

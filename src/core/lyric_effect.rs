@@ -248,7 +248,10 @@ impl Default for LyricEffectConfig {
             edge_feathering_enabled: false,
             out_of_sight_enabled: true,
 
-            shadow_enabled: true,
+            // 默认参数与当前释放版「播放页 / 歌词设置」保持一致：只保留扫色 / 渐隐 /
+            // 画面外淡出 / 间奏呼吸点，阴影、辉光、长音节缩放、景深模糊等默认关闭，
+            // 新用户首次打开即为干净、低开销的播放页观感，可再按需逐项开启。
+            shadow_enabled: false,
             shadow_amount: 20,
 
             breathing_enabled: false,
@@ -257,14 +260,14 @@ impl Default for LyricEffectConfig {
             gap_dots_enabled: true,
             gap_dots_min_ms: 6000,
 
-            glow_enabled: true,
-            hdr_glow_enabled: true,
+            glow_enabled: false,
+            hdr_glow_enabled: false,
             glow_scope: EffectScope::LongDurationSyllable,
             glow_long_ms: 700,
             glow_auto: true,
             glow_amount: 8,
 
-            scale_enabled: true,
+            scale_enabled: false,
             scale_long_ms: 700,
             scale_auto: true,
             scale_amount: 130,
@@ -275,8 +278,8 @@ impl Default for LyricEffectConfig {
             float_duration_ms: 2000,
 
             d3_enabled: false,
-            d3_auto: false,
-            d3_x_deg: 0,
+            d3_auto: true,
+            d3_x_deg: 16,
             d3_y_deg: 0,
             d3_z_deg: 0,
             d3_depth: 800,

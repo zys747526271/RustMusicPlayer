@@ -157,6 +157,7 @@ panic = "abort"       # 去掉 panic 展开表，减小体积
 - 字号只有两档：视觉中心行 `line_h × 0.68`，其余行统一 `line_h × 0.36`，均吸附到整数像素。字形/galley 缓存长期命中，滚动流畅且不卡。
 - 上下行的层次感由 `lyrics::view::visibility` 的渐隐（alpha）+ 虚化（blur）提供，与字号解耦。
 - 逐字扫色仍严格跟随时间轴，与字号方案无关。
+- 呼吸脉动与长音节拖音缩放不再改字号：前者用 `Ui::with_visual_transform` 对整行已缓存网格绕中心缩放，后者用 `TextShape::transform` 对单字缓存网格按倍率缩放（`galley_centered_scaled`），因此动效连续且不会向字体图集写入连续字号；暂停时歌词动效时钟冻结并停止 `request_repaint`。
 
 **换引擎后可恢复渐变字号的条件与做法**
 

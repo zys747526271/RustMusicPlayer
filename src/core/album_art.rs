@@ -121,9 +121,9 @@ pub struct AlbumArtConfig {
 impl Default for AlbumArtConfig {
     fn default() -> Self {
         Self {
-            // 默认 20% 圆角与柔和投影，贴近当前推荐的现代播放页观感
+            // 默认 20% 圆角、关闭封面与歌曲信息阴影（与当前释放版设置一致）。
             corner_radius_pct: 20.0,
-            shadow_strength: 50.0,
+            shadow_strength: 0.0,
             sync_list_covers: false,
             switch_animation: AlbumSwitch::Crossfade,
             parallax_enabled: false,
@@ -133,7 +133,7 @@ impl Default for AlbumArtConfig {
             fade_start_y: 50.0,
             fade_end_x: 100.0,
             fade_end_y: 50.0,
-            song_info_shadow: 50.0,
+            song_info_shadow: 0.0,
             marquee_enabled: true,
             marquee_speed: 40.0,
         }
@@ -271,7 +271,7 @@ mod tests {
 
         c.reset_group(AlbumArtGroup::Style);
         assert_eq!(c.corner_radius_pct, 20.0);
-        assert_eq!(c.shadow_strength, 50.0);
+        assert_eq!(c.shadow_strength, 0.0);
         assert!(!c.sync_list_covers);
         assert!(c.group_is_default(AlbumArtGroup::Style));
         assert!(!c.group_is_default(AlbumArtGroup::Effect));

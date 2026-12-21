@@ -865,7 +865,7 @@ impl MusicApp {
             theme::LyricVisual::resolve(&self.config, self.dark(), seed, self.sing_color());
         let on_media = self.on_media();
         let fx = visual.effect.clone();
-        let anim_time = ui.input(|i| i.time) as f32;
+        let anim_time = self.lyric_anim_time;
         let frame_dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
 
         // 右键歌词区域：弹出小菜单，可选「曲目匹配」或「播放页/歌词设置」。
@@ -1562,7 +1562,7 @@ impl MusicApp {
             };
             // 自动换行开启时与横排一致：不压缩字号，长句靠换行（竖排拆成左侧续列）；
             // 仅关闭自动换行时才做单列缩放适配，保证长句不溢出。
-            let mut size = if vertical {
+            let size = if vertical {
                 if visual.auto_wrap {
                     base_size
                 } else {
@@ -1586,13 +1586,17 @@ impl MusicApp {
                     if is_focus { 0.62 } else { 52.0 / 100.0 },
                 )
             };
-            // 当前行动态：呼吸脉动作用于整行；长音节缩放只作用于拖音字（见 glyph_scales）。
-            if real_i == active_line && !drag_preview && fx.breathing_enabled {
-                size *= crate::core::lyric_effect::breath_scale(
+            // 当前行动态：呼吸脉动只对绘制结果做整体缩放（见下方 with_visual_transform），
+            // 不再改动字号——字号恒定可让字形 / 排版缓存长期命中，避免呼吸动画每帧把新字号
+            // 栅格化进 egui 字体图集导致内存成倍增长。长音节缩放见 glyph_scales（同样只做变换）。
+            let breath_scale = if real_i == active_line && !drag_preview && fx.breathing_enabled {
+                crate::core::lyric_effect::breath_scale(
                     anim_time,
                     fx.breathing_intensity as f32,
-                );
-            }
+                )
+            } else {
+                1.0
+            };
             let base_blur_active = fx.blur_enabled
                 && fx.blur_strength > 0.0
                 && !is_focus
@@ -1820,25 +1824,27 @@ impl MusicApp {
                     } else {
                         None
                     };
-                    theme::draw_lyric_line(
-                        &painter,
-                        ui,
-                        region_k,
-                        &chunk,
-                        size,
-                        visual.weight_index,
-                        paint,
-                        progress_k,
-                        line_align,
-                        valign,
-                        true,
-                        visual.stroke_width,
-                        draw_blur,
-                        visual.letter_spacing,
-                        visual.auto_wrap,
-                        &fx_k,
-                        sc,
-                    );
+                    with_breath_scale(ui, region_k.center(), breath_scale, |ui| {
+                        theme::draw_lyric_line(
+                            &painter,
+                            ui,
+                            region_k,
+                            &chunk,
+                            size,
+                            visual.weight_index,
+                            paint,
+                            progress_k,
+                            line_align,
+                            valign,
+                            true,
+                            visual.stroke_width,
+                            draw_blur,
+                            visual.letter_spacing,
+                            visual.auto_wrap,
+                            &fx_k,
+                            sc,
+                        );
+                    });
                 }
             } else if h_auto_wrap {
                 // 横排自动换行：把拆出的每一行当作独立行，以 line_h（随整体行间距变化）为行距，
@@ -1867,25 +1873,27 @@ impl MusicApp {
                     } else {
                         None
                     };
-                    theme::draw_lyric_line(
-                        &painter,
-                        ui,
-                        region,
-                        row_text,
-                        size,
-                        visual.weight_index,
-                        paint,
-                        progress_r,
-                        line_align,
-                        valign,
-                        false,
-                        visual.stroke_width,
-                        draw_blur,
-                        visual.letter_spacing,
-                        false,
-                        &fx_r,
-                        sc,
-                    );
+                    with_breath_scale(ui, region.center(), breath_scale, |ui| {
+                        theme::draw_lyric_line(
+                            &painter,
+                            ui,
+                            region,
+                            row_text,
+                            size,
+                            visual.weight_index,
+                            paint,
+                            progress_r,
+                            line_align,
+                            valign,
+                            false,
+                            visual.stroke_width,
+                            draw_blur,
+                            visual.letter_spacing,
+                            false,
+                            &fx_r,
+                            sc,
+                        );
+                    });
                     char_cursor += row_len;
                 }
             } else {
@@ -1899,32 +1907,35 @@ impl MusicApp {
                 } else {
                     None
                 };
-                theme::draw_lyric_line(
-                    &painter,
-                    ui,
-                    region,
-                    &line.text,
-                    size,
-                    visual.weight_index,
-                    paint,
-                    progress_opt,
-                    line_align,
-                    valign,
-                    false,
-                    visual.stroke_width,
-                    draw_blur,
-                    visual.letter_spacing,
-                    visual.auto_wrap,
-                    &fx_row,
-                    sc,
-                );
+                with_breath_scale(ui, region.center(), breath_scale, |ui| {
+                    theme::draw_lyric_line(
+                        &painter,
+                        ui,
+                        region,
+                        &line.text,
+                        size,
+                        visual.weight_index,
+                        paint,
+                        progress_opt,
+                        line_align,
+                        valign,
+                        false,
+                        visual.stroke_width,
+                        draw_blur,
+                        visual.letter_spacing,
+                        visual.auto_wrap,
+                        &fx_row,
+                        sc,
+                    );
+                });
             }
         }
 
-        // 呼吸 / 浮动 / 3D（含鼠标互动）/ 辉光 / 缩放 / 间奏点动画需要持续帧驱动；
-        // 使用 request_repaint 跟随显示器刷新，比固定 16ms 定时更顺滑、不卡顿。
+        // 呼吸 / 浮动 / 3D（含鼠标互动）/ 辉光 / 缩放 / 间奏点动画只在播放时持续请求重绘；
+        // 暂停后冻结动效时钟（lyric_anim_time）并停止 request_repaint，GPU 回到静止占用。
         let has_gap_rows = display.iter().any(|r| r.real.is_none());
         if !drag_preview
+            && self.playing()
             && (fx.breathing_enabled
                 || fx.float_enabled
                 || fx.d3_enabled
@@ -1941,6 +1952,22 @@ impl MusicApp {
         }
     }
 }
+/// 以 `center` 为轴心，把闭包内绘制的歌词图形按 `scale` 做缩放（呼吸脉动）。
+/// 仅变换已缓存的字形网格，不改字号、不触发重新排字与栅格化；`scale ≈ 1` 时零开销直绘。
+fn with_breath_scale<R>(
+    ui: &mut egui::Ui,
+    center: Pos2,
+    scale: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    if (scale - 1.0).abs() < 1e-4 {
+        add_contents(ui)
+    } else {
+        let transform = egui::emath::TSTransform::new(center.to_vec2() * (1.0 - scale), scale);
+        ui.with_visual_transform(transform, add_contents).inner
+    }
+}
+
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     let mix = |x: f32, y: f32| x + (y - x) * t;
     Rect::from_min_max(
