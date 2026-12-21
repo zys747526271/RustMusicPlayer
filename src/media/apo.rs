@@ -97,12 +97,12 @@ impl Default for ApoPreset {
     }
 }
 
-/// 从文本里读第一个可解析为 f32 的 token；tolerate 大小写与多余空格。
+/// 取 `rest` 的第一个 token 并解析为有限 f32。
+/// 只认紧跟在键后的数值：若写成 `Fc NaN Hz Gain 3 dB`，不能跳过非法 token
+/// 去把下一字段的 `3` 误当成频率；非有限值（NaN/Inf）同样拒绝。
 fn parse_num(rest: &str) -> Option<f32> {
-    let token = rest
-        .split_whitespace()
-        .find(|part| part.parse::<f32>().is_ok())?;
-    token.parse::<f32>().ok()
+    let token = rest.split_whitespace().next()?;
+    token.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// 在 `key`（如 " fc "）之后取数值。
@@ -163,7 +163,12 @@ pub fn parse(text: &str) -> Option<ApoPreset> {
         let freq = value_after(&lower, " fc ").unwrap_or(0.0);
         let gain = value_after(&lower, " gain ").unwrap_or(0.0);
         let q = value_after(&lower, " q ").unwrap_or(0.0).max(0.0);
-        if freq <= 0.0 || out.filters.len() >= MAX_APO_FILTERS {
+        if !freq.is_finite()
+            || !gain.is_finite()
+            || !q.is_finite()
+            || freq <= 0.0
+            || out.filters.len() >= MAX_APO_FILTERS
+        {
             continue;
         }
         out.filters.push(ApoFilter {
@@ -246,6 +251,35 @@ Filter 1: OFF PK Fc 100 Hz Gain 9 dB
 Filter 2: ON LP Fc 500 Hz Gain 2 dB
 ";
         assert!(parse(text).is_none());
+    }
+
+    #[test]
+    fn rejects_non_finite_numbers() {
+        let text = "\
+Preamp: NaN dB
+Filter 1: ON PK Fc NaN Hz Gain 3 dB Q 1.0
+Filter 2: ON PK Fc 1000 Hz Gain inf dB Q 1.0
+Filter 3: ON PK Fc 2000 Hz Gain 4 dB Q NaN
+";
+        let preset = parse(text).expect("仍有合法频率的滤波行可解析");
+        assert!(preset.preamp.is_finite());
+        assert!(preset.preamp == 0.0, "NaN 前置增益应被忽略");
+        assert!(
+            preset
+                .filters
+                .iter()
+                .all(|f| f.fc.is_finite() && f.gain_db.is_finite() && f.q.is_finite()),
+            "解析结果不得含 NaN/Inf"
+        );
+        assert!(preset.filters.iter().all(|f| f.fc != 0.0));
+        // 非法频率行被跳过；合法行仍正常解析。
+        let mixed = "\
+Filter 1: ON PK Fc NaN Hz Gain 3 dB
+Filter 2: ON PK Fc 1000 Hz Gain 3 dB Q 1.0
+";
+        let preset = parse(mixed).unwrap();
+        assert_eq!(preset.filters.len(), 1);
+        assert!(preset.filters[0].fc.is_finite());
     }
 
     #[test]

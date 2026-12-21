@@ -143,15 +143,16 @@ const P_OFF: FxParams = FxParams {
     agc: false,
 };
 
-/// 智能音效：65Hz +4dB 低架、9kHz +2.5dB 高架、2.8kHz +1.5dB 人声/乐器
-/// 存在感、Side×1.2（Side 150Hz 高通），外加动态低频控制：低频过载时最多
-/// 压 3dB（-12dBFS 起控，正常曲目不触发）。不加全带压缩，避免把音乐压平。
+/// 智能音效：115Hz +4dB 低架（60~100Hz 实际 +2.5~3.7dB，体感明显）、
+/// 9kHz +2.5dB 高架、2.8kHz +1.5dB 人声/乐器存在感、Side×1.2（Side 150Hz 高通），
+/// 外加动态低频控制：低频过载时最多压 3dB（-12dBFS 起控，正常曲目不触发）。
+/// 不加全带压缩，避免把音乐压平。
 const P_SMART: FxParams = FxParams {
     key: "smart",
     label: "智能音效",
     hp_hz: 0.0,
     hp_q: 0.707,
-    ls_hz: 65.0,
+    ls_hz: 115.0,
     ls_db: 4.0,
     hs_hz: 9000.0,
     hs_db: 2.5,
@@ -1332,19 +1333,25 @@ impl EqProcessor {
         }
         // APO 原生链。
         let count = apo_filters.len().min(MAX_APO_FILTERS);
+        // 原生链在 active 状态下被替换（例如再次拖入 .apo）时，旧滤波器的
+        // 历史状态与新的 kind/fc 不对应，必须重新 apply + reset，避免瞬态杂音。
+        let apo_changed = apo_active
+            && (count != self.apo_count
+                || (0..count).any(|i| self.apo[i] != apo_filters[i]));
+        let reset = first || chain_switch || apo_changed;
         self.apo_count = count;
         self.apo_active = apo_active;
         for i in 0..count {
             self.apo[i] = apo_filters[i];
             for ch in 0..2 {
-                if first || chain_switch {
+                if reset {
                     self.apo[i].apply(&mut self.apo_bq[i][ch], self.sample_rate);
                 } else {
                     self.apo[i].update(&mut self.apo_bq[i][ch], self.sample_rate);
                 }
             }
         }
-        if first || chain_switch {
+        if reset {
             self.reset_state();
         }
     }
@@ -1425,6 +1432,36 @@ mod tests {
             .expect("spawn render thread")
             .join()
             .expect("render thread finished")
+    }
+
+    /// 稳态失真+噪声比（相对基波），跳过前 20% 让滤波器/动态状态稳定。
+    fn thdn_db(preset: u8, freq: f32, amp_in: f32) -> (f64, f64) {
+        let frames = (SR * 1.0) as usize;
+        let sine = render(
+            move |i| {
+                let x = amp_in * (std::f32::consts::TAU * freq * i as f32 / SR).sin();
+                StereoFrame::new(x, x)
+            },
+            frames,
+            preset,
+            false,
+        );
+        let skip = frames / 5;
+        let n = (frames - skip) as f64;
+        let w = std::f32::consts::TAU * freq / SR;
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        for (k, f) in sine[skip..].iter().enumerate() {
+            let i = k + skip;
+            let s = (w * i as f32).sin() as f64;
+            let c = (w * i as f32).cos() as f64;
+            a += f.l as f64 * s;
+            b += f.l as f64 * c;
+        }
+        let amp = 2.0 * (a * a + b * b).sqrt() / n;
+        let tail_rms = rms(&sine[skip..]) as f64;
+        let resid = (tail_rms * tail_rms - 0.5 * amp * amp).max(0.0).sqrt();
+        let thdn = 20.0 * (resid / (amp / std::f64::consts::SQRT_2).max(1e-9)).log10();
+        (thdn, amp)
     }
 
     fn rms(frames: &[StereoFrame]) -> f32 {
@@ -1608,6 +1645,18 @@ mod tests {
             (3.0..=8.0).contains(&gain_db),
             "超重低音 100Hz 提升应在 3~8dB 音乐区间，实测 {:.2}dB",
             gain_db
+        );
+    }
+
+    /// 低音谐波激励必须克制：100Hz 稳态正弦 THD+N 应低于 -35dB，
+    /// 否则低频带上会听成嗡嗡的失真/杂音（旧切比雪夫谐波列约 -19dB）。
+    #[test]
+    fn bass_preset_100hz_distortion_is_low() {
+        let (thdn, amp) = thdn_db(FX_BASS, 100.0, 0.2);
+        println!("超重低音 100Hz THD+N={:.1}dB amp={:.3}", thdn, amp);
+        assert!(
+            thdn < -35.0,
+            "超重低音 100Hz 失真过高: THD+N={thdn:.1}dB"
         );
     }
 
@@ -2122,35 +2171,11 @@ mod tests {
 
     #[test]
     fn presets_are_clean_and_spatial() {
-        let frames = (SR * 1.0) as usize;
         println!("\n=== 预设纯净度 / 空间感验收（agc=off 测纯 DSP）===");
         let mut widths = [0.0_f64; 8];
         for idx in 0..PRESETS.len() as u8 {
-            // 1kHz 稳态正弦（跳过前 0.2s 滤波器启动）测 THD+N。
-            let sine = render(
-                |i| {
-                    let x = 0.25 * (std::f32::consts::TAU * 1000.0 * i as f32 / SR).sin();
-                    StereoFrame::new(x, x)
-                },
-                frames,
-                idx,
-                false,
-            );
-            let skip = frames / 5;
-            let n = (frames - skip) as f64;
-            let w = std::f32::consts::TAU * 1000.0 / SR;
-            let (mut a, mut b) = (0.0f64, 0.0f64);
-            for (k, f) in sine[skip..].iter().enumerate() {
-                let i = k + skip;
-                let s = (w * i as f32).sin() as f64;
-                let c = (w * i as f32).cos() as f64;
-                a += f.l as f64 * s;
-                b += f.l as f64 * c;
-            }
-            let amp = 2.0 * (a * a + b * b).sqrt() / n;
-            let tail_rms = rms(&sine[skip..]) as f64;
-            let resid = (tail_rms * tail_rms - 0.5 * amp * amp).max(0.0).sqrt();
-            let thdn = 20.0 * (resid / (amp / std::f64::consts::SQRT_2).max(1e-9)).log10();
+            // 1kHz 稳态正弦测 THD+N。
+            let (thdn, amp) = thdn_db(idx, 1000.0, 0.25);
             // 立体声宽度：近似单声道但带少量侧向信息的输入，测 side/mid。
             let mut pa = PinkNoise::new();
             let mut pb = PinkNoise::new();

@@ -287,7 +287,8 @@ pub struct EqSettings {
     pub auto_gain: bool,
     /// APO 导入的原生参数滤波链（EQ 模式下优先于十段渲染）。
     pub apo_filters: Vec<ApoFilter>,
-    /// 是否按原生链渲染；拖动任何滑块 / 选预设 / 重置后退出，回到十段。
+    /// 是否按原生链渲染；拖动频段滑块 / 选预设 / 重置后退出，回到十段。
+    /// 前置增益仍作用于原生链（APO 的 Preamp 语义），不会退出。
     pub apo_active: bool,
     pub version: u64,
 }

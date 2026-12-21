@@ -538,8 +538,9 @@ impl Limiter {
             gain: 1.0,
             peak_env: 0.0,
             peak_release_coef: smoothing_alpha(120.0, sr),
-            // 让增益在 lookahead 时间内基本收敛（约 3τ 达到 95%）。
-            attack_coef: smoothing_alpha((lookahead_ms / 3.0).max(0.05), sr),
+            // 让增益在 lookahead 时间内基本收敛（约 5τ 达到 99.3%），
+            // 瞬态突发时输出端几乎不残留 ISP 过冲。
+            attack_coef: smoothing_alpha((lookahead_ms / 5.0).max(0.05), sr),
             release_coef: smoothing_alpha(release_ms, sr),
             delay_l: DelayLine::new(),
             delay_r: DelayLine::new(),
