@@ -2301,7 +2301,7 @@ checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rust_music_player"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "eframe",

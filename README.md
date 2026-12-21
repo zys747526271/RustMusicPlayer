@@ -3,7 +3,7 @@
   <br>
   <a href="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-orange.svg" alt="Built with Rust"></a>
-  <a href="https://github.com/zys747526271/RustMusicPlayer"><img src="https://img.shields.io/badge/version-v0.9.0-green.svg" alt="Version v0.9.0"></a>
+  <a href="https://github.com/zys747526271/RustMusicPlayer"><img src="https://img.shields.io/badge/version-v0.10.0-green.svg" alt="Version v0.10.0"></a>
   <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/platform-Windows-blue.svg" alt="Platform: Windows"></a>
   <br>
   <a href="#功能亮点">功能亮点</a> ·
@@ -16,7 +16,7 @@
   <a href="#许可">许可</a>
 </p>
 
-# 韵律Music（RustMusicPlayer）· v0.9.0
+# 韵律Music（RustMusicPlayer）· v0.10.0
 
 一个**完全本地**的音乐播放器：界面用 egui/eframe 逐像素手绘，音频由 rodio 播放，元数据交给 lofty。
 不套浏览器内核、不依赖任何外部 UI 组件库——图标、渐变、极光光晕与切歌动效都是矢量绘制的图元，
@@ -225,7 +225,7 @@ dev.bat fmt && dev.bat clippy      :: 格式与 lint 检查
 
 **为什么用 glow 而不是 wgpu？** 本机 wgpu 初始化会直接崩溃，glow 渲染后端可正常启动，故固定为 glow。
 
-## 项目结构（v0.9.0）
+## 项目结构（v0.10.0）
 
 按职责分五层，层内高内聚、层间只通过 `crate::<模块>` 短路径引用（根 `mod.rs` 统一重导出，
 目录重组不影响调用方）：
