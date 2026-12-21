@@ -1,7 +1,7 @@
-//! 歌词样式配置（对齐 BetterLyrics 的 `LyricsStyleSettings`）。
+//! 歌词样式配置。
 //!
-//! 这里把播放页歌词的外观参数收拢为一个可独立落盘的结构，字段与 BetterLyrics
-//! 的歌词样式设置一一对应，便于「设置项 → 渲染」一一映射、所见即所得。
+//! 这里把播放页歌词的外观参数收拢为一个可独立落盘的结构，字段与歌词样式设置
+//! 一一对应，便于「设置项 → 渲染」一一映射、所见即所得。
 //! 所有字段都带 serde 默认值，旧配置缺少该表时自动补齐，不破坏已有用户配置。
 //!
 //! 说明：拼音 / 译文两类字段按用户要求「UI 照做但标注待接入」——数据模型保留，
@@ -9,14 +9,14 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 文本对齐方式（对应 BetterLyrics `TextAlignmentType`）。
+/// 文本对齐方式（对应 文本对齐类型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TextAlign {
     #[default]
     Left,
     Center,
     Right,
-    /// 左右交替对齐（BetterLyrics `LeftRight`）：奇数行左、偶数行右，逐行交替。
+    /// 左右交替对齐（左右交替）：奇数行左、偶数行右，逐行交替。
     Justify,
 }
 
@@ -154,7 +154,7 @@ impl FontWeight {
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|w| *w == self).unwrap_or(7)
     }
-    /// 是否渲染为粗体：Normal(4) 及以上走粗体字族（与 BetterLyrics 默认 Bold 一致）。
+    /// 是否渲染为粗体：Normal(4) 及以上走粗体字族（与 默认粗体 一致）。
     /// 渲染层通过 `font_for_weight` 按档位选族，本方法供外部判断使用。
     #[allow(dead_code)]
     pub fn is_bold(self) -> bool {
@@ -211,7 +211,7 @@ impl LyricLayer {
     }
 }
 
-/// 歌词样式完整配置。默认值严格对齐 BetterLyrics `LyricsStyleSettings`。
+/// 歌词样式完整配置。默认值严格歌词样式设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LyricStyleConfig {
@@ -239,7 +239,7 @@ pub struct LyricStyleConfig {
     pub alignment: TextAlign,
     /// 竖排时的上下对齐方式（切换成竖排自动切换，与横排各自独立记忆）
     pub vertical_alignment: VerticalAlign,
-    /// 使用歌词内嵌的时间戳对齐（BetterLyrics `UseInternalLyricsAlignment`）
+    /// 使用歌词内嵌的时间戳对齐（内部时间戳对齐）
     pub use_internal_alignment: bool,
     pub orientation: LayoutOrientation,
     /// 层绘制顺序：数组内从先绘制（底）到后绘制（顶）
@@ -332,7 +332,7 @@ impl Default for LyricStyleConfig {
             bg_color_type: FontColorType::AdaptiveGrayed,
             custom_bg_color: "#ffffff".to_string(),
             // 默认走自适应彩色，保持「自动扫色跟随封面」的既有体验
-            // （BetterLyrics 默认 AdaptiveGrayed，但其灰度调色板本身就是彩色派生的）。
+            // （默认自适应灰度，但其灰度调色板本身就是彩色派生的）。
             played_fg_color_type: FontColorType::AdaptiveColored,
             custom_played_fg_color: "#ffffff".to_string(),
             unplayed_fg_color_type: FontColorType::AdaptiveGrayed,
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn default_matches_betterlyrics() {
+    fn default_matches_recommended() {
         let c = LyricStyleConfig::default();
         assert!(c.dynamic_font_size);
         assert_eq!(c.original_font_size, 24);

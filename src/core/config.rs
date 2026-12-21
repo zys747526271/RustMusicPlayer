@@ -26,7 +26,7 @@ pub struct Config {
     /// 是否按窗口比例缩放字体与布局（默认关闭）
     #[serde(default)]
     pub scale_with_window: bool,
-    /// 减弱流光效果：降低极光亮度与流速，减少 GPU 压力（参考 Salt Player）
+    /// 减弱流光效果：降低极光亮度与流速，减少 GPU 压力
     #[serde(default)]
     pub reduce_aurora: bool,
     /// 左侧栏是否收起为纯图标
@@ -126,10 +126,10 @@ pub struct Config {
     /// 非当前行毛玻璃模糊强度（0~1），越大越虚；0 时即便开启也不模糊
     #[serde(default = "default_lyric_blur_strength")]
     pub lyric_blur_strength: f32,
-    /// 歌词样式完整配置（对齐 BetterLyrics LyricsStyleSettings），缺省时全部取默认值
+    /// 歌词样式完整配置（歌词样式设置），缺省时全部取默认值
     #[serde(default)]
     pub lyric_style: crate::core::lyric_style::LyricStyleConfig,
-    /// 歌词效果完整配置（对齐 BetterLyrics LyricsEffectSettings），缺省时取默认值
+    /// 歌词效果完整配置（歌词效果设置），缺省时取默认值
     #[serde(default)]
     pub lyric_effect: crate::core::lyric_effect::LyricEffectConfig,
     /// 专辑封面设置（圆角 / 投影 / 切歌过渡 / 淡出遮罩 / 视差 / 歌曲信息效果）

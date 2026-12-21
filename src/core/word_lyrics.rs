@@ -1,6 +1,6 @@
 //! 酷狗 KRC / QQ QRC 逐字歌词：纯 Rust 解密与转换。
 //!
-//! 参考 Lyricify-Lyrics-Helper（Apache-2.0）的算法，不引入 C 依赖：
+//! 参考社区开源歌词解析实现的加密格式算法（Apache-2.0），不引入 C 依赖：
 //! - KRC：base64 → 去 4 字节头 → 16 字节循环 XOR → zlib → UTF-8；
 //! - QRC：hex → 3DES-ECB（24 字节密钥）→ zlib → UTF-8；
 //! - 解密后的 KRC / QRC 统一转成增强 LRC（`<mm:ss.mmm>` 行内时间戳），
@@ -312,7 +312,7 @@ fn decode_hex(input: &str) -> Option<Vec<u8>> {
 // ── 3DES（QQ QRC 专用）─────────────────────────────────────────────
 // 24 字节 3DES 解密顺序：D(K3) → E(K2) → D(K1)。
 // 注意：QQ 的 DES S 盒有 2 个表项与教科书标准不同（见 S_BOXES[1]），
-// 所以标准 TripleDES 库解不开，这里按 Lyricify 参考实现原样移植。
+// 所以标准 TripleDES 库解不开，这里按参考实现原样移植。
 // 不依赖 openssl / CDylib，Windows 绿色版直接可跑。
 
 struct QrcDes {

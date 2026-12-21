@@ -610,7 +610,7 @@ impl LyricStyle {
     }
 }
 
-/// 播放页歌词的完整解析样式（对齐 BetterLyrics `LyricsStyleSettings`）。
+/// 播放页歌词的完整解析样式（歌词样式设置）。
 ///
 /// 由 [`LyricVisual::resolve`] 从配置 + 主题 + 封面取色一次性解析出所有绘制参数，
 /// 绘制层只消费此结构，所见即所得。颜色三模式（自适应彩色 / 自适应灰度 / 自定义）
@@ -652,7 +652,7 @@ pub struct LyricVisual {
     pub layout_mode: crate::core::lyric_style::LayoutMode,
     /// 整体行距倍率（0~2）：只改变行与行之间的距离，不改变字号。
     pub line_spacing: f32,
-    /// 行内间距（字间距，points）：BetterLyrics `lineInnerSpacing` 对应 egui 的 extra_letter_spacing。
+    /// 行内间距（字间距，points）：行内字距 对应 egui 的 extra_letter_spacing。
     pub letter_spacing: f32,
     /// 自动换行：长歌词按歌词区宽度折成多行（横排）；关闭时单行缩放适配。
     pub auto_wrap: bool,
@@ -701,7 +701,7 @@ impl LyricVisual {
         let s = &cfg.lyric_style;
         let auto_gray = auto_base_color(dark);
         let resolve = |kind, custom| Self::resolve_color(kind, custom, seed, dark, auto_gray);
-        // 描边色单独解析：BetterLyrics 的描边是主题自适应的柔和轮廓——
+        // 描边色单独解析：描边是主题自适应的柔和轮廓——
         // 深色主题用白色把字从暗背景托起，浅色主题用冷墨灰描边避免白边糊在浅底上。
         // 自定义 / 彩色仍按原语义。
         let resolve_stroke = |kind, custom| match kind {
@@ -1283,7 +1283,7 @@ fn aurora_blobs_shifted(
     let boost = (if dark { 74.0 } else { 58.0 }) * intensity * alpha_scale;
     for (i, color) in colors.iter().enumerate() {
         // CPU 流体近似：两层低频正弦做 domain warp，比单层圆周漂移更像
-        // BetterLyrics 的缓慢流体；速度压低，避免切歌后整片光快速跑动。
+        // 缓慢流体；速度压低，避免切歌后整片光快速跑动。
         let speed = 0.09 + i as f32 * 0.035;
         let phase = t * speed + i as f32 * 2.1;
         let warp =
@@ -2017,7 +2017,7 @@ pub struct LyricLineFx {
 }
 
 /// 11 档字重里，7 档（Bold）之后内嵌字体已到最粗，靠"假粗"多次半像素叠加
-/// 继续加粗，让 8/9/10 档在视觉上逐级变粗（BetterLyrics 的 ExtraBold/Black/ExtraBlack）。
+/// 继续加粗，让 8/9/10 档在视觉上逐级变粗（更高字重档位）。
 /// 0~3 档走系统细体族，4~6 常规族，7~10 粗体族 + 叠加。
 fn fake_bold_passes(weight_index: usize) -> &'static [(f32, f32)] {
     match weight_index {
@@ -2044,7 +2044,7 @@ fn fake_bold_passes(weight_index: usize) -> &'static [(f32, f32)] {
 
 /// 描边：沿圆周密集采样，半径 = 描边宽度的一半（向外扩半宽）。
 /// 24 点 + 两圈（内外各半宽）保证字形的凹角与抗锯齿边缘也被均匀覆盖，
-/// 不会出现 BetterLyrics 对照图里那种断续毛刺。
+/// 不会出现 对照图里那种断续毛刺。
 fn stroke_offsets(stroke_width: u8) -> Vec<(f32, f32)> {
     if stroke_width == 0 {
         return Vec::new();
@@ -2912,7 +2912,7 @@ pub fn draw_lyric_line(
 
     if vertical {
         // 竖排：按竖排对齐逐字自上而下排成一列；列在 region 内水平居中。
-        // 字距随「行内间距」倍率微调，默认 0.1 时接近字高的 1.1 倍（对齐 BetterLyrics）。
+        // 字距随「行内间距」倍率微调，默认 0.1 时接近字高的 1.1 倍（按既定样式）。
         let n = chars.len();
         let glyphs: Vec<std::sync::Arc<egui::Galley>> = chars
             .iter()

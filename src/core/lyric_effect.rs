@@ -1,4 +1,4 @@
-//! 歌词效果配置（对齐 BetterLyrics `LyricsEffectSettings`）。
+//! 歌词效果配置（歌词效果设置）。
 //!
 //! 所有字段都带 serde 默认值，旧配置缺少 `[lyric_effect]` 表时自动补齐。
 //! 默认参数对齐当前推荐的歌词观感：阴影 / 辉光 / 长音节缩放 / 间奏呼吸点默认开启。
@@ -162,7 +162,7 @@ impl EffectGroup {
     ];
 }
 
-/// 歌词效果完整配置。默认值在保持既有外观的前提下尽量对齐 BetterLyrics。
+/// 歌词效果完整配置。默认值保持既有外观。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LyricEffectConfig {

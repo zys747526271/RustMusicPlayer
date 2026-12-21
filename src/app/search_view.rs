@@ -106,7 +106,7 @@ impl MusicApp {
         }
         ui.add_space(12.0);
 
-        // ---- 下划线风格 Tab（QQ 音乐式），右侧显示命中数 ----
+        // ---- 下划线风格 Tab，右侧显示命中数 ----
         let tabs = ["歌曲", "专辑", "歌手", "歌单"];
         if self.search_tab >= tabs.len() {
             self.search_tab = 0;

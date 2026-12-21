@@ -225,7 +225,7 @@ impl MusicApp {
         // 信息与歌词整组沿垂直方向滑动，与页面矩形共用 t（ease_in_out(zoom)）：
         // 展开 / 收起都严格按同一进度直线滑动，不做越过终点的阻尼回弹。
         let slide = t;
-        // QQ 音乐式布局：宽窗口左侧大封面 + 右侧「标题 / 歌词」竖排，
+        // 宽屏布局：宽窗口左侧大封面 + 右侧「标题 / 歌词」竖排，
         // 两者作为一组在舞台内垂直居中；窄窗口退回上下排，保证缩放时都可用。
         let wide = stage.width() > stage.height() * 1.15;
         let (cover_rect, info_rect, info_top) = if wide {
@@ -854,7 +854,7 @@ impl MusicApp {
         active_y: f32,
         slide_dy: f32,
     ) {
-        // 歌词完整样式（对齐 BetterLyrics LyricsStyleSettings）：颜色 / 字号 / 字重 /
+        // 歌词完整样式（歌词样式设置）：颜色 / 字号 / 字重 /
         // 透明度 / 对齐 / 方向 / 布局 / 行距一次解析，绘制层只消费此结构。
         self.ensure_bar_colors();
         let seed = self
@@ -913,7 +913,7 @@ impl MusicApp {
         }
 
         // 行高与字号跟随窗口：大窗口不再卡在 58px 行高 / 22px 字的上限。
-        // 行距语义（对齐 BetterLyrics）：行高 = 字号 × (1 + 整体行距)，
+        // 行距语义（按既定样式）：行高 = 字号 × (1 + 整体行距)，
         // 字号独立由 base_line_h 派生——行距 0 时行高刚好容纳字号，不会被裁；
         // 调行距只改行与行的间距，不改字大小。
         let base_line_h = (rect.height() / 8.2).clamp(34.0, 84.0);
@@ -1164,7 +1164,7 @@ impl MusicApp {
         let active_line = lyrics::active_index(lines, now).unwrap_or(0);
         let active_disp = lyrics::active_display_index(&display, now);
         let focus_line = (pos.round() as usize).min(row_count.saturating_sub(1));
-        // 拖拽预览 / 停手冷却期：按 BetterLyrics 的鼠标滚动规则，关闭模糊与距离淡出，
+        // 拖拽预览 / 停手冷却期：按歌词区鼠标滚动规则，关闭模糊与距离淡出，
         // 只保留中心行放大，所有行保持清晰，松手回弹后再恢复景深。
         let drag_preview = self.lyric_previewing;
 
@@ -1477,7 +1477,7 @@ impl MusicApp {
                 continue;
             }
             let distance = line_distance(di);
-            // QQ 音乐式渐隐：越远离中心越淡（关闭「视野外」后不再按距离淡出）。
+            // 距离渐隐：越远离中心越淡（关闭「视野外」后不再按距离淡出）。
             let fade = if fx.out_of_sight_enabled && !drag_preview {
                 (1.0 - distance / 3.4).clamp(0.0, 1.0)
             } else {
@@ -1551,7 +1551,7 @@ impl MusicApp {
             let line = &lines[real_i];
             // 视图模型：正中间那句明显更大更清晰，上下行按到中心的距离平滑缩小、
             // 变糊、变淡；拖拽时播放句离开中心也会跟着变小变虚。
-            // 字号：动态字号沿用窗口派生，静态字号用设置的绝对像素（BetterLyrics 原文字号）。
+            // 字号：动态字号沿用窗口派生，静态字号用设置的绝对像素（原文字号）。
             let base_size = if visual.dynamic_font {
                 // 字号基准取未乘行距的 base_line_h：行距只拉开行距、不改字大小。
                 lyrics::view::font_size(base_line_h, distance, is_focus, 1.0)
@@ -1651,7 +1651,7 @@ impl MusicApp {
             } else {
                 visual.base
             };
-            // 左右交替（BetterLyrics LeftRight）：奇数行左、偶数行右，逐行交替，其余横排对齐原样传递。
+            // 左右交替（左右交替）：奇数行左、偶数行右，逐行交替，其余横排对齐原样传递。
             let line_align = if visual.alignment == crate::core::lyric_style::TextAlign::Justify {
                 if di % 2 == 0 {
                     crate::core::lyric_style::TextAlign::Left

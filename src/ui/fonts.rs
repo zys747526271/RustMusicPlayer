@@ -44,7 +44,7 @@ pub fn font(size: f32, bold: bool) -> egui::FontId {
     egui::FontId::new(size, family(bold))
 }
 
-/// 按 BetterLyrics 的 11 档字重取字族。
+/// 按 11 档字重取字族。
 ///
 /// 项目内嵌 Noto Sans SC 只有 Regular / Bold 两档，无法渲染 11 个真实字重。
 /// 这里用「系统字体 + 内嵌兜底」做最接近的映射：
@@ -60,7 +60,7 @@ pub fn font_for_weight(size: f32, weight_index: usize) -> egui::FontId {
     }
 }
 
-/// 细体字族名（映射 BetterLyrics 的 Thin~SemiLight）。
+/// 细体字族名（映射细体字重）。
 pub const LIGHT: &str = "ui-light";
 
 /// 注册字体。重复调用是幂等的（每帧都会走一次全局样式，但字体只设置一次）。
@@ -134,7 +134,7 @@ pub fn setup(ctx: &egui::Context) {
         .insert(egui::FontFamily::Name(BOLD.into()), bold_chain);
 
     // 细体族：优先用系统雅黑 Light（msyhl.ttc），缺失时回退到常规族。
-    // 用于 BetterLyrics 11 档字重里的 Thin~SemiLight 四档。
+    // 用于 11 档字重里的 Thin~SemiLight 四档。
     let mut light_chain: Vec<String> = Vec::new();
     if let Some(light) = system_light_font(&mut fonts) {
         light_chain.push(light);

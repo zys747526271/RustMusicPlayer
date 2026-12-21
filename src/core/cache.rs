@@ -49,7 +49,7 @@ pub fn lyrics_cache_path(root: &Path, key: &str) -> PathBuf {
     root.join("lyrics").join(format!("{key}.json"))
 }
 
-/// QQ 音乐式语义化歌词缓存文件名：`歌手 - 歌名 - 时长秒 - 歌名_qm.json`。
+/// 语义化歌词缓存文件名：`歌手 - 歌名 - 时长秒 - 歌名_qm.json`。
 /// 例：`Li敖 - 对你说 - 242 - 对你说_qm.json`。
 /// - 清洗 Windows / POSIX 非法文件名字符，避免落盘失败；
 /// - 元数据缺失时回退到 hash key，保证文件名始终可用且唯一。

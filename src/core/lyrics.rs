@@ -134,14 +134,13 @@ pub fn active_index(lines: &[LyricLine], pos: Duration) -> Option<usize> {
     lo.checked_sub(1)
 }
 
-/// 每个字符的演唱区间 `[start, end)`（BetterLyrics 算法）。
+/// 每个字符的演唱区间 `[start, end)`（直接均分算法）。
 ///
 /// 忠实逐字时间轴、不做任何收敛 / clamp / 停顿修正：
 /// - 字符 `i` 的起点 = 该字的时间戳 `char_times[i]`；
 /// - 终点 = 下一个字符的时间戳 `char_times[i+1]`，最后一个字符用 `line_end`；
 /// - 连续共享同一时间戳的一串字符（如英文词 "OneRepublic"）视为一个音节，
-///   在音节窗口内按字符数均分——`avgCharDuration = 音节时长 / 音节字数`，
-///   与 BetterLyrics `LyricsLine.cs` 的 `avgCharDuration` 完全一致。
+///   在音节窗口内按字符数均分——`avgCharDuration = 音节时长 / 音节字数`。
 ///
 /// 这样扫色节奏直接由原始时间戳决定，不掺入任何启发式修正。
 fn char_spans(line: &LyricLine, line_end: Duration) -> Vec<(Duration, Duration)> {
@@ -178,7 +177,7 @@ fn char_spans(line: &LyricLine, line_end: Duration) -> Vec<(Duration, Duration)>
 /// 逐字 KTV 进度：返回 `[0,1]` 表示当前行已唱到的字符位置（可为小数，
 /// 小数部分是「正在唱的那个字」内的扫色进度）。
 ///
-/// 采用 BetterLyrics 的直接均分算法：每个字符按 `[char_times[i], char_times[i+1])`
+/// 采用直接均分算法：每个字符按 `[char_times[i], char_times[i+1])`
 /// 的区间线性扫色，整行进度 = 已完成字符数 + 当前字符进度，除以总字符数。
 /// 没有逐字轴（或时间轴与文本长度不一致）时返回 `None`。
 pub fn word_progress(line: &LyricLine, pos: Duration, line_end: Duration) -> Option<f32> {
@@ -432,7 +431,7 @@ pub mod view {
     }
 
     /// 临界阻尼弹簧：歌词行上下移动时先加速再缓慢落位，比线性插值更贴近
-    /// Salt Player 那种「滑过去」的手感。dt 由调用方钳制，避免大跳帧发散。
+    /// 那种「滑过去」的手感。dt 由调用方钳制，避免大跳帧发散。
     pub fn spring_step(position: f32, velocity: f32, target: f32, dt: f32) -> (f32, f32) {
         let dt = dt.clamp(0.0, 0.05);
         let stiffness = 120.0_f32;
@@ -442,7 +441,7 @@ pub mod view {
         (position + velocity * dt, velocity)
     }
 
-    /// 指数错峰滚动：中心行先动，越远的行跟随越慢，形成 BetterLyrics 那种
+    /// 指数错峰滚动：中心行先动，越远的行跟随越慢，形成那种
     /// 逐层展开的流动感。`velocity` 是弹簧的行/秒速度，静止时返回 0。
     pub fn stagger_lag(distance: f32, velocity: f32, line_h: f32) -> f32 {
         let follow = 1.0 - (-distance.abs() * 0.55).exp();
@@ -593,7 +592,7 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // BetterLyrics 忠实时间戳：分句末字「过」(666) 与空格共享时间戳，
+        // 忠实时间戳：分句末字「过」(666) 与空格共享时间戳，
         // 到下一音节「自」(1476) 共 810ms，按 2 字符均分 ≈405ms/字。
         // 末字严格用均分后的真实间隔，前字「性」= 666-351 = 315ms。
         let last = sweep_ms(&line, 2, line_end);
@@ -628,7 +627,7 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6000;
-        // BetterLyrics 忠实时间戳：分句末字「单」+空格共享 1821ms，到「长」2871
+        // 忠实时间戳：分句末字「单」+空格共享 1821ms，到「长」2871
         // 共 1050ms 均分 525ms/字；前字「孤」1334→1821 = 487ms。
         let (dan, gu) = (sweep_ms(&line, 5, line_end), sweep_ms(&line, 4, line_end));
         assert!(
@@ -717,7 +716,7 @@ mod tests {
         );
         // 「- 」唱完满色，进度落到 Stars 词组首字符（下标 14）。
         assert_eq!(progress(560), 14.0 / 19.0);
-        // 行末词 Stars（6 字符共享 560ms）按 BetterLyrics 字内均分，
+        // 行末词 Stars（6 字符共享 560ms）按字内均分，
         // 区间 [560, 2000)÷6 ≈ 240ms/字：700ms 时渐进了第一个字，未提前满色。
         let tail = progress(700);
         assert!(
@@ -743,14 +742,14 @@ mod tests {
         let line_end = Duration::from_millis(3000);
         let progress = |ms: u64| word_progress(&line, Duration::from_millis(ms), line_end).unwrap();
         assert_eq!(progress(666), 2.0 / 5.0);
-        // BetterLyrics 忠实时间戳：「过」+空格共享 666ms，区间到下一音节 1476ms，
+        // 忠实时间戳：「过」+空格共享 666ms，区间到下一音节 1476ms，
         // 两字符均分 405ms/字。「过」在 [666,1071) 渐进，「空格」在 [1071,1476) 渐进。
         let sweeping = progress(900);
         assert!(
             sweeping > 2.0 / 5.0 && sweeping < 3.0 / 5.0,
             "分句末字应按真实间隔渐进扫色，实际 {sweeping}"
         );
-        // BetterLyrics 忠实时间戳：该音节（过+空格）区间到 1476ms 结束，
+        // 忠实时间戳：该音节（过+空格）区间到 1476ms 结束，
         // 期间空格字符持续扫色，1475ms 时 progress 已接近 4/5（空格几乎满）。
         // 不设"停顿停满色"的旧语义——时间戳说到几时就唱到几时。
         let near_end = progress(1475);
@@ -782,7 +781,7 @@ mod tests {
     #[test]
     fn trailing_word_uses_real_timestamp_span() {
         // 复刻真实缓存「途人长嗟短叹 礼貌里笑面也短暂」：分句末字后跟同时间戳空格。
-        // BetterLyrics 忠实时间戳、不做末字收敛：末字区间 = 相邻时间戳真实间隔，
+        // 忠实时间戳、不做末字收敛：末字区间 = 相邻时间戳真实间隔，
         // 共享时间戳的音节内均分。故末字可能"吞掉"整段停顿（这是算法的预期行为，
         // 与旧版"末字收敛"启发式相反，见方案 §1.4 风险提示）。
         let pairs = [
@@ -804,7 +803,7 @@ mod tests {
         ];
         let line = line_from_chars(0, &pairs);
         let line_end = 6039; // 下一行时间戳，末字后约 1 秒停顿
-        // BetterLyrics 忠实时间戳：分句末字「叹」+空格共享 1890ms，到「礼」2868
+        // 忠实时间戳：分句末字「叹」+空格共享 1890ms，到「礼」2868
         // 共 978ms 均分 489ms/字；前字「短」1476→1890 = 414ms。
         let tan = sweep_ms(&line, 5, line_end);
         let duan = sweep_ms(&line, 4, line_end);
@@ -850,7 +849,7 @@ mod tests {
         let line = line_from_chars(0, &pairs);
         let line_end = 5959; // 真实缓存：下一行时间戳
         let dan = sweep_ms(&line, 5, line_end);
-        // BetterLyrics 忠实时间戳：「单」+空格共享 1821ms，到下一音节 2871ms
+        // 忠实时间戳：「单」+空格共享 1821ms，到下一音节 2871ms
         // 共 1050ms，按字符均分 525ms/字。「单」严格用均分后的真实间隔，
         // 不做任何"前字×系数"或"末字收敛"，也不提前满色。
         assert!(

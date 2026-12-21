@@ -26,7 +26,7 @@ fn code_error(code: i64) -> MatchError {
 
 /// 移动端搜索请求体（测试也直接用它校验信封结构）。
 ///
-/// 对齐 BetterLyrics / Lyricify-Lyrics-Helper 的匿名调用格式：
+/// 匿名调用格式：
 /// - `comm` 只带 ct=11 与协议版本 v，**绝不带 cv**——上游注释明确：ct=11 与 cv 同发会得到
 ///   空结果 / 2001 风控，这正是「第一次搜索没反应、多点几次又出来」的根因；
 /// - 请求节点用完整别名 `模块.方法`，而不是 `req_1`；
@@ -85,7 +85,7 @@ pub(super) fn search(keyword: &SearchKeyword) -> Result<Vec<Candidate>, MatchErr
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    // 对齐 BetterLyrics：移动端信封用 form-urlencoded 的 Content-Type（正文仍是 JSON），
+    // 移动端信封用 form-urlencoded 的 Content-Type（正文仍是 JSON），
     // Referer 指向 c.y.qq.com，比 application/json + y.qq.com 更少触发 2001 风控。
     let headers = [
         ("User-Agent", UA_MOBILE),

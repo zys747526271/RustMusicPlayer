@@ -168,7 +168,7 @@ pub fn read_lyrics(path: &Path) -> Option<String> {
 ///
 /// 不再往用户音乐目录写同名 `.lrc`（对应需求「获取后不写进歌曲文件，只缓存到本地」）。
 /// 读取侧 `read_lyrics` 仍优先内嵌标签、再到应用内缓存，历史同名 lrc 作为兼容回落保留。
-/// 写歌词原件，附本项目自己的 LRC 文件头（不是 BetterLyrics）。
+/// 写歌词原件，附本项目自己的 LRC 文件头。
 /// 已有自有文件头时不重复添加，避免多次应用候选人造成头部堆叠。
 #[allow(dead_code)]
 pub fn write_lyrics(path: &Path, text: &str) -> Result<PathBuf, String> {

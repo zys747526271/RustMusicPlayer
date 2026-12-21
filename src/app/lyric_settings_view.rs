@@ -2,10 +2,10 @@
 //!
 //! 右键播放页 →「播放页/歌词设置」打开（设置页「歌词」卡片也可打开）。
 //! 窗口顶部是五张可切换的子卡片：专辑封面设置 / 歌词样式设置 / 歌词效果设置 /
-//! 叠层设置 / 视觉风格设置，对应 BetterLyrics 歌词窗口管理的分区规划。
+//! 叠层设置 / 视觉风格设置，分区规划。
 //!
 //! 当前阶段：配色（底色 / 扫色 / 预设）已落在「歌词样式」卡片并真实生效；
-//! 其余四张卡片按 BetterLyrics 对应分区列出规划骨架，标注「待接入」，不放可交互的假开关。
+//! 其余四张卡片按对应分区列出规划骨架，标注「待接入」，不放可交互的假开关。
 //! 旧版的字号 / 加粗 / 虚化控件已撤除（配置字段保留兼容，绘制层继续读，避免破坏现有歌词显示）。
 
 use super::*;
@@ -220,7 +220,7 @@ impl MusicApp {
 
     // ---------------------------------------------------------------- 歌词样式控件辅助（Apple 分组风格）
 
-    /// BetterLyrics 风格折叠分组：标题行（左侧语义图标 + 名称 + 右侧当前值摘要 + 恢复按钮 + 展开箭头）
+    /// 折叠分组：标题行（左侧语义图标 + 名称 + 右侧当前值摘要 + 恢复按钮 + 展开箭头）
     /// 与展开内容合并为**一张连续卡片**（上圆角标题 + 下圆角内容），不再出现
     /// 「标题一条、内容另一条且宽度不一致」的碎裂布局。点击标题行展开/收起。
     ///
@@ -1103,7 +1103,7 @@ impl MusicApp {
 
         ui.label(theme::heading("歌词样式设置", 14.0, p.text));
         ui.label(theme::rich(
-            "逐项对应 BetterLyrics；点分组标题展开细项，改动实时生效。",
+            "点分组标题展开细项，改动实时生效。",
             10.5,
             p.text_dim,
         ));
@@ -1654,7 +1654,7 @@ impl MusicApp {
 
         ui.label(theme::heading("歌词效果设置", 14.0, p.text));
         ui.label(theme::rich(
-            "逐项对应 BetterLyrics 的 LyricsEffectSettings；全部实时生效。原有模糊经评估效果可用，已保留并补齐竖排支持。",
+            "全部实时生效；模糊效果保留并支持竖排。",
             10.5,
             p.text_dim,
         ));
@@ -2115,7 +2115,7 @@ impl MusicApp {
     fn draw_tab_overlay(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
         ui.label(theme::heading("叠层设置", 14.0, p.text));
         ui.label(theme::rich(
-            "对应 BetterLyrics 的 LyricsBackgroundSettings。核心是多层可排序叠层，当前为框架预览。",
+            "核心是多层可排序叠层，当前为框架预览。",
             10.5,
             p.text_dim,
         ));
@@ -2162,7 +2162,7 @@ impl MusicApp {
     fn draw_tab_visual_style(&mut self, ui: &mut egui::Ui, p: Palette, accent: Color32) {
         ui.label(theme::heading("视觉风格设置", 14.0, p.text));
         ui.label(theme::rich(
-            "对应 BetterLyrics 的 VisualStyleSettings。属像素级后处理，需自定义着色器，当前仅作规划。",
+            "属像素级后处理，需自定义着色器，当前仅作规划。",
             10.5,
             p.text_dim,
         ));
