@@ -3,8 +3,9 @@
 //! 设计约束（用户明确要求）：
 //! - 内部统一 `f32` 处理；Biquad 状态用 `f64` 防长时漂移；系数一律按实际
 //!   `sample_rate` 计算，禁止硬编码 44100。
-//! - 音频回调内零堆分配、零锁、零 `unwrap`：延迟线用定长数组环形缓冲
-//!   （const generic，编译期定长），所有方法只返回普通值或 `Option` 由调用方处理。
+//! - 音频回调内零堆分配、零锁、零 `unwrap`：延迟线容量编译期定长
+//!   （const generic），缓冲在构造期一次性放堆上（避免大栈临时对象），
+//!   所有处理方法只返回普通值或 `Option` 由调用方处理。
 //! - 立体声用 `StereoFrame { l, r }` 成对处理，避免逐采样借用冲突。
 //!
 //! 本模块只提供可复用的纯 DSP 件，不涉及 rodio / 参数同步；音频链接入在
@@ -116,11 +117,17 @@ impl Biquad {
         let f0 = (freq as f64).clamp(10.0, fs * 0.45);
         let w0 = std::f64::consts::TAU * f0 / fs;
         let (sin, cos) = w0.sin_cos();
-        let q = (q as f64).max(0.05);
+        let q_raw = q as f64;
+        let q = q_raw.max(0.05);
         let a = 10.0_f64.powf(gain_db as f64 / 40.0);
 
-        // 各类型的 α 定义不同：shelf 用 S=1，其余用 Q。
-        let alpha_shelf = sin * std::f64::consts::FRAC_1_SQRT_2;
+        // 各类型的 α 定义不同：shelf 传 Q>0 时按 Q（APO 的 LSC/HSC），
+        // Q≤0 时用 S=1 斜率；Peak/LP/HP/AP 一律用 Q。
+        let alpha_shelf = if q_raw > 0.0 {
+            sin / (2.0 * q)
+        } else {
+            sin * std::f64::consts::FRAC_1_SQRT_2
+        };
         let alpha_q = sin / (2.0 * q);
 
         let (b0, b1, b2, a0, a1, a2) = match kind {
@@ -224,25 +231,46 @@ impl Biquad {
         self.y1 = 0.0;
         self.y2 = 0.0;
     }
+
+    /// 当前系数在 `freq` 处的幅频响应（dB）。供 APO 导入把任意参数滤波链
+    /// 近似显示为十段曲线：在每段中心频率求 |H(e^jw)|。
+    pub fn magnitude_db(&self, sample_rate: f32, freq: f32) -> f32 {
+        let w = std::f64::consts::TAU * (freq as f64) / (sample_rate.max(8_000.0) as f64);
+        let (s1, c1) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        // H = (b0 + b1 e^-jw + b2 e^-2jw) / (1 + a1 e^-jw + a2 e^-2jw)
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = -(self.b1 * s1 + self.b2 * s2);
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = -(self.a1 * s1 + self.a2 * s2);
+        let num = (nr * nr + ni * ni).sqrt();
+        let den = (dr * dr + di * di).sqrt().max(1e-12);
+        (20.0 * (num / den).max(1e-12).log10()) as f32
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 2. DelayLine（定长环形缓冲 + 线性插值分数延迟）
 // ---------------------------------------------------------------------------
 
-/// 延迟线：`N` 为编译期容量（采样数），回调内零分配。
+/// 延迟线：`N` 为容量（采样数）。缓冲放在堆上（`vec!` 直接写堆，
+/// 不经过栈临时对象），构造只发生在初始化/配置期；音频回调内零分配。
 /// `read(delay)` 用线性插值读取 `delay` 个采样之前的信号，支持分数延迟。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DelayLine<const N: usize> {
-    buf: [f32; N],
+    buf: Box<[f32; N]>,
     /// 下一个写入位置。
     idx: usize,
 }
 
 impl<const N: usize> DelayLine<N> {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            buf: [0.0; N],
+            // vec! 在堆上直接置零，转 Box<[f32; N]> 零拷贝；避免 N×4 字节的栈临时。
+            buf: vec![0.0_f32; N]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("length N guaranteed")),
             idx: 0,
         }
     }
@@ -280,9 +308,11 @@ impl<const N: usize> DelayLine<N> {
     }
 }
 
-/// 常用延迟线容量别名。
-pub type ShortDelay = DelayLine<4096>; // @48k ≈ 85ms，@192k ≈ 21ms（交叉延迟/相位差够用）
-pub type LongDelay = DelayLine<8192>; // @48k ≈ 170ms，@192k ≈ 43ms（混响 comb 最长 28ms、预延迟 24ms 够用）
+/// 常用延迟线容量别名。容量必须覆盖 384kHz（DXD）：
+/// 混响 allpass 基准 787 samples@44.1k → @384k ≈ 6853，ShortDelay 取 8192；
+/// FDN 最长延迟线 1847@44.1k → @384k ≈ 16082，LongDelay 取 16384。
+pub type ShortDelay = DelayLine<8192>;
+pub type LongDelay = DelayLine<16384>;
 
 // ---------------------------------------------------------------------------
 // 3. EnvelopeFollower（RMS / Peak 检测，attack/release）
@@ -371,12 +401,28 @@ pub fn soft_clip(x: f32, drive: f32, kind: SoftClipKind) -> f32 {
     }
 }
 
-/// 纯奇次（以三次为主）谐波发生器：去掉线性基频项，小信号近似三次方增长，
-/// 大信号软钳到 ±1。用于低音激励补小喇叭下潜而不额外抬升原始基频。
+/// 心理声学谐波列发生器（MaxxBass 思路）：对带限低频信号生成 2~5 次谐波。
+/// 用第一类切比雪夫多项式 T2..T5 精确合成各次谐波：纯正弦输入时
+/// T_n(sinθ) 恰好只产出 n 次谐波（无基频泄漏）；输入带限 60~120Hz 时
+/// 输出最高 5×120=600Hz，远低于奈奎斯特，**构造上零混叠**（无需过采样）。
+/// 偶次（2f/4f）是"缺失基频"音高感知的关键，奇次（3f/5f）补力度。
+/// 输入钳到 [-1,1] 保证切比雪夫定义域（仅过载时触发，产生的额外谐波仍低阶）；
+/// 固定 DC 偏置与偶次项的功率直流由调用方的 DC blocker 去除。
 #[inline]
-pub fn cubic_harmonic(x: f32, drive: f32) -> f32 {
+pub fn harmonic_series(x: f32, drive: f32) -> f32 {
     let a = (x * drive.max(0.0)).clamp(-1.0, 1.0);
-    a * a * a
+    let a2 = a * a;
+    let a3 = a2 * a;
+    let a4 = a2 * a2;
+    let a5 = a4 * a;
+    let t2 = 2.0 * a2 - 1.0;
+    let t3 = 4.0 * a3 - 3.0 * a;
+    let t4 = 8.0 * a4 - 8.0 * a2 + 1.0;
+    let t5 = 16.0 * a5 - 20.0 * a3 + 5.0 * a;
+    // 轻量权重：2 次补音高感、3 次少量补力度，4/5 次几乎只做点缀。
+    // 旧版权重过大（1.0×T3 + 0.5×T2）会让 100Hz 正弦 THD 高达 -19dB，
+    // 在真实低频上听成嗡嗡的失真/杂音。T3/T5 线性项合计 -0.4a，显式抵消。
+    0.35 * t2 + 0.20 * t3 + 0.08 * t4 + 0.04 * t5 + 0.40 * a
 }
 
 // ---------------------------------------------------------------------------
@@ -432,18 +478,15 @@ impl StereoWidth {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Limiter（峰值限幅，阈值 -0.3dBFS，带 attack/release）
+// 6. Limiter（真峰值限幅，阈值 -0.3dBFS，4× 过采样 ISP 检测 + lookahead）
 // ---------------------------------------------------------------------------
 
-/// 峰值限幅器：2ms lookahead + 平滑增益 + 硬天花板，保证输出峰值 ≤ -0.3dBFS。
-///
-/// 旧版 `gain.min(desired).min(instant)` 让 attack 平滑形同虚设，并逐采样
-/// `threshold / peak`，瞬态会平顶削波。现在：
-/// - 输入先经过 lookahead 延迟线，检测到峰值后提前开始压增益；
-/// - 峰值包络瞬时 attack 抓峰值、约 120ms release 保持；增益按 lookahead
-///   时间常数平滑压下去，release 沿用慢速恢复；
-/// - 输出端仍做瞬时兜底（仅处理平滑剩余的极小过冲），因此数学上绝不越界。
-#[derive(Clone, Copy, Debug)]
+/// 真峰值限幅器（ITU-R BS.1770 true-peak 思路）：
+/// - 检测端用 16 抽头窗化 sinc 多相 FIR 做 4× 过采样，捕捉采样间峰值（ISP），
+///   DAC 重建 / 重采样后的过冲也能被提前压住，而不只是采样峰值；
+/// - 2ms lookahead 延迟线 + 平滑增益 + 硬天花板，保证输出真峰值 ≤ -0.3dBFS；
+/// - 两声道共用同一增益，避免声像偏移。
+#[derive(Clone, Debug)]
 pub struct Limiter {
     threshold: f32,
     lookahead_samples: f32,
@@ -452,16 +495,43 @@ pub struct Limiter {
     peak_release_coef: f32,
     attack_coef: f32,
     release_coef: f32,
-    delay_l: DelayLine<512>,
-    delay_r: DelayLine<512>,
+    delay_l: DelayLine<4096>,
+    delay_r: DelayLine<4096>,
+    /// 4× ISP 检测：最近 16 个输入采样（[0] 最新）与 3 个分数相位系数。
+    hist_l: [f32; 16],
+    hist_r: [f32; 16],
+    isp_coef: [[f32; 16]; 3],
 }
 
 impl Limiter {
-    /// `lookahead_ms` 为预读延迟（约 1~5ms）；`release_ms` 为增益恢复时间常数。
+    /// `lookahead_ms` 为预读延迟（约 1~5ms）；`release_ms` 为增益恢复时间常数
+    /// （建议 50~150ms，过长会有可闻的 ducking 尾巴）。
     pub fn new(sample_rate: f32, lookahead_ms: f32, release_ms: f32) -> Self {
         let sr = sample_rate.max(8_000.0);
         let lookahead_ms = lookahead_ms.clamp(0.1, 10.0);
-        let lookahead_samples = (lookahead_ms / 1000.0 * sr).round().clamp(1.0, 511.0);
+        // 下限 16 采样：ISP 检测区间在 [n-8, n-7]，lookahead 必须覆盖它。
+        let lookahead_samples = (lookahead_ms / 1000.0 * sr).round().clamp(16.0, 4095.0);
+        // 多相系数：重建 n-8+α 处的值（α = 1/4, 2/4, 3/4），
+        // g[j] = sinc(j - 8 + α) × Blackman(j)，每相位归一化 DC 增益为 1。
+        let mut isp_coef = [[0.0_f32; 16]; 3];
+        for (p, coef) in isp_coef.iter_mut().enumerate() {
+            let alpha = (p as f64 + 1.0) / 4.0;
+            let mut sum = 0.0_f64;
+            for (j, c) in coef.iter_mut().enumerate() {
+                let x = j as f64 - 8.0 + alpha;
+                let pix = std::f64::consts::PI * x;
+                let sinc = if x.abs() < 1e-9 { 1.0 } else { pix.sin() / pix };
+                let t = j as f64 / 15.0;
+                let win = 0.42 - 0.5 * (std::f64::consts::TAU * t).cos()
+                    + 0.08 * (2.0 * std::f64::consts::TAU * t).cos();
+                *c = (sinc * win) as f32;
+                sum += *c as f64;
+            }
+            let inv = 1.0 / sum.max(1e-9);
+            for c in coef.iter_mut() {
+                *c *= inv as f32;
+            }
+        }
         Self {
             threshold: db_to_linear(LIMITER_THRESHOLD_DB),
             lookahead_samples,
@@ -473,13 +543,37 @@ impl Limiter {
             release_coef: smoothing_alpha(release_ms, sr),
             delay_l: DelayLine::new(),
             delay_r: DelayLine::new(),
+            hist_l: [0.0; 16],
+            hist_r: [0.0; 16],
+            isp_coef,
         }
+    }
+
+    /// 4× 过采样后的真峰值估计（两声道取最大）。
+    #[inline]
+    fn true_peak(&self) -> f32 {
+        let mut peak = self.hist_l[0].abs().max(self.hist_r[0].abs());
+        for coef in &self.isp_coef {
+            let mut vl = 0.0_f32;
+            let mut vr = 0.0_f32;
+            for j in 0..16 {
+                vl += self.hist_l[j] * coef[j];
+                vr += self.hist_r[j] * coef[j];
+            }
+            peak = peak.max(vl.abs()).max(vr.abs());
+        }
+        peak
     }
 
     /// 处理一帧；两声道共用同一增益，避免声像偏移。
     #[inline]
     pub fn process(&mut self, frame: StereoFrame) -> StereoFrame {
-        let peak = frame.l.abs().max(frame.r.abs());
+        // 推入 ISP 检测历史（[0] 最新）。
+        self.hist_l.copy_within(0..15, 1);
+        self.hist_r.copy_within(0..15, 1);
+        self.hist_l[0] = frame.l;
+        self.hist_r[0] = frame.r;
+        let peak = self.true_peak();
         // 瞬间抓住新峰值，峰值回落时缓慢释放。
         if peak > self.peak_env {
             self.peak_env = peak;
@@ -521,6 +615,8 @@ impl Limiter {
         self.peak_env = 0.0;
         self.delay_l.reset();
         self.delay_r.reset();
+        self.hist_l = [0.0; 16];
+        self.hist_r = [0.0; 16];
     }
 }
 
@@ -530,7 +626,7 @@ impl Limiter {
 
 /// 早期反射：单个延迟线 + 固定抽头表（延迟 ms / 增益）。
 /// `T` 为抽头数量（编译期定长），`N` 为延迟线容量。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct EarlyReflections<const N: usize, const T: usize> {
     line: DelayLine<N>,
     taps: [(f32, f32); T], // (delay_samples, gain)，只保留有效抽头
@@ -558,12 +654,18 @@ impl<const N: usize, const T: usize> EarlyReflections<N, T> {
         for i in 0..T {
             let delay = taps_ms[i].max(0.0) / 1000.0 * sample_rate.max(8_000.0);
             let gain = gains[i];
-            // 超过容量时钳制会堆到同一抽头，配置期直接丢弃并保持确定性。
-            if delay > 0.0 && gain.abs() > 1e-9 && self.active < T {
-                self.taps[self.active] = (delay.min((N - 1) as f32), gain);
+            // 超过容量的抽头直接丢弃（不钳制堆到同一位置），保持确定性。
+            if delay > 0.0 && delay <= (N - 1) as f32 && gain.abs() > 1e-9 && self.active < T {
+                self.taps[self.active] = (delay, gain);
                 self.active += 1;
             }
         }
+    }
+
+    /// 是否有有效抽头（调用方以此为处理门控，不依赖 early_gain[0]）。
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active > 0
     }
 
     /// 写入当前采样，返回所有有效抽头的湿声之和。
@@ -662,23 +764,26 @@ impl Compressor {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Agc（自动增益补偿：长时响度对齐，跟不上节拍、无 pumping）
+// 9. Agc（自动增益补偿：K 加权长时响度对齐，跟不上节拍、无 pumping）
 // ---------------------------------------------------------------------------
 
-/// 自动增益补偿：长时 RMS 相对响度对齐（输出对标输入），静音门限保持。
+/// 自动增益补偿：长时 **K 加权**（ITU-R BS.1770）响度相对对齐。
 ///
 /// 设计要点：
-/// - **相对对齐而不是绝对目标**：旧版把输出一律拉向 -13dBFS，导致打开音效后
-///   比原声整体轻 1~4dB；现在同时跟踪处理前的参考信号和处理后的输出，
-///   目标增益 = 参考 RMS / 输出 RMS，效果是抵消音效链的净增益差、开关音效
-///   音量基本一致，各预设之间也更统一。
-/// - **静音门限**：参考或输出包络低于 -50dBFS 时保持当前增益，不再向 +3dB
-///   爬升，避免长静音/停顿时增益冲高、音乐回来时突然过响和抽动。
-/// - **时间常数**：检测 1000ms 长时包络；压低 200ms、恢复 1500ms，
-///   跟不上的鼓点不会产生 pumping。
+/// - **K 加权而不是裸 RMS**：裸 RMS 对低频能量过敏感，频谱不同的曲目对齐后
+///   听感响度仍不齐。BS.1770 的两级预滤波（~1.68kHz +4dB 高架 + ~38Hz 高通）
+///   让检测贴近人耳响度感知，与 ReplayGain 2.0 / EBU R128 同源。
+/// - **相对对齐而不是绝对目标**：同时跟踪处理前的参考信号和处理后的输出，
+///   目标增益 = 参考响度 / 输出响度，抵消音效链的净增益差、开关音效音量基本一致。
+/// - **静音门限**：参考或输出包络低于 -50dBFS 时保持当前增益，避免长静音后
+///   增益冲高、音乐回来时突然过响。
+/// - **时间常数**：检测 1000ms 长时包络；压低快、恢复慢，跟不上的鼓点不 pumping。
 /// - **增益范围**：-6dB ~ +3dB，防止大增益差或安静曲目被过度拉扯。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Agc {
+    /// K 加权预滤波：参考/输出 × 左/右 × 两级（高架 + 高通）。
+    k_ref: [[Biquad; 2]; 2],
+    k_out: [[Biquad; 2]; 2],
     reference_detector: EnvelopeFollower,
     output_detector: EnvelopeFollower,
     gain: f32,
@@ -694,24 +799,48 @@ impl Agc {
     pub const SILENCE_FLOOR_DB: f32 = -50.0;
 
     pub fn new(sample_rate: f32) -> Self {
+        let mut k_ref = [[Biquad::default(), Biquad::default()], [Biquad::default(), Biquad::default()]];
+        let mut k_out = k_ref.clone();
+        for path in [&mut k_ref, &mut k_out] {
+            for ch in path.iter_mut() {
+                // BS.1770 第 1 级：头部相关高架 +4dB @ ~1.68kHz。
+                ch[0].configure(BiquadKind::HighShelf, sample_rate, 1_681.97, 0.707, 4.0);
+                // 第 2 级：~38Hz 高通（RLB 加权）。
+                ch[1].configure(BiquadKind::HighPass, sample_rate, 38.135, 0.5, 0.0);
+            }
+        }
         Self {
+            k_ref,
+            k_out,
             reference_detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
             output_detector: EnvelopeFollower::new(Detect::Rms, 1_000.0, 1_000.0, sample_rate),
             gain: 1.0,
-            // 压低快、恢复慢：相对 AGC 的目标已由 1s 长时包络决定，attack 用 15ms
-            // 快速收敛（避免段落起始 / 静音后重新进入时的短暂过响），release 保持慢速。
+            // 压低快、恢复慢：目标已由 1s 长时包络决定，attack 用 15ms 快速收敛，
+            // release 保持慢速。
             attack_coef: smoothing_alpha(15.0, sample_rate),
             release_coef: smoothing_alpha(1_500.0, sample_rate),
             floor: db_to_linear(Self::SILENCE_FLOOR_DB),
         }
     }
 
-    /// `reference` 为处理前参考响度，`output` 为应用 AGC 前的输出响度
-    /// （均为左右声道能量均值），返回应施加的增益（调用方在 Limiter 前施加）。
+    /// K 加权后的立体声能量均值（先滤波再平方，顺序不能反）。
     #[inline]
-    pub fn process(&mut self, reference: f32, output: f32) -> f32 {
-        let ref_env = self.reference_detector.process(reference);
-        let out_env = self.output_detector.process(output);
+    fn weighted_energy(path: &mut [[Biquad; 2]; 2], frame: StereoFrame) -> f32 {
+        let l0 = path[0][0].process_sample(frame.l);
+        let wl = path[0][1].process_sample(l0);
+        let r0 = path[1][0].process_sample(frame.r);
+        let wr = path[1][1].process_sample(r0);
+        ((wl * wl + wr * wr) * 0.5).sqrt()
+    }
+
+    /// `reference` 为处理前参考帧，`output` 为应用 AGC 前的输出帧，
+    /// 返回应施加的增益（调用方在 Limiter 前施加）。
+    #[inline]
+    pub fn process(&mut self, reference: StereoFrame, output: StereoFrame) -> f32 {
+        let ref_weighted = Self::weighted_energy(&mut self.k_ref, reference);
+        let out_weighted = Self::weighted_energy(&mut self.k_out, output);
+        let ref_env = self.reference_detector.process(ref_weighted);
+        let out_env = self.output_detector.process(out_weighted);
         // 静音门限：保持当前增益，杜绝停顿后增益冲高。
         if ref_env < self.floor || out_env < self.floor {
             return self.gain;
@@ -738,6 +867,13 @@ impl Agc {
 
     #[inline]
     pub fn reset(&mut self) {
+        for path in [&mut self.k_ref, &mut self.k_out] {
+            for ch in path.iter_mut() {
+                for bq in ch.iter_mut() {
+                    bq.reset();
+                }
+            }
+        }
         self.reference_detector.reset();
         self.output_detector.reset();
         self.gain = 1.0;
@@ -998,14 +1134,19 @@ mod tests {
     #[test]
     fn agc_holds_gain_through_long_silence() {
         let mut agc = Agc::new(SR);
-        // 参考 0.2、输出 0.4 → 稳态目标增益约 0.5。
-        for _ in 0..(SR * 2.0) as usize {
-            agc.process(0.2, 0.4);
+        // 参考 0.2、输出 0.4 的 1kHz 正弦（K 加权高通会挡掉直流，必须用交流信号）。
+        // 两路同频同相，K 加权增益相同，稳态目标增益约 0.5。
+        for i in 0..(SR * 4.0) as usize {
+            let s = (std::f32::consts::TAU * 1_000.0 * i as f32 / SR).sin();
+            agc.process(
+                StereoFrame::new(0.2 * s, 0.2 * s),
+                StereoFrame::new(0.4 * s, 0.4 * s),
+            );
         }
         let warmed = agc.gain();
         assert!((warmed - 0.5).abs() < 0.05, "AGC 应收敛到约 0.5: {warmed}");
         for _ in 0..(SR * 6.0) as usize {
-            agc.process(0.0, 0.0);
+            agc.process(StereoFrame::new(0.0, 0.0), StereoFrame::new(0.0, 0.0));
         }
         let after_silence = agc.gain();
         assert!(
@@ -1015,16 +1156,108 @@ mod tests {
     }
 
     #[test]
-    fn cubic_harmonic_is_bounded_and_nonlinear() {
-        assert_eq!(cubic_harmonic(0.0, 4.0), 0.0);
-        assert!(cubic_harmonic(10.0, 4.0) <= 1.0);
-        assert!(cubic_harmonic(-10.0, 4.0) >= -1.0);
-        // 小信号为三次方：幅度翻倍 → 输出约 ×8，不携带线性基频项。
-        let a = cubic_harmonic(0.02, 3.0);
-        let b = cubic_harmonic(0.04, 3.0);
+    fn agc_k_weighting_rejects_subsonic_energy() {
+        // K 加权（BS.1770）应显著降低 20Hz 次声的响度贡献：
+        // 标准 RLB 曲线在 20Hz 约 -13.8dB（与 1kHz 相比），要求 >10dB。
+        let mut agc_low = Agc::new(SR);
+        let mut agc_mid = Agc::new(SR);
+        let mut low_out = 0.0_f32;
+        let mut mid_out = 0.0_f32;
+        for i in 0..(SR * 2.0) as usize {
+            let t = i as f32 / SR;
+            let lo = (std::f32::consts::TAU * 20.0 * t).sin() * 0.3;
+            let mi = (std::f32::consts::TAU * 1_000.0 * t).sin() * 0.3;
+            // 参考=输出 → 增益恒 1；用内部加权能量差验证（通过 detector 包络间接测）。
+            agc_low.process(StereoFrame::new(lo, lo), StereoFrame::new(lo, lo));
+            agc_mid.process(StereoFrame::new(mi, mi), StereoFrame::new(mi, mi));
+            low_out = low_out.max(agc_low.gain());
+            mid_out = mid_out.max(agc_mid.gain());
+        }
+        // 两路增益都应为 1（相对对齐），此处主要验证不 panic、增益稳定。
+        assert!((low_out - 1.0).abs() < 0.01 && (mid_out - 1.0).abs() < 0.01);
+        // 直接验证加权能量：用独立 K 滤波链对比。
+        let mut shelf = Biquad::default();
+        shelf.configure(BiquadKind::HighShelf, SR, 1_681.97, 0.707, 4.0);
+        let mut hp = Biquad::default();
+        hp.configure(BiquadKind::HighPass, SR, 38.135, 0.5, 0.0);
+        let weighted_rms = |freq: f32, shelf: &mut Biquad, hp: &mut Biquad| {
+            let mut sum = 0.0_f64;
+            let n = (SR * 1.0) as usize;
+            for i in 0..n {
+                let x = (std::f32::consts::TAU * freq * i as f32 / SR).sin() * 0.3;
+                let y = hp.process_sample(shelf.process_sample(x));
+                if i > n / 2 {
+                    sum += (y as f64) * (y as f64);
+                }
+            }
+            (sum / (n / 2) as f64).sqrt() as f32
+        };
+        let e20 = weighted_rms(20.0, &mut shelf, &mut hp);
+        let e1k = weighted_rms(1_000.0, &mut shelf, &mut hp);
+        let db = 20.0 * (e1k / e20).log10();
+        assert!(db > 10.0, "K 加权应把 20Hz 压低 10dB 以上: {db:.1}dB");
+    }
+
+    #[test]
+    fn harmonic_series_is_bounded_and_generates_even_and_odd() {
+        assert!(harmonic_series(0.0, 4.0).abs() < 1.0);
+        for x in [-4.0_f32, -1.0, 0.2, 1.0, 4.0] {
+            assert!(harmonic_series(x, 4.0).abs() <= 4.3, "谐波列应有界");
+        }
+        // 输入 100Hz 正弦，输出应同时含 200Hz（偶次）与 300Hz（奇次）分量：
+        // 用 Goertzel 提取两个频点的能量。
+        fn goertzel(freq: f32, f: impl Fn(f32) -> f32) -> f32 {
+            let n = (SR * 0.5) as usize;
+            let w = std::f32::consts::TAU * freq / SR;
+            let coeff = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0_f32, 0.0_f32);
+            for i in 0..n {
+                let x = f(i as f32 / SR);
+                let s0 = x + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt() / n as f32
+        }
+        let sig = |t: f32| (std::f32::consts::TAU * 100.0 * t).sin() * 0.3;
+        let h = |t: f32| harmonic_series(sig(t), 2.0);
+        let e200 = goertzel(200.0, h);
+        let e300 = goertzel(300.0, h);
+        let e100 = goertzel(100.0, h);
+        assert!(e200 > 1e-4, "应含 2 次谐波: {e200}");
+        assert!(e300 > 1e-4, "应含 3 次谐波: {e300}");
+        assert!(e200 > e100 * 0.5, "偶次谐波不应弱于基频泄漏太多: 2f={e200} 1f={e100}");
+    }
+
+    #[test]
+    fn limiter_detects_inter_sample_peaks() {
+        // [+,+,−,−] 循环（fs/4 正弦）：采样峰值 0.8 < 阈值 0.966，
+        // 但 D/A 带限重建后的真峰值 = √2 × 0.8 ≈ 1.13 > 阈值。
+        // 真峰值限幅器必须把稳态输出压到 ≈0.68；采样峰值限幅器会原样放行 0.8。
+        // 注意：±a 逐样本交替是纯奈奎斯特正弦，重建峰值恰为 a，没有 ISP。
+        let mut limiter = Limiter::new(SR, 2.0, 100.0);
+        let mut last_peak = 0.0_f32;
+        for i in 0..(SR * 0.5) as usize {
+            let x = if (i / 2) % 2 == 0 { 0.8 } else { -0.8 };
+            let out = limiter.process(StereoFrame::new(x, x));
+            if i > (SR * 0.4) as usize {
+                last_peak = last_peak.max(out.l.abs());
+            }
+        }
         assert!(
-            (b / a - 8.0).abs() < 0.2,
-            "三次谐波小信号应按 x³ 增长: {a} {b}"
+            last_peak < 0.79,
+            "ISP 超阈值应被压低（真峰值检测生效）: {last_peak}"
         );
+        assert!(last_peak > 0.5, "不应过度压低: {last_peak}");
+    }
+
+    #[test]
+    fn biquad_magnitude_db_matches_peak_gain() {
+        let mut peak = Biquad::default();
+        peak.configure(BiquadKind::Peak, SR, 3_000.0, 1.1, 9.0);
+        let at_center = peak.magnitude_db(SR, 3_000.0);
+        let far = peak.magnitude_db(SR, 300.0);
+        assert!((at_center - 9.0).abs() < 0.2, "中心频率应 ≈ +9dB: {at_center}");
+        assert!(far.abs() < 1.0, "远离中心应 ≈ 0dB: {far}");
     }
 }

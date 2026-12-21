@@ -557,6 +557,8 @@ impl MusicApp {
             dsp_mode: DspMode::parse(&config.dsp_mode),
             fx: FxPreset::parse(&config.fx_preset),
             auto_gain: config.auto_gain,
+            apo_filters: config.eq_apo.clone(),
+            apo_active: config.eq_apo_active && !config.eq_apo.is_empty(),
             version: 2,
         };
         eq.version += 1;
@@ -2728,6 +2730,8 @@ impl MusicApp {
         self.config.dsp_mode = self.eq.dsp_mode.key().to_string();
         self.config.fx_preset = self.eq.fx.key.to_string();
         self.config.auto_gain = self.eq.auto_gain;
+        self.config.eq_apo = self.eq.apo_filters.clone();
+        self.config.eq_apo_active = self.eq.apo_active;
         self.request_config_save();
         if let Some(engine) = self.audio.as_mut() {
             engine.set_eq(&self.eq);
@@ -3593,7 +3597,8 @@ impl MusicApp {
 
     /// 导入文件或目录：复制进曲库（按专辑分文件夹）或登记为链接。
     /// 启动后台导入：复制 / MD5 / 嵌入 / 重扫全部在工作线程做，UI 只显示进度。
-    /// 导入 Equalizer APO 预设：把峰值滤波映射到十段均衡器，切换为自定义 EQ。
+    /// 导入 Equalizer APO 预设：原生参数滤波链直接渲染（保真 Fc/Gain/Q），
+    /// 十段滑块显示整条链在各段中心频率的真实响应近似；拖动滑块即退出原生渲染。
     fn apply_apo_file(&mut self, path: &std::path::Path) {
         let text = match crate::text::read_file(path) {
             Some(text) => text,
@@ -3607,7 +3612,9 @@ impl MusicApp {
             return;
         };
         self.eq.gains = preset.gains;
-        self.eq.preamp = preset.preamp;
+        self.eq.preamp = preset.preamp.clamp(-12.0, 12.0);
+        self.eq.apo_filters = preset.filters;
+        self.eq.apo_active = true;
         self.eq.preset = Preset::Flat;
         self.eq.switch_to_eq();
         self.eq_tab_eq = true;
@@ -3617,7 +3624,7 @@ impl MusicApp {
     }
 
     fn import_paths(&mut self, paths: &[PathBuf]) {
-        // APO 音效预设文件（.apo / 以 .txt 结尾且能解析出滤波）走音效导入，不入库。
+        // APO 音效预设文件（.apo，或能解析出滤波配置的 .txt）走音效导入，不入库。
         let mut music_paths = Vec::new();
         for path in paths {
             let ext = path
@@ -3626,6 +3633,12 @@ impl MusicApp {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if ext == "apo" {
+                self.apply_apo_file(path);
+            } else if ext == "txt"
+                && crate::text::read_file(path)
+                    .and_then(|text| crate::apo::parse(&text))
+                    .is_some()
+            {
                 self.apply_apo_file(path);
             } else {
                 music_paths.push(path.clone());

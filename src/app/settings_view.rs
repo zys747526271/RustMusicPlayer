@@ -994,7 +994,7 @@ impl MusicApp {
                 if switch_row(
                     ui,
                     "自动增益补偿",
-                    "按净增益反向补偿前置增益，叠加音效后也不削波、不爆音",
+                    "K 加权响度对齐：开关音效音量一致，真峰值限幅不削波、不爆音",
                     auto_gain,
                     p,
                     accent,
@@ -1006,7 +1006,7 @@ impl MusicApp {
                 }
                 ui.add_space(6.0);
                 ui.label(theme::rich(
-                    "导入自定义预设：把 Equalizer APO 的 .apo 文件拖入窗口即可（自动映射为十段曲线）",
+                    "导入自定义预设：把 Equalizer APO 的 .apo / .txt 文件拖入窗口即可（原样保留参数滤波，十段曲线为近似显示）",
                     10.0,
                     p.text_dim,
                 ));
@@ -1157,6 +1157,8 @@ impl MusicApp {
                     self.eq.bass_boost = 0.0;
                     self.eq.reverb = 0.0;
                     self.eq.stereo_width = 0.0;
+                    self.eq.apo_filters.clear();
+                    self.eq.apo_active = false;
                     self.eq.preset = Preset::Flat;
                     self.eq.version += 1;
                     self.push_eq();
@@ -1164,77 +1166,14 @@ impl MusicApp {
                 }
             });
             ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(theme::rich("附加音效", 11.0, p.text_muted));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::rich("低音增强", 10.4, p.text_dim));
-                let boost = self.eq.bass_boost;
-                if let Some(value) =
-                    widgets::slider_row(ui, boost, 0.0, 12.0, 180.0, p, accent, true)
-                {
-                    self.eq.set_bass_boost(value);
-                    if let Some(engine) = self.audio.as_mut() {
-                        engine.set_eq(&self.eq);
-                    }
-                    if ui.ctx().input(|i| i.pointer.any_released()) {
-                        self.push_eq();
-                    }
-                }
-                ui.label(theme::rich(
-                    format!("{:+.1} dB", self.eq.bass_boost),
-                    10.2,
-                    p.text_dim,
-                ));
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::rich("混响    ", 10.4, p.text_dim));
-                let mix = self.eq.reverb;
-                if let Some(value) = widgets::slider_row(ui, mix, 0.0, 1.0, 180.0, p, accent, true)
-                {
-                    self.eq.set_reverb(value);
-                    if let Some(engine) = self.audio.as_mut() {
-                        engine.set_eq(&self.eq);
-                    }
-                    if ui.ctx().input(|i| i.pointer.any_released()) {
-                        self.push_eq();
-                    }
-                }
-                ui.label(theme::rich(
-                    format!("{:.0}%", self.eq.reverb * 100.0),
-                    10.2,
-                    p.text_dim,
-                ));
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::rich("声场展宽", 10.4, p.text_dim));
-                let width = self.eq.stereo_width;
-                if let Some(value) =
-                    widgets::slider_row(ui, width, 0.0, 1.0, 180.0, p, accent, true)
-                {
-                    self.eq.set_stereo_width(value);
-                    if let Some(engine) = self.audio.as_mut() {
-                        engine.set_eq(&self.eq);
-                    }
-                    if ui.ctx().input(|i| i.pointer.any_released()) {
-                        self.push_eq();
-                    }
-                }
-                ui.label(theme::rich(
-                    format!("{:.0}%", self.eq.stereo_width * 100.0),
-                    10.2,
-                    p.text_dim,
-                ));
-            });
-            ui.add_space(8.0);
+            // 旧「附加音效」滑块（低音增强/混响/声场展宽）在 fx_engine 迁移后
+            // 从未接入 EQ 渲染链，属无效控件，已移除；这些效果由「音效」页
+            // 的预设（超重低音/虚拟音乐厅/全景环绕等）完整提供。
             let mut auto_gain = self.eq.auto_gain;
             if switch_row(
                 ui,
                 "自动增益补偿",
-                "按净增益反向补偿前置增益，配合软限幅防止放大后削波爆音",
+                "开启：K 加权响度对齐 + 真峰值限幅，不削波不爆音；关闭：按增益预留限幅余量",
                 auto_gain,
                 p,
                 accent,

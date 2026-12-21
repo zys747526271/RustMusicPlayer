@@ -85,8 +85,8 @@ fn is_ogg_opus(file: &mut File) -> std::io::Result<bool> {
 
 /// 只创建一个输出设备句柄和一个 Player，切歌时复用，避免反复打开音频设备。
 ///
-/// 音效链：解码器 → 十段均衡器 → 低音增强 → 混响 → Player。
-/// 所有参数放在同一个 `Arc<RwLock<EqSettings>>` 里，界面调整立刻生效（无需重新载入音频）。
+/// 音效链：解码器 → EffectChain（FX 预设 / 十段均衡 / APO 原生链）→ Player。
+/// 参数经 `Arc<FxControl>` 原子快照无锁同步，界面调整立刻生效（无需重新载入音频）。
 pub struct AudioEngine {
     _device: MixerDeviceSink,
     player: Player,
@@ -167,8 +167,8 @@ impl AudioEngine {
                 })?;
             AudioSource::Native(decoder)
         };
-        // 统一音效链：均衡 → 低音 → 混响 → 立体声展宽，阶段顺序与直通规则
-        // 都集中在 effects::EffectChain，新增效果只改一处。
+        // 统一音效链：按模式分派到 FX 预设 / 十段均衡 / APO 原生参数链，
+        // 全部集中在 effects::EffectChain + fx_engine，新增效果只改一处。
         let source = effects::EffectChain::new(source, self.control.clone());
         // 呼吸光圈分析挂在最外层：Off 模式下这一层只透传采样，不读文件也不算频谱。
         let source = AnalysisTap::new(source, self.snapshot.clone(), self.driver.clone());
@@ -223,20 +223,31 @@ impl AudioEngine {
             DspMode::Eq => (DSP_EQ, 0),
             DspMode::Off => (DSP_OFF, 0),
         };
-        // 前置增益：EQ 模式应用自动增益补偿后的 preamp（按正增益衰减余量）；
+        // 前置增益（仅 EQ 模式）：
+        // - auto_gain 开启：传**原始** preamp。防削波与响度对齐由 K 加权 AGC +
+        //   真峰值 Limiter 承担；若再叠加启发式前置衰减会双重压低音量
+        //   （AGC 把输出对齐到已衰减的参考，开 EQ 反而整体轻 3~6dB）。
+        // - auto_gain 关闭：无 AGC，用启发式衰减预留限幅余量。
         // FX 模式由引擎相对 AGC 处理，这里传 0。
         let preamp = if settings.dsp_mode == DspMode::Eq {
-            settings.compensated_preamp_db()
+            if settings.auto_gain {
+                settings.preamp
+            } else {
+                settings.compensated_preamp_db()
+            }
         } else {
             0.0
         };
-        self.control.publish(
+        let apo_active = settings.dsp_mode == DspMode::Eq && settings.apo_active;
+        self.control.publish_full(
             mode,
             preset,
             settings.enabled,
             settings.auto_gain,
             &settings.gains,
             preamp,
+            apo_active,
+            &settings.apo_filters,
         );
     }
 }

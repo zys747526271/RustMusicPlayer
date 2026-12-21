@@ -99,6 +99,12 @@ pub struct Config {
     /// 自动增益补偿（防止叠加削波）
     #[serde(default = "default_auto_gain")]
     pub auto_gain: bool,
+    /// APO 导入的原生参数滤波链（EQ 模式下优先于十段渲染）
+    #[serde(default)]
+    pub eq_apo: Vec<crate::apo::ApoFilter>,
+    /// 是否按 APO 原生链渲染（拖动滑块/选预设后退出）
+    #[serde(default)]
+    pub eq_apo_active: bool,
     /// 窗口最大化状态（无边框窗口自己记）
     #[serde(default)]
     pub maximized: bool,
@@ -290,6 +296,8 @@ impl Default for Config {
             dsp_mode: default_dsp_mode(),
             fx_preset: default_fx_preset(),
             auto_gain: default_auto_gain(),
+            eq_apo: Vec::new(),
+            eq_apo_active: false,
             maximized: false,
             lyric_base_color: String::new(),
             lyric_sing_color: "auto".to_string(),
